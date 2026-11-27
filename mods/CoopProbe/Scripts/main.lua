@@ -4612,6 +4612,9 @@ function grRoleNow()
     return grRole
 end
 function guestRestoreTick()
+    -- (11-27 round 10) after the story's trip to Home Base ("hbnpc") the character list for CoopNative's v6 lock reset is written as on
+    -- a menu trip (every 2 s, from 8 s to 75 s after)
+    if hbNpcSent and os.clock() - hbNpcSent > 8 and os.clock() - hbNpcSent < 75 then pcall(hbHolders) end
     -- (11-27 round 5) guest: the host's character on our PC, for CoopNative's scene wait (guest_wait_host_move): "hostchar <addr>" on change
     if os.clock() - grHcAt >= 0.5 then
         grHcAt = os.clock()

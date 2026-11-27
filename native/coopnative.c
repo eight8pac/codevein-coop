@@ -1870,7 +1870,11 @@ static uint8_t detour_multiplay(void *ctx) {
     // cameras (BP_Sitting*_Camera, AppCharacters; kit 173 had them take the solo setup, undone with the seat camera handover in kit 174),
     // plus the sandbag and two side-quest characters. On a guest, within the "hbnpc" window, every character but a player character
     // takes it (player characters keep the game's reports: the host's copy of his character waits for his PC's).
-    if (r && caller == 0x145DA0630ULL && !g_host_pc && g_hb_npc_at && GetTickCount64() - g_hb_npc_at < 300000 && ctx && readable((uintptr_t)ctx, 8) &&
+    // (11-27 23:04 round 10) not for copies of the host's characters (Role 1 here): the 20 seat cameras took it on his PC, stayed counted
+    // anyway (a copy finishes with the host's side) and sent no report, so the host's 20 waited too and both PCs hung before the
+    // cutscene. Only characters that exist on his PC alone (Role 3 here) take it; the Home Base lock itself is reset by v6 (below).
+    if (r && caller == 0x145DA0630ULL && !g_host_pc && g_hb_npc_at && GetTickCount64() - g_hb_npc_at < 300000 && ctx && readable((uintptr_t)ctx, 0x120) &&
+        *(uint8_t *)((uintptr_t)ctx + 0x118) == 3 &&
         g_player_vt && *(uintptr_t *)ctx != g_player_vt && *(uintptr_t *)ctx != 0x142CE5940ULL) {
         static volatile LONG hb_any;
         if (InterlockedIncrement(&hb_any) <= 60)
@@ -5692,7 +5696,9 @@ static DWORD WINAPI worker(LPVOID unused) {
         {
             static ULONGLONG v6_last; static int v6_n; static ULONGLONG v6_for;
             ULONGLONG now6 = GetTickCount64();
-            ULONGLONG hb = g_hb_at;
+            // (11-27) also after the story's own trip there ("hbnpc", CoopProbe writes the character list then): 20 seat cameras stayed
+            // in setup on his PC (they finish only with the host's side), the lock stayed "for good" and his new character never started
+            ULONGLONG hb = g_hb_at > g_hb_npc_at ? g_hb_at : g_hb_npc_at;
             if (v6_for != hb) { v6_for = hb; v6_n = 0; }
             if (hb && now6 - hb > 12000 && now6 - hb < 75000 && now6 - v6_last > 2000 && v6_n < 8 &&
                 *(volatile uint64_t *)0x14413C410ULL == ~0ULL && *(volatile int *)0x14413C404ULL > 0) {
