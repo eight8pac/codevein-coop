@@ -1539,7 +1539,7 @@ local function sendTpInfo()
     for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
         if valid(c) and not try(function() return c:IsLocalController() end) then
             local a = try(function() return c:GetAddress() end)
-            if a then lines[#lines + 1] = string.format("guest %X", a) end
+            if a then lines[#lines + 1] = string.format("guest %X", a); lines[#lines + 1] = string.format("gpc %X", a) end
             local p = try(function() return c.Pawn end)
             local pa = valid(p) and try(function() return p:GetAddress() end)
             if pa then lines[#lines + 1] = string.format("guest %X", pa); lines[#lines + 1] = string.format("gpawn %X", pa) end
@@ -4552,9 +4552,83 @@ end
 hicSince = nil
 function hostInControl(sec) return hicSince ~= nil and os.clock() - hicSince >= (sec or 1.0) end
 cfArmed, cfLastCtl = true, nil
+-- Guest restore (11-27, guest_restore=1; CoopNative starts the game's own player move for his controller next to ours, see coopnative.c).
+-- Host: each controller listed in CoopNative.grestore gets a new character from that move; it is held still (flying, no gravity) and his
+-- PC is told (CoopRestoreWait); once his PC reports its levels loaded (kind 31), or after 20 s, it walks again. Guest: on CoopRestoreWait,
+-- reports (kind 31) when every streaming level that should be loaded and shown is, for 1 s, with a character of his own.
+grList, grWaitAt, grStable, grReadyAt = {}, nil, nil, nil
+function guestRestoreTick()
+    if grWaitAt then
+        local me = try(function() return localPC().Pawn end)
+        local ok = valid(me) and name(me):find("BP_Player_C", 1, true) ~= nil
+        local n = 0
+        if ok then
+            for _, l in ipairs(FindAllOf("LevelStreamingKismet") or {}) do
+                if valid(l) then
+                    local sl, sv = try(function() return l.bShouldBeLoaded end), try(function() return l.bShouldBeVisible end)
+                    if sl and try(function() return l:IsLevelLoaded() end) ~= true then ok = false end
+                    if sv and try(function() return l:IsLevelVisible() end) ~= true then ok = false end
+                    if sl then n = n + 1 end
+                end
+            end
+        end
+        if ok and n > 0 then grStable = grStable or os.clock() else grStable = nil end
+        if (grStable and os.clock() - grStable >= 1.0) or os.clock() - grWaitAt > 30 then
+            log(string.format("guest restore: our levels are loaded (%d level(s)%s) -> telling the host", n, grStable and "" or ", timeout"))
+            fsToHost(31, 1); grWaitAt, grStable = nil, nil
+        end
+    end
+    if not iniHas("guest_restore=1") then return end
+    local gs = FindFirstOf("BP_AppGameState_C")
+    if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
+    local path = WIN64 .. "\\plugins\\CoopNative.grestore"
+    local f = io.open(path, "r")
+    if f then
+        local text = f:read("*a") or ""; f:close(); os.remove(path)
+        for pc, old in text:gmatch("(%x+) (%x+) %d+") do
+            grList[#grList + 1] = { pc = tonumber(pc, 16), old = tonumber(old, 16), at = os.clock() }
+            grReadyAt = nil
+            log("guest restore: the game moves guest controller " .. pc .. " with our move; his new character will be held until his PC has loaded")
+        end
+    end
+    if #grList == 0 then return end
+    local keep = {}
+    for _, e in ipairs(grList) do
+        local c
+        for _, x in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+            if valid(x) and try(function() return x:GetAddress() end) == e.pc then c = x end
+        end
+        local p = valid(c) and try(function() return c.Pawn end) or nil
+        local pa = valid(p) and name(p):find("BP_Player_C", 1, true) and try(function() return p:GetAddress() end) or nil
+        local gm = pa and try(function() return p.CharacterMovement end) or nil
+        if pa and pa ~= e.old and not e.held then
+            e.held = p; e.heldAt = os.clock()
+            if valid(gm) then pcall(function() gm:StopMovementImmediately() end); pcall(function() gm:SetMovementMode(5, 0) end) end
+            pcall(function() c:ClientMessage("CoopRestoreWait", FName("None"), 0) end)
+            log("guest restore: his new character " .. name(p) .. " is here -> held until his PC reports its levels loaded")
+        end
+        if e.held and valid(gm) and try(function() return gm.MovementMode end) ~= 5 and not (grReadyAt and grReadyAt >= e.heldAt) then
+            pcall(function() gm:StopMovementImmediately() end); pcall(function() gm:SetMovementMode(5, 0) end)
+        end
+        local done = false
+        if e.held and ((grReadyAt and grReadyAt >= e.heldAt) or os.clock() - e.heldAt > 20) then
+            if valid(e.held) then
+                local hm = try(function() return e.held.CharacterMovement end)
+                if valid(hm) then pcall(function() hm:SetMovementMode(1, 0) end) end
+            end
+            log("guest restore: " .. (valid(e.held) and name(e.held) or "his character") .. " released (" ..
+                ((grReadyAt and grReadyAt >= e.heldAt) and "his PC has the levels" or "no report within 20 s") .. ")")
+            done = true
+        elseif not e.held and os.clock() - e.at > 120 then
+            log("guest restore: no new character for guest controller " .. string.format("%X", e.pc) .. " within 120 s -> given up"); done = true
+        end
+        if not done then keep[#keep + 1] = e end
+    end
+    grList = keep
+end
 function chainFollowTick()
     if hostInControlNow() then hicSince = hicSince or os.clock() else hicSince = nil end
-    if not iniHas("chain_follow=1") or not iniHas("group_teleport=1") then return end
+    if not iniHas("chain_follow=1") or not iniHas("group_teleport=1") or iniHas("guest_restore=1") then return end
     local gs = FindFirstOf("BP_AppGameState_C")
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     local pc = localPC()
@@ -4606,6 +4680,7 @@ end
 local function groupTeleport()
     gtPending = pendingTp ~= nil   -- (global copy for groupRespawn, which sits above the pendingTp local)
     pcall(chainFollowTick)
+    pcall(guestRestoreTick)
     pcall(progressMirrorTick)
     pcall(fallVoiceTick)
     pcall(itemCensusTick)
@@ -5185,6 +5260,7 @@ pcall(function()
         local text = try(function() return s:get():ToString() end)
         if text == "CoopTeleportFade" then tpfMessageAt = os.clock() end
         if text == "CoopTeleportCancel" then tpfCancelAt = os.clock() end
+        if text == "CoopRestoreWait" then grWaitAt = os.clock(); grStable = nil; log("guest restore: the host moved us with its own move -> reporting once our levels are loaded") end
         local busy = text and text:match("^CoopBusy:(%d)$")
         if busy then vmCmd("otherbusy " .. busy) end
     end)
@@ -6765,6 +6841,9 @@ function fsHostIn()
                 else pcall(pvStart, pty, true, pstory) end
             elseif kind == 30 then
                 vmCmd("otherbusy " .. tostring(data))
+            elseif kind == 31 then
+                grReadyAt = os.clock()
+                log("guest restore: the guest's PC reports its levels loaded")
             elseif kind == 24 or kind == 25 or kind == 26 or kind == 27 or kind == 29 then
                 local okd, ed = pcall(hostDoorIn, kind, data)
                 if not okd then log("door/Mistle relay ERROR " .. tostring(ed):sub(1, 160)) end

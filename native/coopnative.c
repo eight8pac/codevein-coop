@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <share.h>
 #include <string.h>
+#include <math.h>
 #include "MinHook.h"
 
 #define ADDR_EXEC_GET_RESCUE_SIGNAL_STATE 0x140A04EC0ULL
@@ -106,6 +107,10 @@ static volatile LONG g_guest_flow_dedupe;          // guest_flow_dedupe=1 (guest
 static volatile LONG g_coop_keep;                  // coop_keep=1 (both roles; 11-27 owner: the connection should persist)
 static volatile LONG g_guest_skip_bc;              // guest_skip_bc_scene=1 (guest only; fallback B, 11-27)
 static volatile LONG g_mem_solo;                   // memory_solo_setup=1 (both roles, 11-27): memory characters take the solo setup, v5 off
+static volatile LONG g_guest_restore;              // guest_restore=1 (host, 11-27): the game's own player move for the guests too
+static volatile LONG g_quiet_arrival;              // quiet_arrival=1 (both, 11-27): "{guestname} has rushed over" / "You have come to the aid" only at the join
+static volatile LONG g_in_spawn_impl;              // inside the Mistle / menu teleport (RequestPlayerSpawnToCheckPoint impl)
+static volatile ULONGLONG g_quiet_until;
 static volatile ULONGLONG g_own_death_at, g_keep_veto_at;
 static volatile ULONGLONG g_window_processed_at, g_buddymenu_at, g_partner_hold_at;
 static volatile uintptr_t g_talk_scenes[16];   // talk/menu scenes for the partner vote (defined again further down)
@@ -1238,7 +1243,10 @@ static uint64_t detour_spawn_impl(void *self, int64_t field, int64_t point, void
         FILE *hf = fopen(hp, "w");
         if (hf) { fputs("1", hf); fclose(hf); }
     }
-    return g_orig_spawn_impl(self, field, point, d, e, f, g, h, i, j, k, l);
+    InterlockedIncrement(&g_in_spawn_impl);
+    uint64_t rr = g_orig_spawn_impl(self, field, point, d, e, f, g, h, i, j, k, l);
+    InterlockedDecrement(&g_in_spawn_impl);
+    return rr;
 }
 // Second far-teleport test: with that veto the same area-entry code went on to 0x1409F1BA0 (called from 0x146D62972, result
 // unused), which showed "multiplayer is not possible in this area" and ended co-op through a Blueprint path (state 0x1F from
@@ -1845,6 +1853,17 @@ static uint8_t detour_multiplay(void *ctx) {
         if (InterlockedIncrement(&npc_solo) <= 60)
             logf_("hb: NPC 0x%llX takes the solo setup (reports %d)", (unsigned long long)(uintptr_t)ctx, readable((uintptr_t)ctx + 0xB9C, 4) ? *(int *)((uintptr_t)ctx + 0xB9C) : -1);
         return 0;
+    }
+    // (11-27) the arrival notice ("{guestname} has rushed over to assist you" / "You have come to the aid of {hostname}", 0x146354200):
+    // its IsOnlineMultiplay check guards only the notice (false -> the function returns). With quiet_arrival=1 it is shown at the join
+    // only: not after 90 s in the session, nor within a minute of a guest restore
+    if (r && caller == 0x146354205ULL && g_quiet_arrival) {
+        ULONGLONG nq = GetTickCount64();
+        if (nq < g_quiet_until || (g_coop_on && nq - g_coop_at > 90000)) {
+            static volatile LONG qn;
+            if (InterlockedIncrement(&qn) <= 30) logf_("arrival notice skipped (quiet_arrival: not the join)");
+            return 0;
+        }
     }
     // (11-27 15:09 both PCs crashed at the memory skip: "NumInCharacterSetup > 0") v5 had set the setup counter to 0 while 3
     // characters were still in setup (host 15:08:48.7, guest 15:08:55.1); when they finished at the memory end the counter went below 0.
@@ -2847,6 +2866,10 @@ static void read_settings(void) {
     LONG ckp = have_ini && strstr(buf, "coop_keep=1") != NULL;
     LONG gsb = have_ini && as_guest && strstr(buf, "guest_skip_bc_scene=1") != NULL;
     LONG mss = have_ini && strstr(buf, "memory_solo_setup=1") != NULL;
+    LONG grs = have_ini && !as_guest && strstr(buf, "guest_restore=1") != NULL;
+    if (InterlockedExchange(&g_guest_restore, grs) != grs) logf_("setting guest_restore = %ld", grs);
+    LONG qar = have_ini && strstr(buf, "quiet_arrival=1") != NULL;
+    if (InterlockedExchange(&g_quiet_arrival, qar) != qar) logf_("setting quiet_arrival = %ld", qar);
     if (InterlockedExchange(&g_mem_solo, mss) != mss) logf_("setting memory_solo_setup = %ld", mss);
     if (InterlockedExchange(&g_guest_skip_bc, gsb) != gsb) logf_("setting guest_skip_bc_scene = %ld", gsb);
     if (InterlockedExchange(&g_coop_keep, ckp) != ckp) logf_("setting coop_keep = %ld", ckp);
@@ -3217,6 +3240,106 @@ static void pn_read(void) {
     InterlockedExchange(&g_pn_keys, keys && have);
     logf_("piano: %s, component 0x%llX, pose offset 0x%X, record %d, our keys %d (%d keys read, %d unknown names), other pianist 0x%llX, us 0x%llX",
           have ? "ready" : "not ready", ak, off, rec, keys, nk, unknown, ranim, manim);
+}
+// Guest restore (11-27, guest_restore=1, host). The game moves the host through one routine (decompiled, NOTES 11-27): the game mode's
+// RequestPlayerSpawn 0x1407BFFC0 (body 0x146D3FC30) drops the request while its PlayerSpawner (+0x480) is still running, else spawns a
+// PlayerSpawner at the spot and starts it (0x14060DB50): the controller's old body is destroyed at once, the controller possesses the
+// placeholder (no body: nothing can fall), the placeholder is moved there by a deferred teleport (the loading wait) and the new body is
+// created at its end. The guests kept their bodies through the level change (held in the air, brought later). Now, when the game
+// starts such a move for the host and a guest is more than 40 m from the spot, the same move is started for his controller right after
+// it, 1.2 m to the right of the host's spot, without the appear effect (as the host's): the slot is cleared for that call and the host's
+// placeholder put back into it, so both run side by side (the watcher keeps it there). Mistle / menu teleports (group teleport) and the
+// respawn after our own death are left alone. CoopProbe then holds his new body until his PC reports the levels around it loaded.
+#define ADDR_GM_PLAYER_SPAWN 0x1407BFFC0ULL
+typedef void (*gmspawn_fn)(void *gm, void *ctrl, const float *loc, const float *rot, const float *ctlrot, uint8_t skip);
+static gmspawn_fn g_orig_gm_spawn;
+static volatile LONG g_gr_nested;
+static volatile uintptr_t g_gr_gm, g_gr_host_spawner, g_gr_guest_spawner;
+static volatile ULONGLONG g_gr_at;
+// alive = in the object array under that index and not pending kill (the check the game mode makes on its slot)
+static int obj_alive(uintptr_t o) {
+    if (!o || !readable(o, 0x10)) return 0;
+    int idx = *(int *)(o + 0xC), num = *(volatile int *)0x14429EC5CULL;
+    uintptr_t items = *(volatile uintptr_t *)0x14429EC50ULL;
+    if (idx < 0 || idx >= num || !items || !readable(items + (uintptr_t)idx * 0x18, 0x10)) return 0;
+    uintptr_t it = items + (uintptr_t)idx * 0x18;
+    return *(uintptr_t *)it == o && ((*(uint32_t *)(it + 8) >> 29) & 1) == 0;
+}
+static void detour_gm_spawn(void *gm, void *ctrl, const float *loc, const float *rot, const float *ctlrot, uint8_t skip) {
+    uintptr_t g = (uintptr_t)gm;
+    uintptr_t before = readable(g + 0x480, 8) ? *(volatile uintptr_t *)(g + 0x480) : 0;
+    int busy = before && obj_alive(before);
+    g_orig_gm_spawn(gm, ctrl, loc, rot, ctlrot, skip);
+    if (g_gr_nested) return;
+    uintptr_t after = readable(g + 0x480, 8) ? *(volatile uintptr_t *)(g + 0x480) : 0;
+    int accepted = !busy && after && after != before;
+    int ours = !ctrl || (uintptr_t)ctrl == g_host_pc;
+    static volatile LONG logs;
+    if (InterlockedIncrement(&logs) <= 300)
+        logf_("player move: game mode spawn for %s at %.0f,%.0f,%.0f yaw %.0f, skipAppear %u -> %s (slot 0x%llX)",
+              !ctrl ? "player 0" : ours ? "our controller" : "another controller", loc ? loc[0] : 0, loc ? loc[1] : 0, loc ? loc[2] : 0,
+              rot ? rot[1] : 0, skip, accepted ? "placeholder started" : busy ? "DROPPED (a move is still running)" : "nothing started",
+              (unsigned long long)after);
+    if (!accepted || !ours || !g_guest_restore || !g_coop_host || !g_coop_on || !loc) return;
+    ULONGLONG now = GetTickCount64();
+    if (g_in_spawn_impl || (g_tp_started_at && now - g_tp_started_at < 30000) || (g_hb_at && now - g_hb_at < 30000)) {
+        logf_("guest restore: a Mistle / menu teleport -> the group teleport handles the guests"); return;
+    }
+    if (g_own_death_at && now - g_own_death_at < 60000) { logf_("guest restore: our respawn after a death -> guests left alone"); return; }
+    char buf[1500];
+    if (!read_small_file("CoopNative.tpinfo", buf, sizeof buf)) { logf_("guest restore: no CoopNative.tpinfo -> no guests known"); return; }
+    int moved = 0;
+    for (char *q = strstr(buf, "gpc "); q; q = strstr(q + 4, "gpc ")) {
+        uintptr_t pc = (uintptr_t)strtoull(q + 4, NULL, 16);
+        if (!obj_alive(pc) || !readable(pc + 0x388, 8)) continue;
+        uintptr_t pawn = *(uintptr_t *)(pc + 0x388);
+        if (!pawn || !obj_alive(pawn)) { logf_("guest restore: guest controller 0x%llX has no character -> left alone", (unsigned long long)pc); continue; }
+        float d = -1;
+        if (readable(pawn + 0x170, 8)) {
+            uintptr_t rc = *(uintptr_t *)(pawn + 0x170);
+            if (rc && readable(rc + 0x164, 12)) {
+                const float *p = (const float *)(rc + 0x164);
+                d = sqrtf((p[0] - loc[0]) * (p[0] - loc[0]) + (p[1] - loc[1]) * (p[1] - loc[1]) + (p[2] - loc[2]) * (p[2] - loc[2])) / 100.0f;
+            }
+        }
+        if (d >= 0 && d <= 40.0f) { logf_("guest restore: guest %.0f m from the spot -> stays (his levels do not change)", d); continue; }
+        float yaw = rot ? rot[1] : 0, yr = yaw * 3.14159265f / 180.0f;
+        float spot[3] = { loc[0] - sinf(yr) * 120.0f, loc[1] + cosf(yr) * 120.0f, loc[2] };
+        float zr[3] = { 0, yaw, 0 };
+        *(volatile uintptr_t *)(g + 0x480) = 0;
+        InterlockedExchange(&g_gr_nested, 1);
+        g_orig_gm_spawn(gm, (void *)pc, spot, zr, ctlrot ? ctlrot : zr, 1);
+        InterlockedExchange(&g_gr_nested, 0);
+        uintptr_t gs = *(volatile uintptr_t *)(g + 0x480);
+        *(volatile uintptr_t *)(g + 0x480) = after;
+        g_quiet_until = now + 60000;
+        logf_("guest restore: guest controller 0x%llX (%.0f m from the spot, old character 0x%llX) gets the same move: placeholder 0x%llX at %.0f,%.0f,%.0f%s",
+              (unsigned long long)pc, d, (unsigned long long)pawn, (unsigned long long)gs, spot[0], spot[1], spot[2],
+              gs && gs != after ? "; ours keeps the slot" : "  *** no placeholder started ***");
+        char mp[MAX_PATH + 32];
+        snprintf(mp, sizeof mp, "%sCoopNative.grestore", g_dir);
+        FILE *mf = fopen(mp, "a");
+        if (mf) { fprintf(mf, "%llX %llX %llu\n", (unsigned long long)pc, (unsigned long long)pawn, (unsigned long long)now); fclose(mf); }
+        if (gs && gs != after) { g_gr_guest_spawner = gs; moved++; }
+    }
+    if (moved) { g_gr_gm = g; g_gr_host_spawner = after; g_gr_at = now; }
+}
+static void guest_restore_watch(void) {
+    uintptr_t g = g_gr_gm, h = g_gr_host_spawner, s = g_gr_guest_spawner;
+    if (!g) return;
+    ULONGLONG now = GetTickCount64();
+    if (s && !obj_alive(s)) { g_gr_guest_spawner = 0; logf_("guest restore: the guest's placeholder finished (%.1f s)", (now - g_gr_at) / 1000.0); }
+    if (h) {
+        if (!obj_alive(h) || now - g_gr_at > 180000) {
+            g_gr_host_spawner = 0;
+            logf_("guest restore: our placeholder finished (%.1f s, slot now 0x%llX)", (now - g_gr_at) / 1000.0,
+                  readable(g + 0x480, 8) ? (unsigned long long)*(volatile uintptr_t *)(g + 0x480) : 0ULL);
+        } else if (readable(g + 0x480, 8) && *(volatile uintptr_t *)(g + 0x480) != h) {
+            logf_("guest restore: slot changed to 0x%llX while our placeholder runs -> put back", (unsigned long long)*(volatile uintptr_t *)(g + 0x480));
+            *(volatile uintptr_t *)(g + 0x480) = h;
+        }
+    }
+    if (!g_gr_host_spawner && !g_gr_guest_spawner) g_gr_gm = 0;
 }
 static int install(const char *name, uint64_t addr, const char *expect16, void *detour, void **orig) {
     const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
@@ -3721,7 +3844,7 @@ static void gift_note(int i, void *c, void *st) {
         if (!g_host_pc && g_keep_outro) { write_guestmem(1); logf_("memory: guest memory window open (CoopProbe unlocks his input)"); }
         if (g_host_pc) relay_append("memstart");
     }
-    if (g_keep_outro && g_group_teleport && g_memstart_tp && strstr(g_gift_name[i], "PlayMemoryResidue")) {
+    if (g_keep_outro && g_group_teleport && g_memstart_tp && !g_guest_restore && strstr(g_gift_name[i], "PlayMemoryResidue")) {
         // (11-26 20:53) with the loading-screen gate (added for Mistle teleports, after the Ridge memory tests) the host waited 60 s
         // on its loading screen for a "level ready" that a guest never reports for a memory, and the guest hung in the air
         logf_("memory start: guest follows like a group teleport (quiet: no loading-screen gate)");
@@ -4091,10 +4214,9 @@ static void late_note(int i, void *c, void *st) {
     if (strstr(g_late_name[i], "FinishMuseum") && g_memory_at && g_museum_actor && (uintptr_t)c == g_museum_actor) {
         g_memory_at = 0;
         if (g_keep_outro && g_group_teleport) {
-            logf_("memory end: v5 off; guest follows the host back like a group teleport");
+            logf_("memory end: v5 off; guest follows the host back %s", g_guest_restore ? "(guest restore: with the game's move)" : "like a group teleport");
             relay_append("memend");
-            write_teleport_marker("start memend");
-            InterlockedExchange(&g_tp_pending, 1);
+            if (!g_guest_restore) { write_teleport_marker("start memend"); InterlockedExchange(&g_tp_pending, 1); }
         }
     }
     if (InterlockedIncrement(&g_late_count[i]) <= 100)
@@ -5187,6 +5309,9 @@ static DWORD WINAPI worker(LPVOID unused) {
     // (11-27 09:40) 0x140C3EEC0 is only a jump to the real FDebug::AssertFailed at 0x1494F9D20 (it builds "Assertion failed: %s
     // [File:%s] [Line: %i]", 0x143025E00); the obfuscated inlined checks call the real function directly, past a hook on the jump,
     // so the guard hooks the real function now (first instruction mov [rsp+20h],r9 = 5 bytes): every caller, the same detour
+    // the game's player move (11-27): logged always (what moves whom, when); the guest restore acts only with guest_restore=1
+    install("GameModePlayerSpawn", ADDR_GM_PLAYER_SPAWN,
+            "\xE9\x6B\xFC\x57\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_gm_spawn, (void **)&g_orig_gm_spawn);
     install("AssertFatal", 0x1494F9D20ULL,
             "\x4C\x89\x4C\x24\x20\x53\x55\x56\x41\x56\xB8\x68\x29\x00\x00\xE8", (void *)detour_assert_fatal, (void **)&g_orig_assert_fatal);
     install("AppearFinish", 0x1405B07B0ULL,
@@ -5267,10 +5392,9 @@ static DWORD WINAPI worker(LPVOID unused) {
             if (m && m == mus_seen && g_memory_at && (!readable(m, 8) || *(uintptr_t *)m != mus_vt)) {
                 g_memory_at = 0; g_museum_actor = 0;
                 if (g_keep_outro && g_group_teleport) {
-                    logf_("memory end (museum actor gone): v5 off; guest follows the host back like a group teleport");
+                    logf_("memory end (museum actor gone): v5 off; guest follows the host back %s", g_guest_restore ? "(guest restore: with the game's move)" : "like a group teleport");
                     relay_append("memend");
-                    write_teleport_marker("start memend");
-                    InterlockedExchange(&g_tp_pending, 1);
+                    if (!g_guest_restore) { write_teleport_marker("start memend"); InterlockedExchange(&g_tp_pending, 1); }
                 }
             }
         }
@@ -5296,6 +5420,7 @@ static DWORD WINAPI worker(LPVOID unused) {
                 *(volatile uint64_t *)0x14413C410ULL = *(volatile uint64_t *)0x144194140ULL;
             }
         }
+        guest_restore_watch();
         // with memory_solo_setup: v5 is off; log (once per memory) if the host's memory character is still unstarted 3 s in
         {
             static ULONGLONG v5d_for;
