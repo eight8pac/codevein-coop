@@ -101,6 +101,7 @@ static int restui_fresh(void) { return g_restui_on && GetTickCount64() - g_restu
 static volatile LONG g_coop_on;
 static volatile LONG g_coop_host;
 static volatile ULONGLONG g_coop_at, g_vest_menu_at;
+static volatile ULONGLONG g_coop_since;   // (11-27) when co-op came on (g_coop_at is the last "coop" line, refreshed all the time)
 static volatile LONG g_partner_vote;   // partner vote (defined again with its code further down)
 static volatile LONG g_guest_story_partner_skip;   // guest_story_partner_skip=1 (guest only; story audit 11-27)
 static volatile LONG g_guest_flow_dedupe;          // guest_flow_dedupe=1 (guest only; 11-27 co-op chain trace)
@@ -1865,7 +1866,9 @@ static uint8_t detour_multiplay(void *ctx) {
     // only: not after 90 s in the session, nor within a minute of a guest restore
     if (r && caller == 0x146354205ULL && g_quiet_arrival) {
         ULONGLONG nq = GetTickCount64();
-        if (nq < g_quiet_until || (g_coop_on && nq - g_coop_at > 90000)) {
+        // (11-27 21:41 owner: at the Home Base cutscene he got "You have come to the aid of" again) the session age was measured from
+        // g_coop_at, which every "coop" line refreshes: never 90 s old. On his PC nothing else kept it quiet. Now from g_coop_since.
+        if (nq < g_quiet_until || (g_coop_on && g_coop_since && nq - g_coop_since > 90000)) {
             static volatile LONG qn;
             if (InterlockedIncrement(&qn) <= 30) logf_("arrival notice skipped (quiet_arrival: not the join)");
             return 0;
@@ -2740,6 +2743,7 @@ static void run_command(char *buf) {
     } else if (strncmp(buf, "coop ", 5) == 0) {
         LONG on = buf[5] == '1', host = strstr(buf, "host") != NULL;
         if (on != g_coop_on || host != g_coop_host) logf_("co-op flag: %s", on ? (host ? "we host, guests here" : "we are a guest") : "alone");
+        if (!on) g_coop_since = 0; else if (!g_coop_on || !g_coop_since) g_coop_since = GetTickCount64();
         g_coop_on = on; g_coop_host = host; g_coop_at = GetTickCount64();
     } else if (strncmp(buf, "restui ", 7) == 0) {
         LONG on = buf[7] == '1', host = strstr(buf, "host") != NULL;
@@ -3312,7 +3316,20 @@ static void detour_gm_spawn(void *gm, void *ctrl, const float *loc, const float 
                 d = sqrtf((p[0] - loc[0]) * (p[0] - loc[0]) + (p[1] - loc[1]) * (p[1] - loc[1]) + (p[2] - loc[2]) * (p[2] - loc[2])) / 100.0f;
             }
         }
-        if (d >= 0 && d <= 40.0f) { logf_("guest restore: guest %.0f m from the spot -> stays (his levels do not change)", d); continue; }
+        if (d >= 0 && d <= 40.0f) {
+            if (!g_gr_together) {
+                // (11-27 21:42) near here is not near on his PC: the Home Base cutscene had moved his own character to 0,0,0 on his PC (the
+                // character creation scene) with movement None, and left it there. His PC is asked where its own character is (CoopProbe);
+                // not with ours -> the same staged move as a far one.
+                logf_("guest restore: guest %.0f m from the spot here -> stays; his PC is asked where its own character is", d);
+                char np[MAX_PATH + 32];
+                snprintf(np, sizeof np, "%sCoopNative.grestore", g_dir);
+                FILE *nf = fopen(np, "a");
+                if (nf) { fprintf(nf, "%llX %llX %llu N %.0f %.0f %.0f %.1f\n", (unsigned long long)pc, (unsigned long long)pawn, (unsigned long long)now,
+                                  loc[0], loc[1], loc[2], rot ? rot[1] : 0.0f); fclose(nf); }
+            } else logf_("guest restore: guest %.0f m from the spot -> stays (his levels do not change)", d);
+            continue;
+        }
         float yaw = rot ? rot[1] : 0, yr = yaw * 3.14159265f / 180.0f;
         float spot[3] = { loc[0] - sinf(yr) * 120.0f, loc[1] + cosf(yr) * 120.0f, loc[2] };
         if (!g_gr_together) {

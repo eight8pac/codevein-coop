@@ -4601,6 +4601,37 @@ function grFloorGate(e)
 end
 grList, grWaitAt, grStable, grReadyAt = {}, nil, nil, nil
 function guestRestoreTick()
+    if grWhereAt then
+        -- (11-27) the host asks where our own character is after its move next to us: once no scene has played for 1.5 s (15 s at
+        -- most), "not with the host's" = more than 40 m from the host's character here, or our movement None (a cutscene's leftover)
+        local playing = false
+        for _, sp in ipairs(FindAllOf("LevelSequencePlayer") or {}) do
+            if valid(sp) and try(function() return sp:IsPlaying() end) then playing = true; break end
+        end
+        if playing then grWhereQuiet = nil else grWhereQuiet = grWhereQuiet or os.clock() end
+        if (grWhereQuiet and os.clock() - grWhereQuiet >= 1.5) or os.clock() - grWhereAt > 15 then
+            local me = try(function() return localPC().Pawn end)
+            local ml = valid(me) and name(me):find("BP_Player_C", 1, true) and try(function() return me:K2_GetActorLocation() end) or nil
+            local ma = valid(me) and try(function() return me:GetAddress() end)
+            local best
+            for _, x in ipairs(FindAllOf("BP_Player_C") or {}) do
+                if valid(x) and not name(x):find("Default__", 1, true) and try(function() return x:GetAddress() end) ~= ma then
+                    local xl = try(function() return x:K2_GetActorLocation() end)
+                    if ml and xl then
+                        local dd = math.sqrt((ml.X - xl.X) ^ 2 + (ml.Y - xl.Y) ^ 2 + (ml.Z - xl.Z) ^ 2) / 100
+                        if not best or dd < best then best = dd end
+                    end
+                end
+            end
+            local mode = ml and try(function() return me.CharacterMovement.MovementMode end) or nil
+            local code = (ml and best and best > 40 and 1 or 0) + (ml and mode == 0 and 2 or 0)
+            fsToHost(32, code)
+            log(string.format("guest restore: the host asked where our character is: %s at %s, %s m from the host's, movement %s -> %s",
+                valid(me) and name(me) or "none", ml and string.format("%.0f,%.0f,%.0f", ml.X, ml.Y, ml.Z) or "-", best and string.format("%.0f", best) or "?",
+                tostring(mode), code == 0 and "with the host" or "NOT with the host (asking for the move)"))
+            grWhereAt, grWhereQuiet = nil, nil
+        end
+    end
     if grWaitAt then
         local me = try(function() return localPC().Pawn end)
         local ok = valid(me) and name(me):find("BP_Player_C", 1, true) ~= nil
@@ -4647,11 +4678,12 @@ function guestRestoreTick()
             local pc, old, rest = line:match("^(%x+) (%x+) %d+(.*)$")
             if pc then
                 local staged = rest:find("S", 1, true) ~= nil
-                local sx, sy, sz, syaw = rest:match("S%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)")
-                grList[#grList + 1] = { pc = tonumber(pc, 16), old = tonumber(old, 16), at = os.clock(), staged = staged,
+                local check = rest:find("N", 1, true) ~= nil
+                local sx, sy, sz, syaw = rest:match("[SN]%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)")
+                grList[#grList + 1] = { pc = tonumber(pc, 16), old = tonumber(old, 16), at = os.clock(), staged = staged, check = check,
                     spot = sx and { X = tonumber(sx), Y = tonumber(sy), Z = tonumber(sz), Yaw = tonumber(syaw) } or nil }
                 grReadyAt = nil
-                log("guest restore: " .. (staged and ("our move is far from guest controller " .. pc .. ": his old character is held where it is; his own move follows once our new character is here and his PC has loaded")
+                log("guest restore: " .. (check and ("our move is next to guest controller " .. pc .. " here -> asking his PC where its own character is") or staged and ("our move is far from guest controller " .. pc .. ": his old character is held where it is; his own move follows once our new character is here and his PC has loaded")
                     or ("the game moves guest controller " .. pc .. " with our move; his new character will be held until his PC has loaded")))
             end
         end
@@ -4666,6 +4698,27 @@ function guestRestoreTick()
         local p = valid(c) and try(function() return c.Pawn end) or nil
         local pa = valid(p) and name(p):find("BP_Player_C", 1, true) and try(function() return p:GetAddress() end) or nil
         local gm = pa and try(function() return p.CharacterMovement end) or nil
+        if e.check and not e.staged then
+            local drop = false
+            if not e.checkSent then
+                e.checkSent = os.clock()
+                pcall(function() c:ClientMessage("CoopWhereCheck", FName("None"), 0) end)
+            elseif grWhere and grWhere.at >= e.checkSent then
+                if grWhere.code ~= 0 then
+                    e.staged, e.at = true, os.clock()
+                    log("guest restore: his PC says its own character is not with ours (" .. ((grWhere.code % 2 == 1) and "far away" or "") ..
+                        ((grWhere.code >= 2) and " movement None" or "") .. ") -> his move follows")
+                else
+                    drop = true; log("guest restore: his PC says its own character is with ours -> nothing to do")
+                end
+            elseif os.clock() - e.checkSent > 25 then
+                drop = true; log("guest restore: no answer from his PC within 25 s -> left as he is")
+            end
+            if not e.staged then
+                if not drop then keep[#keep + 1] = e end
+                goto grnext
+            end
+        end
         if e.staged and not e.movedAt and pa == e.old then
             -- staged (11-27): his old character waits where it is (held, visible); his move comes after ours
             if valid(gm) and try(function() return gm.MovementMode end) ~= 5 then
@@ -4733,8 +4786,56 @@ function guestRestoreTick()
             done = true
         end
         if not done then keep[#keep + 1] = e end
+        ::grnext::
     end
     grList = keep
+end
+-- (11-27 owner, temporary: "make it so that his character is invisible on my end ... for now the guests will only see the hosts
+-- character for all future cutscenes") host, cutscene_hide_guests=1: while a level sequence plays here, every guest character's mesh and
+-- what hangs on it are made invisible on THIS screen only (component visibility, not replicated; his PC is untouched); 1 s after the
+-- last sequence ended each part gets back the visibility it had.
+chList, chOffAt = {}, nil
+function chWalk(comp, rec, depth)
+    if not valid(comp) or depth > 5 or #rec > 80 then return end
+    local v = try(function() return comp.bVisible end)
+    rec[#rec + 1] = { c = comp, v = (v ~= false) }
+    local kids = try(function() return comp.AttachChildren end)
+    if kids then pcall(function() kids:ForEach(function(_, k) chWalk(k:get(), rec, depth + 1) end) end) end
+end
+function cutsceneHideTick()
+    if not iniHas("cutscene_hide_guests=1") then return end
+    local gs = FindFirstOf("BP_AppGameState_C")
+    if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
+    local playing = false
+    for _, sp in ipairs(FindAllOf("LevelSequencePlayer") or {}) do
+        if valid(sp) and try(function() return sp:IsPlaying() end) then playing = true; break end
+    end
+    local now = os.clock()
+    if playing then
+        chOffAt = nil
+        for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+            local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
+            local ga = valid(g) and name(g):find("BP_Player_C", 1, true) and try(function() return g:GetAddress() end) or nil
+            if ga and not chList[ga] then
+                local rec = {}
+                chWalk(try(function() return g.Mesh end), rec, 0)
+                local n = 0
+                for _, r in ipairs(rec) do if pcall(function() r.c:SetVisibility(false, false) end) then n = n + 1 end end
+                chList[ga] = { p = g, rec = rec }
+                log("cutscene: guest character " .. name(g) .. " made invisible on our screen (" .. n .. " of " .. #rec .. " part(s))")
+            end
+        end
+    elseif next(chList) then
+        chOffAt = chOffAt or now
+        if now - chOffAt >= 1.0 then
+            for _, h in pairs(chList) do
+                local n = 0
+                for _, r in ipairs(h.rec) do if valid(r.c) and pcall(function() r.c:SetVisibility(r.v, false) end) then n = n + 1 end end
+                log("cutscene over: " .. (valid(h.p) and name(h.p) or "a guest character (gone)") .. " visible again on our screen (" .. n .. " part(s))")
+            end
+            chList, chOffAt = {}, nil
+        end
+    end
 end
 function chainFollowTick()
     if hostInControlNow() then hicSince = hicSince or os.clock() else hicSince = nil end
@@ -4791,6 +4892,7 @@ local function groupTeleport()
     gtPending = pendingTp ~= nil   -- (global copy for groupRespawn, which sits above the pendingTp local)
     pcall(chainFollowTick)
     pcall(guestRestoreTick)
+    pcall(cutsceneHideTick)
     pcall(progressMirrorTick)
     pcall(fallVoiceTick)
     pcall(itemCensusTick)
@@ -5370,6 +5472,7 @@ pcall(function()
         local text = try(function() return s:get():ToString() end)
         if text == "CoopTeleportFade" then tpfMessageAt = os.clock() end
         if text == "CoopTeleportCancel" then tpfCancelAt = os.clock() end
+        if text == "CoopWhereCheck" then grWhereAt = os.clock(); grWhereQuiet = nil; log("guest restore: the host moved next to us -> it asks where our own character is (after the scene)") end
         if text == "CoopRestoreWait" then grWaitAt = os.clock(); grStable = nil; log("guest restore: the host moved us with its own move -> reporting once our levels are loaded") end
         local busy = text and text:match("^CoopBusy:(%d)$")
         if busy then vmCmd("otherbusy " .. busy) end
@@ -6951,6 +7054,9 @@ function fsHostIn()
                 else pcall(pvStart, pty, true, pstory) end
             elseif kind == 30 then
                 vmCmd("otherbusy " .. tostring(data))
+            elseif kind == 32 then
+                grWhere = { at = os.clock(), code = data }
+                log("guest restore: the guest's PC answers where its character is: " .. tostring(data))
             elseif kind == 31 then
                 grReadyAt = os.clock()
                 log("guest restore: the guest's PC reports its levels loaded")
