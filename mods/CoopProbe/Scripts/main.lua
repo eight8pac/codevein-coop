@@ -9675,6 +9675,28 @@ local function probeCommands()
                 end
             end
         end
+    elseif c == "bringspawn" then
+        -- (11-27 test aid) bring each guest next to us with the game's own move (RequestPlayerSpawn, no appear effect): a host-side
+        -- teleport ("bringto") does not reach his client (it kept its own position, the two fought: "invisible/visible twitching")
+        local gsb = FindFirstOf("BP_AppGameState_C")
+        local our = try(function() return localPC().Pawn end)
+        local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+        if not valid(gsb) or try(function() return gsb.Role end) ~= 3 or not valid(our) then log("bringspawn: host with a character only")
+        else
+            local loc, yaw = our:K2_GetActorLocation(), try(function() return our:K2_GetActorRotation().Yaw end) or 0
+            local k = 0
+            for _, cb in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+                if valid(cb) and not try(function() return cb:IsLocalController() end) then
+                    k = k + 1
+                    local yr = math.rad(yaw)
+                    local at = { X = loc.X - math.sin(yr) * 120 * k, Y = loc.Y + math.cos(yr) * 120 * k, Z = loc.Z + 5 }
+                    local r = { Pitch = 0, Yaw = yaw, Roll = 0 }
+                    local ok, e = pcall(function() helper:RequestPlayerSpawn(our, cb, at, r, r, false, true) end)
+                    log(string.format("bringspawn: %s -> %.0f %.0f %.0f %s", name(cb), at.X, at.Y, at.Z, ok and "called" or ("ERROR " .. tostring(e):sub(1, 100))))
+                end
+            end
+            if k == 0 then log("bringspawn: no guest") end
+        end
     elseif c:sub(1, 8) == "bringto " then
         local x, y, z = c:match("^bringto%s+(%-?[%d.]+)[,%s]+(%-?[%d.]+)[,%s]+(%-?[%d.]+)")
         local gsb = FindFirstOf("BP_AppGameState_C")

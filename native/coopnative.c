@@ -115,6 +115,8 @@ static volatile ULONGLONG g_gh_char_at;            // when it last changed
 static volatile LONG g_gw_host = 1;                // guest_wait_host_move (guest, default on; 0 = off)
 static volatile ULONGLONG g_special_poly_at;       // ScenarioManager:PlaySpecialPoly seen here (the blood code scene)
 static volatile ULONGLONG g_hb_npc_at;             // (11-27) Home Base levels coming (CoopProbe "hbnpc"): its NPCs take the solo setup, 5 min
+static volatile uintptr_t g_player_vt;             // vtable of a player character (our own pawn when it is one), for "every character but players"
+static volatile LONG g_bc_order = 1;               // bc_order_wait (both, default on; 0 = off)
 static volatile LONG g_iface_guard;                // iface_guard (both, default on; 11-27): interface lookups on freed objects answer "none"
 static volatile LONG g_quiet_arrival;              // quiet_arrival=1 (both, 11-27): "{guestname} has rushed over" / "You have come to the aid" only at the join
 static volatile LONG g_in_spawn_impl;              // inside the Mistle / menu teleport (RequestPlayerSpawnToCheckPoint impl)
@@ -1864,6 +1866,18 @@ static uint8_t detour_multiplay(void *ctx) {
     // on his PC 21 Home Base characters stayed in setup (+0xB84 holders 21), his new character never started (movement None, no view),
     // and opening the window later freed none (they do not ask again). CoopProbe now says "hbnpc" when the host's game tells his to
     // load Home Base levels, before they are created.
+    // (11-27 22:45 round 8) on his PC the 18 Home Base NPCs took that way and 20 characters still stayed in setup: the Home Base seat
+    // cameras (BP_Sitting*_Camera, AppCharacters; kit 173 had them take the solo setup, undone with the seat camera handover in kit 174),
+    // plus the sandbag and two side-quest characters. On a guest, within the "hbnpc" window, every character but a player character
+    // takes it (player characters keep the game's reports: the host's copy of his character waits for his PC's).
+    if (r && caller == 0x145DA0630ULL && !g_host_pc && g_hb_npc_at && GetTickCount64() - g_hb_npc_at < 300000 && ctx && readable((uintptr_t)ctx, 8) &&
+        g_player_vt && *(uintptr_t *)ctx != g_player_vt && *(uintptr_t *)ctx != 0x142CE5940ULL) {
+        static volatile LONG hb_any;
+        if (InterlockedIncrement(&hb_any) <= 60)
+            logf_("hb: character 0x%llX (vtable 0x%llX) takes the solo setup on the guest (reports %d)", (unsigned long long)(uintptr_t)ctx,
+                  (unsigned long long)*(uintptr_t *)ctx, readable((uintptr_t)ctx + 0xB9C, 4) ? *(int *)((uintptr_t)ctx + 0xB9C) : -1);
+        return 0;
+    }
     if (r && caller == 0x145DA0630ULL && ((g_hb_at && GetTickCount64() - g_hb_at < 300000) || (g_hb_npc_at && GetTickCount64() - g_hb_npc_at < 300000)) &&
         ctx && readable((uintptr_t)ctx, 8) && *(uint64_t *)ctx == 0x142D8C268ULL) {
         static volatile LONG npc_solo;
@@ -2899,6 +2913,8 @@ static void read_settings(void) {
     if (InterlockedExchange(&g_gr_together, grt) != grt) logf_("setting guest_restore_together = %ld", grt);
     LONG qar = have_ini && strstr(buf, "quiet_arrival=1") != NULL;
     if (InterlockedExchange(&g_quiet_arrival, qar) != qar) logf_("setting quiet_arrival = %ld", qar);
+    LONG bco = !(have_ini && strstr(buf, "bc_order_wait=0") != NULL);
+    if (InterlockedExchange(&g_bc_order, bco) != bco) logf_("setting bc_order_wait = %ld", bco);
     LONG gwh = !(have_ini && strstr(buf, "guest_wait_host_move=0") != NULL);
     if (InterlockedExchange(&g_gw_host, gwh) != gwh) logf_("setting guest_wait_host_move = %ld", gwh);
     LONG ifg = !(have_ini && strstr(buf, "iface_guard=0") != NULL);
@@ -3483,6 +3499,30 @@ static uintptr_t detour_ifl2(uintptr_t obj, uintptr_t iface, uint32_t idx, int *
 typedef void (*dtupd_fn)(void *self, void *resp);
 static dtupd_fn g_orig_dt_update;
 static void detour_dt_update(void *self, void *resp) {
+    // (11-27 22:45 round 8, owner: "i decided to do it as the host") the host closed its blood code screen first: its game went on to
+    // Home Base while his was still on that screen, and after his OK his Home Base cutscene never started; the host's waited for it.
+    // Round 7 (he closed first) worked. Now on both PCs: a deferred-teleport wait that is not the blood code scene's own waits while the
+    // other player's blood code scene still runs (his / the host's reports, "otherbusy"), 3 minutes at most: both go on together.
+    if (g_bc_order && g_coop_on) {
+        static uintptr_t ocur;
+        static ULONGLONG osince, olast;
+        static int ostate;   // 0 deciding, 1 holding, 2 passed
+        ULONGLONG now = GetTickCount64();
+        if ((uintptr_t)self != ocur || now - olast > 10000) { ocur = (uintptr_t)self; osince = now; ostate = 0; }
+        olast = now;
+        ULONGLONG ob = g_other_busy_at;
+        int other_busy = ob && now - ob < 2500;
+        int ours_bc = g_special_poly_at && now - g_special_poly_at < 3000;   // the blood code scene's own wait: never held here
+        if (ostate != 2) {
+            if (other_busy && !ours_bc && now - osince < 180000) {
+                if (ostate == 0) logf_("scene: the other player's blood code scene still runs -> our next step waits for it");
+                ostate = 1;
+                return;
+            }
+            if (ostate == 1) logf_("scene: the other player's blood code scene has ended -> our next step goes on (%.1f s)", (now - osince) / 1000.0);
+            ostate = 2;
+        }
+    }
     if (g_gw_host && !g_host_pc && g_coop_on) {
         static uintptr_t cur, start_char;
         static ULONGLONG since, last_call;
@@ -5604,6 +5644,14 @@ static DWORD WINAPI worker(LPVOID unused) {
             }
         }
         guest_restore_watch();
+        {
+            // the player character's vtable (our own pawn when it is a character, not the placeholder 0x142CE5940)
+            uintptr_t mp = g_host_pc ? (readable(g_host_pc + 0x388, 8) ? *(uintptr_t *)(g_host_pc + 0x388) : 0) : read_my_pawn();
+            if (mp && readable(mp, 8)) {
+                uintptr_t vt = *(uintptr_t *)mp;
+                if (vt && vt != 0x142CE5940ULL && vt != g_player_vt) { g_player_vt = vt; logf_("player character vtable 0x%llX", (unsigned long long)vt); }
+            }
+        }
         // with memory_solo_setup: v5 is off; log (once per memory) if the host's memory character is still unstarted 3 s in
         {
             static ULONGLONG v5d_for;
