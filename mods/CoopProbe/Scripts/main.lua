@@ -4600,11 +4600,22 @@ function grFloorGate(e)
     return ok3
 end
 grList, grWaitAt, grStable, grReadyAt = {}, nil, nil, nil
+-- (11-27 22:57 the host crashed inside UE4SS's object search at the memory start, as 11-03 / 11-27 22:22: more searches per second
+-- make it likelier) the role is looked up every 2 s, the guest's host-character search and the host's cutscene check run twice a second
+grRole, grRoleAt, grHcAt, chAt = nil, -1000, -1000, -1000
+function grRoleNow()
+    if os.clock() - grRoleAt >= 2 then
+        grRoleAt = os.clock()
+        local g = FindFirstOf("BP_AppGameState_C")
+        grRole = valid(g) and try(function() return g.Role end) or nil
+    end
+    return grRole
+end
 function guestRestoreTick()
     -- (11-27 round 5) guest: the host's character on our PC, for CoopNative's scene wait (guest_wait_host_move): "hostchar <addr>" on change
-    do
-        local gsx = FindFirstOf("BP_AppGameState_C")
-        if valid(gsx) and try(function() return gsx.Role end) ~= 3 then
+    if os.clock() - grHcAt >= 0.5 then
+        grHcAt = os.clock()
+        if grRoleNow() and grRoleNow() ~= 3 then
             local me0 = try(function() return localPC().Pawn end)
             local ma0 = valid(me0) and try(function() return me0:GetAddress() end) or nil
             local hc = 0
@@ -4684,8 +4695,7 @@ function guestRestoreTick()
         end
     end
     if not iniHas("guest_restore=1") then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
-    if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
+    if grRoleNow() ~= 3 then return end
     local path = WIN64 .. "\\plugins\\CoopNative.grestore"
     local f = io.open(path, "r")
     if f then
@@ -4842,8 +4852,9 @@ function chWalk(comp, rec, depth)
 end
 function cutsceneHideTick()
     if not iniHas("cutscene_hide_guests=1") then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
-    if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
+    if os.clock() - chAt < 0.5 then return end
+    chAt = os.clock()
+    if grRoleNow() ~= 3 then return end
     local playing = false
     for _, sp in ipairs(FindAllOf("LevelSequencePlayer") or {}) do
         if valid(sp) and try(function() return sp:IsPlaying() end) then playing = true; break end
