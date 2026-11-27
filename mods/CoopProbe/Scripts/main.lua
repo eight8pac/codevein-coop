@@ -4794,11 +4794,16 @@ end
 -- character for all future cutscenes") host, cutscene_hide_guests=1: while a level sequence plays here, every guest character's mesh and
 -- what hangs on it are made invisible on THIS screen only (component visibility, not replicated; his PC is untouched); 1 s after the
 -- last sequence ended each part gets back the visibility it had.
+-- v2 (11-27 21:58, owner: "constantly fading in and out of existence on my end and walking without an animation" after his new
+-- character came in the boss cutscene): v1 recorded each part's visibility once, when the character had just been created and some
+-- parts were still off (the game turns them on when its setup ends), and put those back to off after the cutscene, after the game had
+-- turned them on (the main mesh off = the clothes / hair that follow its pose freeze). Now only parts that are on are turned off, the
+-- walk is repeated while the scene plays (parts the game turns on or attaches later are caught too), and afterwards exactly the parts
+-- we turned off are turned on again; nothing else is touched.
 chList, chOffAt = {}, nil
 function chWalk(comp, rec, depth)
     if not valid(comp) or depth > 5 or #rec > 80 then return end
-    local v = try(function() return comp.bVisible end)
-    rec[#rec + 1] = { c = comp, v = (v ~= false) }
+    rec[#rec + 1] = comp
     local kids = try(function() return comp.AttachChildren end)
     if kids then pcall(function() kids:ForEach(function(_, k) chWalk(k:get(), rec, depth + 1) end) end) end
 end
@@ -4816,13 +4821,18 @@ function cutsceneHideTick()
         for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
             local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
             local ga = valid(g) and name(g):find("BP_Player_C", 1, true) and try(function() return g:GetAddress() end) or nil
-            if ga and not chList[ga] then
-                local rec = {}
+            if ga then
+                local h = chList[ga]
+                if not h then h = { p = g, off = {}, n = 0 }; chList[ga] = h end
+                local rec, added = {}, 0
                 chWalk(try(function() return g.Mesh end), rec, 0)
-                local n = 0
-                for _, r in ipairs(rec) do if pcall(function() r.c:SetVisibility(false, false) end) then n = n + 1 end end
-                chList[ga] = { p = g, rec = rec }
-                log("cutscene: guest character " .. name(g) .. " made invisible on our screen (" .. n .. " of " .. #rec .. " part(s))")
+                for _, comp in ipairs(rec) do
+                    local ca = try(function() return comp:GetAddress() end)
+                    if ca and try(function() return comp.bVisible end) == true and pcall(function() comp:SetVisibility(false, false) end) then
+                        if not h.off[ca] then h.off[ca] = comp; h.n = h.n + 1; added = added + 1 end
+                    end
+                end
+                if added > 0 and not h.logged then h.logged = true; log("cutscene: guest character " .. name(g) .. " made invisible on our screen (" .. added .. " of " .. #rec .. " part(s) were on)") end
             end
         end
     elseif next(chList) then
@@ -4830,8 +4840,8 @@ function cutsceneHideTick()
         if now - chOffAt >= 1.0 then
             for _, h in pairs(chList) do
                 local n = 0
-                for _, r in ipairs(h.rec) do if valid(r.c) and pcall(function() r.c:SetVisibility(r.v, false) end) then n = n + 1 end end
-                log("cutscene over: " .. (valid(h.p) and name(h.p) or "a guest character (gone)") .. " visible again on our screen (" .. n .. " part(s))")
+                for _, comp in pairs(h.off) do if valid(comp) and pcall(function() comp:SetVisibility(true, false) end) then n = n + 1 end end
+                if valid(h.p) then log("cutscene over: " .. name(h.p) .. " visible again on our screen (" .. n .. " of the " .. h.n .. " part(s) we turned off)") end
             end
             chList, chOffAt = {}, nil
         end

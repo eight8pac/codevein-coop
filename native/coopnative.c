@@ -110,6 +110,7 @@ static volatile LONG g_guest_skip_bc;              // guest_skip_bc_scene=1 (gue
 static volatile LONG g_mem_solo;                   // memory_solo_setup=1 (both roles, 11-27): memory characters take the solo setup, v5 off
 static volatile LONG g_guest_restore;              // guest_restore=1 (host, 11-27): the game's own player move for the guests too
 static volatile LONG g_gr_together;                // guest_restore_together=1 (host): his move started in the same call as ours (crashed 11-27 21:08)
+static volatile LONG g_iface_guard;                // iface_guard (both, default on; 11-27): interface lookups on freed objects answer "none"
 static volatile LONG g_quiet_arrival;              // quiet_arrival=1 (both, 11-27): "{guestname} has rushed over" / "You have come to the aid" only at the join
 static volatile LONG g_in_spawn_impl;              // inside the Mistle / menu teleport (RequestPlayerSpawnToCheckPoint impl)
 static volatile ULONGLONG g_quiet_until;
@@ -2884,6 +2885,8 @@ static void read_settings(void) {
     if (InterlockedExchange(&g_gr_together, grt) != grt) logf_("setting guest_restore_together = %ld", grt);
     LONG qar = have_ini && strstr(buf, "quiet_arrival=1") != NULL;
     if (InterlockedExchange(&g_quiet_arrival, qar) != qar) logf_("setting quiet_arrival = %ld", qar);
+    LONG ifg = !(have_ini && strstr(buf, "iface_guard=0") != NULL);
+    if (InterlockedExchange(&g_iface_guard, ifg) != ifg) logf_("setting iface_guard = %ld", ifg);
     if (InterlockedExchange(&g_mem_solo, mss) != mss) logf_("setting memory_solo_setup = %ld", mss);
     if (InterlockedExchange(&g_guest_skip_bc, gsb) != gsb) logf_("setting guest_skip_bc_scene = %ld", gsb);
     if (InterlockedExchange(&g_coop_keep, ckp) != ckp) logf_("setting coop_keep = %ld", ckp);
@@ -3384,6 +3387,51 @@ static void guest_restore_watch(void) {
         }
     }
     if (!g_gr_host_spawner && !g_gr_guest_spawner) g_gr_gm = 0;
+}
+// Interface lookup guard (11-27, both PCs; iface_guard=0 turns it off). Both guest crashes of the guest-restore rounds (21:08:15
+// his new character's BeginPlay; 21:59:48 the blood code scene's player check right after the skip) were the same read: 0x1474639B0
+// (call an interface on an object) -> 0x141AE4980 (thunk -> 0x14DF41EA0: the object's interface table at +0x2B0 / +0x2B8) on our
+// character that the host had just replaced, whose table pointed into freed memory (data 0x100000020). Here the object must still be
+// the one in the object list under its index, and its table's arrays readable (checked once per table, remembered): otherwise
+// "no such interface" (0), which every caller already handles.
+#define ADDR_IFACE_LOOKUP 0x141AE4980ULL
+typedef uintptr_t (*ifl_fn)(uintptr_t obj, uintptr_t iface, uint32_t idx);
+static ifl_fn g_orig_ifl;
+static volatile LONG g_iface_guard = 1;
+static struct { uintptr_t obj, tab, data, bits, map; } g_ifl_memo[128];
+static uintptr_t detour_ifl(uintptr_t obj, uintptr_t iface, uint32_t idx) {
+    if (!obj || !g_iface_guard) return g_orig_ifl(obj, iface, idx);
+    const char *why = NULL;
+    int i = *(volatile int *)(obj + 0xC);   // read by the caller just before this call too
+    int num = *(volatile int *)0x14429EC5CULL;
+    uintptr_t items = *(volatile uintptr_t *)0x14429EC50ULL;
+    uintptr_t tab = 0, map = 0;
+    if (i < 0 || i >= num || !items || *(volatile uintptr_t *)(items + (uintptr_t)i * 0x18) != obj) why = "not the object under its index any more (freed)";
+    else {
+        tab = *(volatile uintptr_t *)(obj + 0x2B0);
+        map = *(volatile uintptr_t *)(obj + 0x2B8);
+        if (tab) {
+            unsigned s = (unsigned)((obj >> 4) & 127);
+            if (!(g_ifl_memo[s].obj == obj && g_ifl_memo[s].tab == tab && g_ifl_memo[s].map == map &&
+                  *(volatile uintptr_t *)tab == g_ifl_memo[s].data && *(volatile uintptr_t *)(tab + 0x10) == g_ifl_memo[s].bits)) {
+                if (!readable(tab, 0x20)) why = "its interface table is not readable";
+                else {
+                    uintptr_t d = *(uintptr_t *)tab, b = *(uintptr_t *)(tab + 0x10);
+                    int n = *(int *)(tab + 8), nb = *(int *)(tab + 0x18);
+                    if (n < 0 || n > 4096 || (n > 0 && !readable(d, (size_t)n))) why = "its interface table points into freed memory";
+                    else if (nb < 0 || nb > 4096 || (nb > 0 && !readable(b, (size_t)nb * 0x18))) why = "its interface table's bit array points into freed memory";
+                    else if (map && !readable(map, 0x10)) why = "its interface map points into freed memory";
+                    else { g_ifl_memo[s].obj = obj; g_ifl_memo[s].tab = tab; g_ifl_memo[s].map = map; g_ifl_memo[s].data = d; g_ifl_memo[s].bits = b; }
+                }
+            }
+        }
+    }
+    if (!why) return g_orig_ifl(obj, iface, idx);
+    static volatile LONG n_logs;
+    if (InterlockedIncrement(&n_logs) <= 40)
+        logf_("crash guard: interface lookup on 0x%llX (%s; table 0x%llX, interface class 0x%llX, from 0x%llX) -> none",
+              (unsigned long long)obj, why, (unsigned long long)tab, (unsigned long long)iface, (unsigned long long)(uintptr_t)__builtin_return_address(0));
+    return 0;
 }
 static int install(const char *name, uint64_t addr, const char *expect16, void *detour, void **orig) {
     const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
@@ -5356,6 +5404,7 @@ static DWORD WINAPI worker(LPVOID unused) {
     // [File:%s] [Line: %i]", 0x143025E00); the obfuscated inlined checks call the real function directly, past a hook on the jump,
     // so the guard hooks the real function now (first instruction mov [rsp+20h],r9 = 5 bytes): every caller, the same detour
     // the game's player move (11-27): logged always (what moves whom, when); the guest restore acts only with guest_restore=1
+    install("InterfaceLookup", ADDR_IFACE_LOOKUP, "\xE9\x1B\xD5\x45\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_ifl, (void **)&g_orig_ifl);
     install("GameModePlayerSpawn", ADDR_GM_PLAYER_SPAWN,
             "\xE9\x6B\xFC\x57\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_gm_spawn, (void **)&g_orig_gm_spawn);
     install("AssertFatal", 0x1494F9D20ULL,
