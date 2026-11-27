@@ -108,6 +108,7 @@ static volatile LONG g_coop_keep;                  // coop_keep=1 (both roles; 1
 static volatile LONG g_guest_skip_bc;              // guest_skip_bc_scene=1 (guest only; fallback B, 11-27)
 static volatile LONG g_mem_solo;                   // memory_solo_setup=1 (both roles, 11-27): memory characters take the solo setup, v5 off
 static volatile LONG g_guest_restore;              // guest_restore=1 (host, 11-27): the game's own player move for the guests too
+static volatile LONG g_gr_together;                // guest_restore_together=1 (host): his move started in the same call as ours (crashed 11-27 21:08)
 static volatile LONG g_quiet_arrival;              // quiet_arrival=1 (both, 11-27): "{guestname} has rushed over" / "You have come to the aid" only at the join
 static volatile LONG g_in_spawn_impl;              // inside the Mistle / menu teleport (RequestPlayerSpawnToCheckPoint impl)
 static volatile ULONGLONG g_quiet_until;
@@ -2868,6 +2869,8 @@ static void read_settings(void) {
     LONG mss = have_ini && strstr(buf, "memory_solo_setup=1") != NULL;
     LONG grs = have_ini && !as_guest && strstr(buf, "guest_restore=1") != NULL;
     if (InterlockedExchange(&g_guest_restore, grs) != grs) logf_("setting guest_restore = %ld", grs);
+    LONG grt = have_ini && !as_guest && strstr(buf, "guest_restore_together=1") != NULL;
+    if (InterlockedExchange(&g_gr_together, grt) != grt) logf_("setting guest_restore_together = %ld", grt);
     LONG qar = have_ini && strstr(buf, "quiet_arrival=1") != NULL;
     if (InterlockedExchange(&g_quiet_arrival, qar) != qar) logf_("setting quiet_arrival = %ld", qar);
     if (InterlockedExchange(&g_mem_solo, mss) != mss) logf_("setting memory_solo_setup = %ld", mss);
@@ -3305,6 +3308,21 @@ static void detour_gm_spawn(void *gm, void *ctrl, const float *loc, const float 
         if (d >= 0 && d <= 40.0f) { logf_("guest restore: guest %.0f m from the spot -> stays (his levels do not change)", d); continue; }
         float yaw = rot ? rot[1] : 0, yr = yaw * 3.14159265f / 180.0f;
         float spot[3] = { loc[0] - sinf(yr) * 120.0f, loc[1] + cosf(yr) * 120.0f, loc[2] };
+        if (!g_gr_together) {
+            // (11-27 21:08 guest crash, AV in his new character's BeginPlay through an interface lookup on our OLD character, already
+            // gone on his PC) both old characters were destroyed in the same frame and both new ones arrived together. Staged now: his
+            // move is only queued here; CoopProbe holds his old character where it is, waits until our new character is here and his
+            // PC reports it has loaded, then starts the same move for him (RequestPlayerSpawn, no appear effect) next to us. That is
+            // the order of the last round (group respawn 4 s after our arrival), which did not crash there.
+            g_quiet_until = now + 120000;
+            logf_("guest restore: guest controller 0x%llX (%.0f m from the spot, old character 0x%llX) -> his move is queued until ours is done and his PC has loaded",
+                  (unsigned long long)pc, d, (unsigned long long)pawn);
+            char sp[MAX_PATH + 32];
+            snprintf(sp, sizeof sp, "%sCoopNative.grestore", g_dir);
+            FILE *sf = fopen(sp, "a");
+            if (sf) { fprintf(sf, "%llX %llX %llu S\n", (unsigned long long)pc, (unsigned long long)pawn, (unsigned long long)now); fclose(sf); }
+            continue;
+        }
         float zr[3] = { 0, yaw, 0 };
         *(volatile uintptr_t *)(g + 0x480) = 0;
         InterlockedExchange(&g_gr_nested, 1);

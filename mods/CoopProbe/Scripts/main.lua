@@ -4556,12 +4556,23 @@ cfArmed, cfLastCtl = true, nil
 -- Host: each controller listed in CoopNative.grestore gets a new character from that move; it is held still (flying, no gravity) and his
 -- PC is told (CoopRestoreWait); once his PC reports its levels loaded (kind 31), or after 20 s, it walks again. Guest: on CoopRestoreWait,
 -- reports (kind 31) when every streaming level that should be loaded and shown is, for 1 s, with a character of his own.
+-- Staged (default since the 11-27 21:08 guest crash; guest_restore_together=1 = the old same-call move): CoopNative only queues his move
+-- ("S" lines); his old character is held where it is, and his move (RequestPlayerSpawn without the appear effect, next to us) starts once
+-- our new character is here and his PC has reported (kind 31: levels loaded, our character there) or 20 s passed; up to 3 tries.
 grList, grWaitAt, grStable, grReadyAt = {}, nil, nil, nil
 function guestRestoreTick()
     if grWaitAt then
         local me = try(function() return localPC().Pawn end)
         local ok = valid(me) and name(me):find("BP_Player_C", 1, true) ~= nil
         local n = 0
+        -- (11-27 staged move) also the host's character must be here on our side (its new one after a move)
+        if ok then
+            local ma, other = try(function() return me:GetAddress() end), false
+            for _, x in ipairs(FindAllOf("BP_Player_C") or {}) do
+                if valid(x) and not name(x):find("Default__", 1, true) and try(function() return x:GetAddress() end) ~= ma then other = true end
+            end
+            if not other then ok = false end
+        end
         if ok then
             for _, l in ipairs(FindAllOf("LevelStreamingKismet") or {}) do
                 if valid(l) then
@@ -4574,7 +4585,7 @@ function guestRestoreTick()
         end
         if ok and n > 0 then grStable = grStable or os.clock() else grStable = nil end
         if (grStable and os.clock() - grStable >= 1.0) or os.clock() - grWaitAt > 30 then
-            log(string.format("guest restore: our levels are loaded (%d level(s)%s) -> telling the host", n, grStable and "" or ", timeout"))
+            log(string.format("guest restore: our levels are loaded and the host's character is here (%d level(s)%s) -> telling the host", n, grStable and "" or ", timeout"))
             fsToHost(31, 1); grWaitAt, grStable = nil, nil
         end
     end
@@ -4585,10 +4596,15 @@ function guestRestoreTick()
     local f = io.open(path, "r")
     if f then
         local text = f:read("*a") or ""; f:close(); os.remove(path)
-        for pc, old in text:gmatch("(%x+) (%x+) %d+") do
-            grList[#grList + 1] = { pc = tonumber(pc, 16), old = tonumber(old, 16), at = os.clock() }
-            grReadyAt = nil
-            log("guest restore: the game moves guest controller " .. pc .. " with our move; his new character will be held until his PC has loaded")
+        for line in text:gmatch("[^\r\n]+") do
+            local pc, old, rest = line:match("^(%x+) (%x+) %d+(.*)$")
+            if pc then
+                local staged = rest:find("S", 1, true) ~= nil
+                grList[#grList + 1] = { pc = tonumber(pc, 16), old = tonumber(old, 16), at = os.clock(), staged = staged }
+                grReadyAt = nil
+                log("guest restore: " .. (staged and ("our move is far from guest controller " .. pc .. ": his old character is held where it is; his own move follows once our new character is here and his PC has loaded")
+                    or ("the game moves guest controller " .. pc .. " with our move; his new character will be held until his PC has loaded")))
+            end
         end
     end
     if #grList == 0 then return end
@@ -4601,7 +4617,43 @@ function guestRestoreTick()
         local p = valid(c) and try(function() return c.Pawn end) or nil
         local pa = valid(p) and name(p):find("BP_Player_C", 1, true) and try(function() return p:GetAddress() end) or nil
         local gm = pa and try(function() return p.CharacterMovement end) or nil
-        if pa and pa ~= e.old and not e.held then
+        if e.staged and not e.movedAt and pa == e.old then
+            -- staged (11-27): his old character waits where it is (held, visible); his move comes after ours
+            if valid(gm) and try(function() return gm.MovementMode end) ~= 5 then
+                pcall(function() gm:StopMovementImmediately() end); pcall(function() gm:SetMovementMode(5, 0) end)
+                if not e.oldHeld then e.oldHeld = true; log("guest restore: his old character " .. name(p) .. " held where it is until his move") end
+            end
+            local our = try(function() return localPC().Pawn end)
+            local ourOk = valid(our) and name(our):find("BP_Player_C", 1, true) ~= nil
+            if ourOk and not e.askedAt then
+                e.askedAt = os.clock()
+                pcall(function() c:ClientMessage("CoopRestoreWait", FName("None"), 0) end)
+                log("guest restore: our new character " .. name(our) .. " is here -> his PC reports once it has loaded and sees it")
+            end
+            local rep = e.askedAt and grReadyAt and grReadyAt >= e.askedAt
+            if e.askedAt and ourOk and (rep or os.clock() - e.askedAt > 20) and (not e.triedAt or os.clock() - e.triedAt > 5) then
+                local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+                local loc = try(function() return our:K2_GetActorLocation() end)
+                local yaw = try(function() return our:K2_GetActorRotation().Yaw end) or 0
+                local right = try(function() return our:GetActorRightVector() end)
+                if valid(helper) and loc and right and (e.tries or 0) < 3 then
+                    local at = { X = loc.X + right.X * 120, Y = loc.Y + right.Y * 120, Z = loc.Z + 5 }
+                    local r = { Pitch = 0, Yaw = yaw, Roll = 0 }
+                    local ok, er = pcall(function() helper:RequestPlayerSpawn(our, c, at, r, r, false, true) end)
+                    e.tries, e.triedAt = (e.tries or 0) + 1, os.clock()
+                    log(string.format("guest restore: his move now (%s, try %d) -> RequestPlayerSpawn(%s) next to us without the appear effect -> %s",
+                        rep and "his PC has loaded" or "no report within 20 s", e.tries, name(c), ok and "called" or ("ERROR " .. tostring(er):sub(1, 120))))
+                elseif (e.tries or 0) >= 3 and not e.gaveUp then
+                    e.gaveUp = true
+                    if valid(gm) then pcall(function() gm:SetMovementMode(1, 0) end) end
+                    log("guest restore: his move was not taken 3 times -> his old character released where it is")
+                end
+            end
+        end
+        if e.staged and not e.movedAt and e.tries and pa ~= e.old then e.movedAt = os.clock() end
+        if e.gaveUp then
+            -- nothing more to do for this entry
+        elseif pa and pa ~= e.old and not e.held then
             e.held = p; e.heldAt = os.clock()
             if valid(gm) then pcall(function() gm:StopMovementImmediately() end); pcall(function() gm:SetMovementMode(5, 0) end) end
             pcall(function() c:ClientMessage("CoopRestoreWait", FName("None"), 0) end)
@@ -4619,8 +4671,12 @@ function guestRestoreTick()
             log("guest restore: " .. (valid(e.held) and name(e.held) or "his character") .. " released (" ..
                 ((grReadyAt and grReadyAt >= e.heldAt) and "his PC has the levels" or "no report within 20 s") .. ")")
             done = true
-        elseif not e.held and os.clock() - e.at > 120 then
-            log("guest restore: no new character for guest controller " .. string.format("%X", e.pc) .. " within 120 s -> given up"); done = true
+        elseif e.gaveUp or (not e.held and os.clock() - e.at > 120) then
+            if not e.gaveUp then
+                if e.staged and pa == e.old and valid(gm) then pcall(function() gm:SetMovementMode(1, 0) end) end
+                log("guest restore: no new character for guest controller " .. string.format("%X", e.pc) .. " within 120 s -> given up")
+            end
+            done = true
         end
         if not done then keep[#keep + 1] = e end
     end
