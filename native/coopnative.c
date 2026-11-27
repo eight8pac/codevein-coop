@@ -173,6 +173,11 @@ static volatile LONG g_scene_wait = 1;   // scene_start_wait=0: scenes in the me
 // reports stay fresh (4 s), 2 minutes at most, and writes plugins\CoopNative.waiting "1 <tick>" so CoopProbe shows a message.
 static volatile ULONGLONG g_other_busy_at;
 static volatile ULONGLONG g_memory_start_at;   // PlayMemoryResidue seen (both PCs): option A answers the partner checks for 15 min
+static volatile LONG g_mem_solo_over;            // (11-27) the memory ended: memory_solo_setup stops (host: FinishMuseum / museum gone; guest: CoopMemoryEnd)
+static void mem_solo_end(const char *why) {
+    if (g_mem_solo && g_memory_start_at && !InterlockedExchange(&g_mem_solo_over, 1))
+        logf_("memory: solo setup over (%s); characters set up the normal way again (setup count %d)", why, *(volatile int *)0x14413C404ULL);
+}
 static volatile LONG g_memstart_tp = 1;   // memory_start_teleport=0: no group teleport of the guest at the memory start (step 2)   // outro_partner_override=0: the four "partner ready" answers off (session 10)
 // Player 0 on the host (session 10): the museum (memory) asks GetPlayerController(ctx, 0) whether "the player" is ready and stayed
 // "not ready" on the host while a guest was connected. If the host's controller list put the guest first, index 0 would be the
@@ -1871,7 +1876,9 @@ static uint8_t detour_multiplay(void *ctx) {
     // Why they hang: online, each character stays in setup until every other PC has reported it (above), and in the memory those reports
     // do not come. With memory_solo_setup=1 every character in the memory window (15 min from PlayMemoryResidue, on each PC) takes the
     // solo setup, as the Home Base NPCs do: it finishes at once and the game counts the counter down itself. v5 is off then.
-    if (r && caller == 0x145DA0630ULL && g_mem_solo && g_memory_start_at && GetTickCount64() - g_memory_start_at < 900000 && ctx) {
+    // (11-27 21:26 guest round 2) the window ran on after the memory: on his PC the 60 field characters reloaded after it took the solo
+    // setup too, 30 stayed counted "in setup" (+0xB84 holders 29) and his Home Base never finished loading. It ends at the memory end now.
+    if (r && caller == 0x145DA0630ULL && g_mem_solo && !g_mem_solo_over && g_memory_start_at && GetTickCount64() - g_memory_start_at < 900000 && ctx) {
         static volatile LONG mem_solo_n;
         LONG k = InterlockedIncrement(&mem_solo_n);
         if (k <= 60)
@@ -3320,7 +3327,9 @@ static void detour_gm_spawn(void *gm, void *ctrl, const float *loc, const float 
             char sp[MAX_PATH + 32];
             snprintf(sp, sizeof sp, "%sCoopNative.grestore", g_dir);
             FILE *sf = fopen(sp, "a");
-            if (sf) { fprintf(sf, "%llX %llX %llu S\n", (unsigned long long)pc, (unsigned long long)pawn, (unsigned long long)now); fclose(sf); }
+            // the game's own target for our move (not our character's live place: in a cutscene it stands on the cutscene stage)
+            if (sf) { fprintf(sf, "%llX %llX %llu S %.0f %.0f %.0f %.1f\n", (unsigned long long)pc, (unsigned long long)pawn, (unsigned long long)now,
+                              loc[0], loc[1], loc[2], yaw); fclose(sf); }
             continue;
         }
         float zr[3] = { 0, yaw, 0 };
@@ -3856,6 +3865,7 @@ static void gift_note(int i, void *c, void *st) {
     // character once it is up (same "start"/"arrived" markers as a Mistle teleport).
     if (strstr(g_gift_name[i], "PlayMemoryResidue")) {
         g_memory_at = GetTickCount64(); g_memory_start_at = g_memory_at;
+        InterlockedExchange(&g_mem_solo_over, 0);
         // 2026-11-02: a second memory in the same game session (save reloaded) still had the first memory's museum actor here;
         // it was gone, so "memory end" fired 70 ms after the start (no guest memory window, a group teleport back, v5 off)
         g_museum_actor = 0;
@@ -4231,6 +4241,7 @@ static void late_note(int i, void *c, void *st) {
     // (0x140B53920 is shared code called for many objects: only the museum actor itself counts)
     if (strstr(g_late_name[i], "FinishMuseum") && g_memory_at && g_museum_actor && (uintptr_t)c == g_museum_actor) {
         g_memory_at = 0;
+        mem_solo_end("FinishMuseum");
         if (g_keep_outro && g_group_teleport) {
             logf_("memory end: v5 off; guest follows the host back %s", g_guest_restore ? "(guest restore: with the game's move)" : "like a group teleport");
             relay_append("memend");
@@ -5409,6 +5420,7 @@ static DWORD WINAPI worker(LPVOID unused) {
             if (m && m != mus_seen && readable(m, 8)) { mus_seen = m; mus_vt = *(uintptr_t *)m; }
             if (m && m == mus_seen && g_memory_at && (!readable(m, 8) || *(uintptr_t *)m != mus_vt)) {
                 g_memory_at = 0; g_museum_actor = 0;
+                if (g_host_pc) mem_solo_end("museum actor gone");
                 if (g_keep_outro && g_group_teleport) {
                     logf_("memory end (museum actor gone): v5 off; guest follows the host back %s", g_guest_restore ? "(guest restore: with the game's move)" : "like a group teleport");
                     relay_append("memend");
@@ -5554,6 +5566,7 @@ static DWORD WINAPI worker(LPVOID unused) {
             char gm[8] = "";
             int open = read_small_file("CoopNative.guestmem", gm, sizeof gm) && gm[0] == '1';
             if (open && !gv5_open) { gv5_count = 0; logf_("memory (guest): window open, watching our own memory character"); }
+            if (!open && gv5_open) mem_solo_end("the host's memory ended (CoopMemoryEnd)");
             gv5_open = open;
             uintptr_t mp = open ? read_my_pawn() : 0;
             ULONGLONG nowv = GetTickCount64();

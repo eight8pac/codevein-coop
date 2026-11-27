@@ -3724,7 +3724,7 @@ function myDeathTick()
     local a = try(function() return p:GetAddress() end)
     local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     if a and a ~= mdLast and try(function() return h:IsDeath(p) end) == true then
-        mdLast = a
+        mdLast, mdAt = a, os.clock()
         vmCmd("mydeath")
         log("coop keep: our character died -> the game's death end of co-op is blocked for 60 s")
     end
@@ -4559,6 +4559,46 @@ cfArmed, cfLastCtl = true, nil
 -- Staged (default since the 11-27 21:08 guest crash; guest_restore_together=1 = the old same-call move): CoopNative only queues his move
 -- ("S" lines); his old character is held where it is, and his move (RequestPlayerSpawn without the appear effect, next to us) starts once
 -- our new character is here and his PC has reported (kind 31: levels loaded, our character there) or 20 s passed; up to 3 tries.
+-- (11-27 round 2) the place is the game's target for our move, and he is released only with a floor under him (else moved next to us).
+-- He fell off the blood code scene's small invisible floor (BlockingVolume_GetBC_Kyosenshi) from 1.2 m to our right: on this host the
+-- floor under him is asked of his movement (K2_FindFloor, as hbFloorOk); none -> he is put at spots 0.9 m around our character until one
+-- has a floor (then at ours); 40 s at most, then released anyway.
+function grFloorOk(p)
+    local cm = valid(p) and try(function() return p.CharacterMovement end) or nil
+    local loc = valid(p) and try(function() return p:K2_GetActorLocation() end) or nil
+    if not valid(cm) or not loc then return true, "no movement" end
+    local res = {}
+    local ok, er = pcall(function() cm:K2_FindFloor(loc, res) end)
+    if not ok or res.bBlockingHit == nil then return true, "floor check unavailable (" .. tostring(er):sub(1, 80) .. ")" end
+    local good = res.bBlockingHit == true and res.bWalkableFloor == true and type(res.FloorDist) == "number" and res.FloorDist < 200
+    return good, string.format("hit %s walkable %s dist %s at %.0f,%.0f,%.0f", tostring(res.bBlockingHit), tostring(res.bWalkableFloor), tostring(res.FloorDist), loc.X, loc.Y, loc.Z)
+end
+function grFloorGate(e)
+    local ok, info = grFloorOk(e.held)
+    if ok then
+        if e.floorLogged ~= "ok" then e.floorLogged = "ok"; log("guest restore: floor under " .. name(e.held) .. ": " .. info) end
+        return true
+    end
+    if os.clock() - e.heldAt > 40 then log("guest restore: still no floor under " .. name(e.held) .. " after 40 s (" .. info .. ") -> released anyway"); return true end
+    if e.floorTried then return false end
+    e.floorTried = true
+    local our = try(function() return localPC().Pawn end)
+    local ol = valid(our) and name(our):find("BP_Player_C", 1, true) and try(function() return our:K2_GetActorLocation() end) or nil
+    local yaw = valid(our) and try(function() return our:K2_GetActorRotation().Yaw end) or 0
+    if not ol then log("guest restore: no floor under " .. name(e.held) .. " (" .. info .. "), our character is not here to stand next to -> held"); e.floorTried = false; return false end
+    local r = { Pitch = 0, Yaw = yaw, Roll = 0 }
+    for _, a in ipairs({ 180, 90, -90, 0, 135, -135, 45, -45 }) do
+        local yr = math.rad(yaw + a)
+        local cand = { X = ol.X + math.cos(yr) * 90, Y = ol.Y + math.sin(yr) * 90, Z = ol.Z + 5 }
+        pcall(function() e.held:K2_TeleportTo(cand, r) end)
+        local ok2, info2 = grFloorOk(e.held)
+        if ok2 then log("guest restore: no floor under " .. name(e.held) .. " (" .. info .. ") -> moved " .. a .. " degrees from our facing, 0.9 m from us: " .. info2); return true end
+    end
+    pcall(function() e.held:K2_TeleportTo({ X = ol.X, Y = ol.Y, Z = ol.Z + 5 }, r) end)
+    local ok3, info3 = grFloorOk(e.held)
+    log("guest restore: no floor under " .. name(e.held) .. " (" .. info .. ") nor 0.9 m around us -> put at our own spot: " .. info3)
+    return ok3
+end
 grList, grWaitAt, grStable, grReadyAt = {}, nil, nil, nil
 function guestRestoreTick()
     if grWaitAt then
@@ -4587,6 +4627,13 @@ function guestRestoreTick()
         if (grStable and os.clock() - grStable >= 1.0) or os.clock() - grWaitAt > 30 then
             log(string.format("guest restore: our levels are loaded and the host's character is here (%d level(s)%s) -> telling the host", n, grStable and "" or ", timeout"))
             fsToHost(31, 1); grWaitAt, grStable = nil, nil
+            -- (11-27 21:26) he died, was respawned and moved on before the respawn's appear ended: the death fade stayed (black screen at
+            -- Home Base). Our moves come without the appear effect, so after a death we end the fade ourselves on the new character.
+            local ma2 = try(function() return me:GetAddress() end)
+            if mdAt and os.clock() - mdAt < 180 and ma2 and ma2 ~= mdLast and grUnfadedFor ~= ma2 then
+                grUnfadedFor = ma2; unlockUntil, unlockedPawn = os.clock() + 15, nil
+                log("guest restore: our character died " .. string.format("%.0f", os.clock() - mdAt) .. " s ago -> its death fade is ended on this one (input unlock)")
+            end
         end
     end
     if not iniHas("guest_restore=1") then return end
@@ -4600,7 +4647,9 @@ function guestRestoreTick()
             local pc, old, rest = line:match("^(%x+) (%x+) %d+(.*)$")
             if pc then
                 local staged = rest:find("S", 1, true) ~= nil
-                grList[#grList + 1] = { pc = tonumber(pc, 16), old = tonumber(old, 16), at = os.clock(), staged = staged }
+                local sx, sy, sz, syaw = rest:match("S%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)")
+                grList[#grList + 1] = { pc = tonumber(pc, 16), old = tonumber(old, 16), at = os.clock(), staged = staged,
+                    spot = sx and { X = tonumber(sx), Y = tonumber(sy), Z = tonumber(sz), Yaw = tonumber(syaw) } or nil }
                 grReadyAt = nil
                 log("guest restore: " .. (staged and ("our move is far from guest controller " .. pc .. ": his old character is held where it is; his own move follows once our new character is here and his PC has loaded")
                     or ("the game moves guest controller " .. pc .. " with our move; his new character will be held until his PC has loaded")))
@@ -4633,9 +4682,12 @@ function guestRestoreTick()
             local rep = e.askedAt and grReadyAt and grReadyAt >= e.askedAt
             if e.askedAt and ourOk and (rep or os.clock() - e.askedAt > 20) and (not e.triedAt or os.clock() - e.triedAt > 5) then
                 local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
-                local loc = try(function() return our:K2_GetActorLocation() end)
-                local yaw = try(function() return our:K2_GetActorRotation().Yaw end) or 0
-                local right = try(function() return our:GetActorRightVector() end)
+                -- (11-27 21:26) the game's target for our move, not our live place (the post-memory cutscene had us on its stage at
+                -- 0,0,40000 and he was put into the air there)
+                local loc = e.spot or try(function() return our:K2_GetActorLocation() end)
+                local yaw = e.spot and e.spot.Yaw or try(function() return our:K2_GetActorRotation().Yaw end) or 0
+                local yr = math.rad(yaw)
+                local right = e.spot and { X = -math.sin(yr), Y = math.cos(yr) } or try(function() return our:GetActorRightVector() end)
                 if valid(helper) and loc and right and (e.tries or 0) < 3 then
                     local at = { X = loc.X + right.X * 120, Y = loc.Y + right.Y * 120, Z = loc.Z + 5 }
                     local r = { Pitch = 0, Yaw = yaw, Roll = 0 }
@@ -4663,7 +4715,9 @@ function guestRestoreTick()
             pcall(function() gm:StopMovementImmediately() end); pcall(function() gm:SetMovementMode(5, 0) end)
         end
         local done = false
-        if e.held and ((grReadyAt and grReadyAt >= e.heldAt) or os.clock() - e.heldAt > 20) then
+        local due = e.held and ((grReadyAt and grReadyAt >= e.heldAt) or os.clock() - e.heldAt > 20)
+        if due and valid(e.held) and not grFloorGate(e) then due = false end
+        if due then
             if valid(e.held) then
                 local hm = try(function() return e.held.CharacterMovement end)
                 if valid(hm) then pcall(function() hm:SetMovementMode(1, 0) end) end
