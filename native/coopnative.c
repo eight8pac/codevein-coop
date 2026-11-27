@@ -113,6 +113,7 @@ static volatile LONG g_gr_together;                // guest_restore_together=1 (
 static volatile uintptr_t g_gh_char;               // guest: the host's character on this PC (CoopProbe "hostchar"), 0 while there is none
 static volatile ULONGLONG g_gh_char_at;            // when it last changed
 static volatile LONG g_gw_host = 1;                // guest_wait_host_move (guest, default on; 0 = off)
+static volatile ULONGLONG g_special_poly_at;       // ScenarioManager:PlaySpecialPoly seen here (the blood code scene)
 static volatile LONG g_iface_guard;                // iface_guard (both, default on; 11-27): interface lookups on freed objects answer "none"
 static volatile LONG g_quiet_arrival;              // quiet_arrival=1 (both, 11-27): "{guestname} has rushed over" / "You have come to the aid" only at the join
 static volatile LONG g_in_spawn_impl;              // inside the Mistle / menu teleport (RequestPlayerSpawnToCheckPoint impl)
@@ -3479,10 +3480,22 @@ static void detour_dt_update(void *self, void *resp) {
         static ULONGLONG since, last_call;
         static int released;
         ULONGLONG now = GetTickCount64();
-        if ((uintptr_t)self != cur || now - last_call > 1000) {
+        // (11-27 22:21) a 1 s gap counted as a new wait: his game hitched 1.1 s while our new character arrived, the wait restarted
+        // with the NEW character as its start and so waited for the next replacement (our skip, 15 s of black screen). A new wait is
+        // a new action object, or the same address after 10 s without a call.
+        if ((uintptr_t)self != cur || now - last_call > 10000) {
             cur = (uintptr_t)self; since = now; start_char = g_gh_char; released = 0;
-            logf_("scene: our deferred-teleport wait starts (host character here 0x%llX) -> held until the host's character has been replaced (10 s at most)",
-                  (unsigned long long)start_char);
+            // (11-27 22:24) only the blood code scene: at Home Base the host had moved before its cutscene (no move came with it), his
+            // e02100 waited the 10 s, missed the game's own scene-start sync and never played. PlaySpecialPoly just before = the scene.
+            if (!g_special_poly_at || now - g_special_poly_at > 3000) {
+                released = 1;
+                logf_("scene: our deferred-teleport wait starts outside the blood code scene -> not held");
+            }
+            // the host's character changed in the 3 s before the wait began (his move came first, round 3's order): already done
+            if (start_char && g_gh_char_at && now - g_gh_char_at < 3000) start_char = (uintptr_t)-1;
+            if (!released)
+                logf_("scene: our deferred-teleport wait starts (host character here 0x%llX%s) -> held until the host's character has been replaced (10 s at most)",
+                      (unsigned long long)g_gh_char, start_char == (uintptr_t)-1 ? ", replaced just before" : "");
         }
         last_call = now;
         uintptr_t hc = g_gh_char;
@@ -4257,6 +4270,7 @@ static void st_note(int i, void *c, void *st) {
 // stack spot as 08:25; round 6's crash had ..._e02000_e02100_C_1 on its stack). guest_flow_dedupe=1: on the guest, InitAsFlowDiagram
 // on a flow whose Role (AActor +0x118) is not Authority (3) is not run, so only his own copy (which plays the chain) is registered.
 static int st_hold(int i, void *c, void *st, void *r) {
+    if (strcmp(g_st_name[i], "ScenarioManager:PlaySpecialPoly") == 0) g_special_poly_at = GetTickCount64();
     // fallback B (guest_skip_bc_scene=1): on the guest his own blood-code special poly is not played (it crashed twice on his
     // parked body). Only when the script bytes are exactly PlaySpecialPoly(self, "GetBC_...", false): EX_Self 0x17, EX_StringConst
     // 0x1F <text> 0, EX_False 0x28, EX_EndFunctionParms 0x16; Code is moved past them and the call answers false (his flow then
@@ -5424,7 +5438,7 @@ static DWORD WINAPI worker(LPVOID unused) {
             // finally ends up on the home base") log-only, entry stubs only (st_gen.py), each call with its object and first literal argument
             logf_("story trace: installing %d hooks (log only)", ST_N);
             for (int i = 0; i < ST_N; i++) install(g_st_name[i], g_st_addr[i], g_st_expect[i], g_st_det[i], (void **)&g_st_orig[i]);
-        } else if (strstr(ini, "guest_flow_dedupe=1") || strstr(ini, "guest_skip_bc_scene=1")) {
+        } else if (strstr(ini, "guest_flow_dedupe=1") || strstr(ini, "guest_skip_bc_scene=1") || !strstr(ini, "guest_wait_host_move=0")) {
             for (int i = 0; i < ST_N; i++)
                 if (strcmp(g_st_name[i], "ScenarioActor:InitAsFlowDiagram") == 0 || strcmp(g_st_name[i], "ScenarioManager:PlaySpecialPoly") == 0)
                     install(g_st_name[i], g_st_addr[i], g_st_expect[i], g_st_det[i], (void **)&g_st_orig[i]);

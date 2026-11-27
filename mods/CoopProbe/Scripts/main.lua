@@ -4693,6 +4693,19 @@ function guestRestoreTick()
         for line in text:gmatch("[^\r\n]+") do
             local pc, old, rest = line:match("^(%x+) (%x+) %d+(.*)$")
             if pc then
+                -- (11-27 22:23) a newer move for the same controller replaces any older entry (the blood code floor's move waited for
+                -- the scene to end and the Home Base trip came right after): its holds end, the new entry holds him again if it must
+                local npc, kept = tonumber(pc, 16), {}
+                for _, o in ipairs(grList) do
+                    if o.pc == npc then
+                        for _, hp in ipairs({ o.held or false, o.oldObj or false }) do
+                            local hm = valid(hp) and try(function() return hp.CharacterMovement end) or nil
+                            if valid(hm) and try(function() return hm.MovementMode end) == 5 then pcall(function() hm:SetMovementMode(1, 0) end) end
+                        end
+                        log("guest restore: an older entry for guest controller " .. pc .. " is replaced by the new one")
+                    else kept[#kept + 1] = o end
+                end
+                grList = kept
                 local staged = rest:find("S", 1, true) ~= nil
                 local check = rest:find("N", 1, true) ~= nil
                 local sx, sy, sz, syaw = rest:match("[SN]%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)")
@@ -4739,7 +4752,7 @@ function guestRestoreTick()
             -- staged (11-27): his old character waits where it is (held, visible); his move comes after ours
             if valid(gm) and try(function() return gm.MovementMode end) ~= 5 then
                 pcall(function() gm:StopMovementImmediately() end); pcall(function() gm:SetMovementMode(5, 0) end)
-                if not e.oldHeld then e.oldHeld = true; log("guest restore: his old character " .. name(p) .. " held where it is until his move") end
+                if not e.oldHeld then e.oldHeld = true; e.oldObj = p; log("guest restore: his old character " .. name(p) .. " held where it is until his move") end
             end
             local our = try(function() return localPC().Pawn end)
             local ourOk = valid(our) and name(our):find("BP_Player_C", 1, true) ~= nil
@@ -4749,7 +4762,11 @@ function guestRestoreTick()
                 log("guest restore: our new character " .. name(our) .. " is here -> his PC reports once it has loaded and sees it")
             end
             local rep = e.askedAt and grReadyAt and grReadyAt >= e.askedAt
-            if e.askedAt and ourOk and (rep or os.clock() - e.askedAt > 20) and (not e.triedAt or os.clock() - e.triedAt > 5) then
+            -- (11-27 22:23) not while our blood code scene runs: his new character arrived on his PC in the middle of it, his view lost the
+            -- scene's overlay and he saw both of us standing in the air (the scene's invisible floor); his move comes when ours ends
+            local bcBusy = busySent == true
+            if bcBusy and e.askedAt and not e.bcLogged then e.bcLogged = true; log("guest restore: our blood code scene runs -> his move waits until it has ended") end
+            if e.askedAt and ourOk and not bcBusy and (rep or os.clock() - e.askedAt > 20) and (not e.triedAt or os.clock() - e.triedAt > 5) then
                 local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
                 -- (11-27 21:26) the game's target for our move, not our live place (the post-memory cutscene had us on its stage at
                 -- 0,0,40000 and he was put into the air there)
