@@ -4779,6 +4779,11 @@ function guestRestoreTick()
             -- scene's overlay and he saw both of us standing in the air (the scene's invisible floor); his move comes when ours ends
             local bcBusy = busySent == true
             if bcBusy and e.askedAt and not e.bcLogged then e.bcLogged = true; log("guest restore: our blood code scene runs -> his move waits until it has ended") end
+            -- (11-27 23:10 round 11) his move came 0.35 s after our blood code scene ended and the game's own trip to Home Base 0.2 s later:
+            -- two placeholders at once, our Home Base teleport hung in WaitingForEndStreamingLevel (no Home Base level ever requested).
+            -- After the scene his move waits 3 s, so a move that follows it (the Home Base trip) replaces this entry first.
+            if bcBusy then e.bcSeen = true; e.bcEndAt = nil elseif e.bcSeen and not e.bcEndAt then e.bcEndAt = os.clock() end
+            if e.bcEndAt and os.clock() - e.bcEndAt < 3 then bcBusy = true end
             if e.askedAt and ourOk and not bcBusy and (rep or os.clock() - e.askedAt > 20) and (not e.triedAt or os.clock() - e.triedAt > 5) then
                 local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
                 -- (11-27 21:26) the game's target for our move, not our live place (the post-memory cutscene had us on its stage at
