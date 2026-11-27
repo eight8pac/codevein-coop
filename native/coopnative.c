@@ -110,6 +110,9 @@ static volatile LONG g_guest_skip_bc;              // guest_skip_bc_scene=1 (gue
 static volatile LONG g_mem_solo;                   // memory_solo_setup=1 (both roles, 11-27): memory characters take the solo setup, v5 off
 static volatile LONG g_guest_restore;              // guest_restore=1 (host, 11-27): the game's own player move for the guests too
 static volatile LONG g_gr_together;                // guest_restore_together=1 (host): his move started in the same call as ours (crashed 11-27 21:08)
+static volatile uintptr_t g_gh_char;               // guest: the host's character on this PC (CoopProbe "hostchar"), 0 while there is none
+static volatile ULONGLONG g_gh_char_at;            // when it last changed
+static volatile LONG g_gw_host = 1;                // guest_wait_host_move (guest, default on; 0 = off)
 static volatile LONG g_iface_guard;                // iface_guard (both, default on; 11-27): interface lookups on freed objects answer "none"
 static volatile LONG g_quiet_arrival;              // quiet_arrival=1 (both, 11-27): "{guestname} has rushed over" / "You have come to the aid" only at the join
 static volatile LONG g_in_spawn_impl;              // inside the Mistle / menu teleport (RequestPlayerSpawnToCheckPoint impl)
@@ -2634,6 +2637,8 @@ static void run_command(char *buf) {
         // session 10: the memory's fade (usage 106 MemoryResidue, Caller = the scenario actor) stays on the host
         InterlockedExchange(&g_memunfade_pending, 1);
         logf_("memunfade requested (memory actor 0x%llX)", (unsigned long long)g_memory_actor);
+    } else if (sscanf(buf, "hostchar %llx", &a) == 1) {
+        if ((uintptr_t)a != g_gh_char) { g_gh_char = (uintptr_t)a; g_gh_char_at = GetTickCount64(); logf_("host character here: 0x%llX", a); }
     } else if (sscanf(buf, "unfade %llx", &a) == 1) {
         float ut = 0.3f;
         if (sscanf(buf, "unfade %llx %f", &a, &ut) < 2 || ut <= 0.0f || ut > 5.0f) ut = 0.3f;
@@ -2885,6 +2890,8 @@ static void read_settings(void) {
     if (InterlockedExchange(&g_gr_together, grt) != grt) logf_("setting guest_restore_together = %ld", grt);
     LONG qar = have_ini && strstr(buf, "quiet_arrival=1") != NULL;
     if (InterlockedExchange(&g_quiet_arrival, qar) != qar) logf_("setting quiet_arrival = %ld", qar);
+    LONG gwh = !(have_ini && strstr(buf, "guest_wait_host_move=0") != NULL);
+    if (InterlockedExchange(&g_gw_host, gwh) != gwh) logf_("setting guest_wait_host_move = %ld", gwh);
     LONG ifg = !(have_ini && strstr(buf, "iface_guard=0") != NULL);
     if (InterlockedExchange(&g_iface_guard, ifg) != ifg) logf_("setting iface_guard = %ld", ifg);
     if (InterlockedExchange(&g_mem_solo, mss) != mss) logf_("setting memory_solo_setup = %ld", mss);
@@ -3399,8 +3406,7 @@ typedef uintptr_t (*ifl_fn)(uintptr_t obj, uintptr_t iface, uint32_t idx);
 static ifl_fn g_orig_ifl;
 static volatile LONG g_iface_guard = 1;
 static struct { uintptr_t obj, tab, data, bits, map; } g_ifl_memo[128];
-static uintptr_t detour_ifl(uintptr_t obj, uintptr_t iface, uint32_t idx) {
-    if (!obj || !g_iface_guard) return g_orig_ifl(obj, iface, idx);
+static const char *ifl_bad(uintptr_t obj, uintptr_t *tab_out) {
     const char *why = NULL;
     int i = *(volatile int *)(obj + 0xC);   // read by the caller just before this call too
     int num = *(volatile int *)0x14429EC5CULL;
@@ -3426,12 +3432,69 @@ static uintptr_t detour_ifl(uintptr_t obj, uintptr_t iface, uint32_t idx) {
             }
         }
     }
+    *tab_out = tab;
+    return why;
+}
+static uintptr_t detour_ifl(uintptr_t obj, uintptr_t iface, uint32_t idx) {
+    if (!obj || !g_iface_guard) return g_orig_ifl(obj, iface, idx);
+    uintptr_t tab = 0;
+    const char *why = ifl_bad(obj, &tab);
     if (!why) return g_orig_ifl(obj, iface, idx);
     static volatile LONG n_logs;
     if (InterlockedIncrement(&n_logs) <= 40)
         logf_("crash guard: interface lookup on 0x%llX (%s; table 0x%llX, interface class 0x%llX, from 0x%llX) -> none",
               (unsigned long long)obj, why, (unsigned long long)tab, (unsigned long long)iface, (unsigned long long)(uintptr_t)__builtin_return_address(0));
     return 0;
+}
+// (11-27 22:09 round 5) the same freed character reached the sibling lookup 0x141AE4AB0 (-> 0x14DF42280, the "next implementer"
+// walk with an iterator) from the blood code scene's ServerEnableAllCharacterStopAndInvisible: same check, "none" = iterator -1, 0.
+#define ADDR_IFACE_LOOKUP2 0x141AE4AB0ULL
+typedef uintptr_t (*ifl2_fn)(uintptr_t obj, uintptr_t iface, uint32_t idx, int *iter);
+static ifl2_fn g_orig_ifl2;
+static uintptr_t detour_ifl2(uintptr_t obj, uintptr_t iface, uint32_t idx, int *iter) {
+    if (!obj || !g_iface_guard) return g_orig_ifl2(obj, iface, idx, iter);
+    uintptr_t tab = 0;
+    const char *why = ifl_bad(obj, &tab);
+    if (!why) return g_orig_ifl2(obj, iface, idx, iter);
+    static volatile LONG n_logs2;
+    if (InterlockedIncrement(&n_logs2) <= 40)
+        logf_("crash guard: interface walk on 0x%llX (%s; table 0x%llX, interface class 0x%llX, from 0x%llX) -> none",
+              (unsigned long long)obj, why, (unsigned long long)tab, (unsigned long long)iface, (unsigned long long)(uintptr_t)__builtin_return_address(0));
+    if (iter) *iter = -1;
+    return 0;
+}
+// Guest scene wait (11-27, guest_wait_host_move, guest): the blood code scene after the memory skip crashed his game twice (21:59:48,
+// 22:09:22) and not in rounds 2-3. Order: on the host its scene's deferred teleport IS the host's move (old character destroyed,
+// placeholder, new character), then PrepareSpecialPoly / StartSpecialPolySequence use the new character. On his PC the same wait
+// (ScenarioActor:WaitForDeferredTeleportFinished; its latent action's update 0x1408DBBC0 -> 0x146FEDE60) ends at once (his game moves
+// nobody), so his Prepare ran before or with the host's move (rounds 4/5: -13 ms / +16 ms; round 3: +0.8 s), kept the host's OLD
+// character (the scene's "host player actor", TearOffHostPlayerActor) and used it a second later, freed. His wait now also lasts until
+// the host's character here has been replaced (CoopProbe reports it: "hostchar"; the new one present for 0.5 s), 10 s at most.
+#define ADDR_DT_WAIT_UPDATE 0x1408DBBC0ULL
+typedef void (*dtupd_fn)(void *self, void *resp);
+static dtupd_fn g_orig_dt_update;
+static void detour_dt_update(void *self, void *resp) {
+    if (g_gw_host && !g_host_pc && g_coop_on) {
+        static uintptr_t cur, start_char;
+        static ULONGLONG since, last_call;
+        static int released;
+        ULONGLONG now = GetTickCount64();
+        if ((uintptr_t)self != cur || now - last_call > 1000) {
+            cur = (uintptr_t)self; since = now; start_char = g_gh_char; released = 0;
+            logf_("scene: our deferred-teleport wait starts (host character here 0x%llX) -> held until the host's character has been replaced (10 s at most)",
+                  (unsigned long long)start_char);
+        }
+        last_call = now;
+        uintptr_t hc = g_gh_char;
+        int replaced = hc && hc != start_char && now - g_gh_char_at >= 500;
+        if (!released) {
+            if (!replaced && now - since < 10000) return;   // not finished: the latent action stays and asks again next frame
+            released = 1;
+            logf_("scene: deferred-teleport wait released after %.1f s (%s)", (now - since) / 1000.0,
+                  replaced ? "the host's new character is here" : "10 s, no new host character");
+        }
+    }
+    g_orig_dt_update(self, resp);
 }
 static int install(const char *name, uint64_t addr, const char *expect16, void *detour, void **orig) {
     const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
@@ -5404,6 +5467,8 @@ static DWORD WINAPI worker(LPVOID unused) {
     // [File:%s] [Line: %i]", 0x143025E00); the obfuscated inlined checks call the real function directly, past a hook on the jump,
     // so the guard hooks the real function now (first instruction mov [rsp+20h],r9 = 5 bytes): every caller, the same detour
     // the game's player move (11-27): logged always (what moves whom, when); the guest restore acts only with guest_restore=1
+    install("InterfaceLookup2", ADDR_IFACE_LOOKUP2, "\xE9\xCB\xD7\x45\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_ifl2, (void **)&g_orig_ifl2);
+    install("DeferredTeleportWait", ADDR_DT_WAIT_UPDATE, "\xE9\x9B\x22\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_dt_update, (void **)&g_orig_dt_update);
     install("InterfaceLookup", ADDR_IFACE_LOOKUP, "\xE9\x1B\xD5\x45\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_ifl, (void **)&g_orig_ifl);
     install("GameModePlayerSpawn", ADDR_GM_PLAYER_SPAWN,
             "\xE9\x6B\xFC\x57\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_gm_spawn, (void **)&g_orig_gm_spawn);

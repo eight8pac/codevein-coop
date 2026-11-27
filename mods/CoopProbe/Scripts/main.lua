@@ -4601,6 +4601,22 @@ function grFloorGate(e)
 end
 grList, grWaitAt, grStable, grReadyAt = {}, nil, nil, nil
 function guestRestoreTick()
+    -- (11-27 round 5) guest: the host's character on our PC, for CoopNative's scene wait (guest_wait_host_move): "hostchar <addr>" on change
+    do
+        local gsx = FindFirstOf("BP_AppGameState_C")
+        if valid(gsx) and try(function() return gsx.Role end) ~= 3 then
+            local me0 = try(function() return localPC().Pawn end)
+            local ma0 = valid(me0) and try(function() return me0:GetAddress() end) or nil
+            local hc = 0
+            for _, x in ipairs(FindAllOf("BP_Player_C") or {}) do
+                if valid(x) and not name(x):find("Default__", 1, true) then
+                    local xa = try(function() return x:GetAddress() end)
+                    if xa and xa ~= ma0 then hc = xa end
+                end
+            end
+            if hc ~= ghLast then ghLast = hc; vmCmd(string.format("hostchar %X", hc)) end
+        end
+    end
     if grWhereAt then
         -- (11-27) the host asks where our own character is after its move next to us: once no scene has played for 1.5 s (15 s at
         -- most), "not with the host's" = more than 40 m from the host's character here, or our movement None (a cutscene's leftover)
