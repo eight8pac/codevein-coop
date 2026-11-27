@@ -114,6 +114,7 @@ static volatile uintptr_t g_gh_char;               // guest: the host's characte
 static volatile ULONGLONG g_gh_char_at;            // when it last changed
 static volatile LONG g_gw_host = 1;                // guest_wait_host_move (guest, default on; 0 = off)
 static volatile ULONGLONG g_special_poly_at;       // ScenarioManager:PlaySpecialPoly seen here (the blood code scene)
+static volatile ULONGLONG g_hb_npc_at;             // (11-27) Home Base levels coming (CoopProbe "hbnpc"): its NPCs take the solo setup, 5 min
 static volatile LONG g_iface_guard;                // iface_guard (both, default on; 11-27): interface lookups on freed objects answer "none"
 static volatile LONG g_quiet_arrival;              // quiet_arrival=1 (both, 11-27): "{guestname} has rushed over" / "You have come to the aid" only at the join
 static volatile LONG g_in_spawn_impl;              // inside the Mistle / menu teleport (RequestPlayerSpawnToCheckPoint impl)
@@ -1859,8 +1860,12 @@ static uint8_t detour_multiplay(void *ctx) {
     // retried every tick; solo it just finishes). The Home Base NPCs (22: layout + ForFastLoad) are not relevant to a guest who is still far away, so
     // no report came, the appear lock stayed shut and the host's own arrival hung with it, until the session ended: IsOnlineMultiplay false, all finished
     // within 2 ms. Story NPCs take the solo way during a Home Base trip, on each PC. Their visibility comes from the layout there, both PCs have the same one.
-    if (r && caller == 0x145DA0630ULL && g_hb_at && GetTickCount64() - g_hb_at < 300000 && ctx && readable((uintptr_t)ctx, 8) &&
-        *(uint64_t *)ctx == 0x142D8C268ULL) {
+    // (11-27 22:34) the story's own trip to Home Base (after the blood code scene; with guest_restore the game's move) never set g_hb_at:
+    // on his PC 21 Home Base characters stayed in setup (+0xB84 holders 21), his new character never started (movement None, no view),
+    // and opening the window later freed none (they do not ask again). CoopProbe now says "hbnpc" when the host's game tells his to
+    // load Home Base levels, before they are created.
+    if (r && caller == 0x145DA0630ULL && ((g_hb_at && GetTickCount64() - g_hb_at < 300000) || (g_hb_npc_at && GetTickCount64() - g_hb_npc_at < 300000)) &&
+        ctx && readable((uintptr_t)ctx, 8) && *(uint64_t *)ctx == 0x142D8C268ULL) {
         static volatile LONG npc_solo;
         if (InterlockedIncrement(&npc_solo) <= 60)
             logf_("hb: NPC 0x%llX takes the solo setup (reports %d)", (unsigned long long)(uintptr_t)ctx, readable((uintptr_t)ctx + 0xB9C, 4) ? *(int *)((uintptr_t)ctx + 0xB9C) : -1);
@@ -2638,6 +2643,9 @@ static void run_command(char *buf) {
         // session 10: the memory's fade (usage 106 MemoryResidue, Caller = the scenario actor) stays on the host
         InterlockedExchange(&g_memunfade_pending, 1);
         logf_("memunfade requested (memory actor 0x%llX)", (unsigned long long)g_memory_actor);
+    } else if (strncmp(buf, "hbnpc", 5) == 0) {
+        if (!g_hb_npc_at || GetTickCount64() - g_hb_npc_at > 60000) logf_("hb: Home Base levels are coming -> its NPCs take the solo setup for 5 min (setup count %d)", *(volatile int *)0x14413C404ULL);
+        g_hb_npc_at = GetTickCount64();
     } else if (sscanf(buf, "hostchar %llx", &a) == 1) {
         if ((uintptr_t)a != g_gh_char) { g_gh_char = (uintptr_t)a; g_gh_char_at = GetTickCount64(); logf_("host character here: 0x%llX", a); }
     } else if (sscanf(buf, "unfade %llx", &a) == 1) {

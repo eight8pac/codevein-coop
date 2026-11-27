@@ -9107,6 +9107,16 @@ end
 lsLines = 0
 pcall(function()
     RegisterHook("/Script/Engine.PlayerController:ClientUpdateLevelStreamingStatus", function(ctx, pkg, load, vis, block)
+        -- (11-27 22:34) the host's game tells ours to load Home Base levels: before its characters are created, CoopNative's Home Base
+        -- NPC solo setup window opens (the story's trip there never opened it; 21 of them stayed in setup and our character never started)
+        if os.clock() - (hbNpcSent or -1000) > 60 and try(function() return load:get() end) == true then
+            local pn0 = try(function() return pkg:get():ToString() end) or ""
+            if pn0:find("Base01_Hideout", 1, true) then
+                hbNpcSent = os.clock()
+                vmCmd("hbnpc")
+                log("hb: the host's game loads Home Base here (" .. pn0 .. ") -> its NPCs take the solo setup")
+            end
+        end
         if not lsNear or lsLines >= 300 then return end
         lsLines = lsLines + 1
         local pn = try(function() return pkg:get():ToString() end) or "?"
