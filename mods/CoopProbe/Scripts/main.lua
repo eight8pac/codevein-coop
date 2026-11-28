@@ -4747,6 +4747,58 @@ function memIntroTick()
         end
     end
 end
+-- (11-28 22:15, owner chose "each sees own" for the memory intro) memory_intro_guest=1 (both PCs, off by default). The intro is the
+-- level sequence Memory_<id>_ex (rec-1128-gate7: e01900_ex_2 played 26.30-40.45 on the host with its camera; on his PC the same actor
+-- exists but never played, he stood beside the host's unanimated character). The host sends the sequence's name and position when its
+-- intro starts; his PC plays its own copy from that position (the sequence's camera takes his view), and the host's character is hidden
+-- on his screen while it plays. Which character his copy animates is traced natively (SEQ lines) for the next step.
+introSent, introAt = {}, nil
+function introHostTick()
+    if not iniHas("memory_intro_guest=1") or grRoleNow() ~= 3 then return end
+    local st, kd = arrRead()
+    if st ~= 0 and kd == 2 then introAt = os.clock() end
+    if not introAt or os.clock() - introAt > 40 then return end
+    for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do
+        local n = valid(a) and name(a) or ""
+        if n:match("^Memory_.-_ex") and not introSent[n] then
+            local sp = try(function() return a.SequencePlayer end)
+            if valid(sp) and try(function() return sp:IsPlaying() end) then
+                introSent[n] = true
+                local pos = try(function() return sp:GetPlaybackPosition() end) or 0
+                fsToGuests(string.format("CoopIntro:%s:%.2f", n, pos))
+                log(string.format("memory intro: ours %s plays (at %.2f s of %.1f) -> his PC plays it too", n, pos, try(function() return sp:GetLength() end) or -1))
+            end
+        end
+    end
+end
+giIntro = nil
+function introGuestStart(n, pos)
+    local got
+    for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do if valid(a) and name(a) == n then got = a; break end end
+    local sp = valid(got) and try(function() return got.SequencePlayer end) or nil
+    if not valid(sp) then log("memory intro: the host's intro " .. n .. " -> not found here") return end
+    local ok, e = pcall(function() sp:Play() end)
+    local ok2 = pcall(function() sp:SetPlaybackPosition((pos or 0) + 0.15) end)
+    local hidden = {}
+    local mine = try(function() return localPC().Pawn:GetAddress() end)
+    for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
+        if valid(q) and not name(q):find("Default__", 1, true) and try(function() return q:GetAddress() end) ~= mine then
+            if pcall(function() q:SetActorHiddenInGame(true) end) then hidden[#hidden + 1] = q end
+        end
+    end
+    giIntro = { a = got, sp = sp, at = os.clock(), hidden = hidden, n = n }
+    log(string.format("memory intro: the host's intro %s -> ours plays from %.2f s (Play %s, position %s, length %.1f), %d other character(s) hidden here",
+        n, (pos or 0) + 0.15, ok and "ok" or tostring(e):sub(1, 80), ok2 and "ok" or "failed", try(function() return sp:GetLength() end) or -1, #hidden))
+end
+function introGuestTick()
+    local g = giIntro
+    if not g then return end
+    local playing = valid(g.sp) and try(function() return g.sp:IsPlaying() end)
+    if playing and os.clock() - g.at < 60 then return end
+    for _, q in ipairs(g.hidden) do if valid(q) then pcall(function() q:SetActorHiddenInGame(false) end) end end
+    log(string.format("memory intro: ours %s %s after %.1f s -> %d character(s) shown again", g.n, playing and "still plays (60 s)" or "is over", os.clock() - g.at, #g.hidden))
+    giIntro = nil
+end
 function arrGateTick()
     if not iniHas("arrival_sync=1") then return end
     local role = grRoleNow()
@@ -5239,6 +5291,8 @@ local function groupTeleport()
     pcall(arrGateTick)
     pcall(hbPhaseTick)
     pcall(memIntroTick)
+    pcall(introHostTick)
+    pcall(introGuestTick)
     pcall(cutsceneHideTick)
     pcall(progressMirrorTick)
     pcall(fallVoiceTick)
@@ -5822,6 +5876,8 @@ pcall(function()
         if text == "CoopWhereCheck" then grWhereAt = os.clock(); grWhereQuiet = nil; log("guest restore: the host moved next to us -> it asks where our own character is (after the scene)") end
         if text == "CoopRestoreWait" then grWaitAt = os.clock(); grStable = nil; log("guest restore: the host moved us with its own move -> reporting once our levels are loaded") end
         if text == "CoopArriveGo" and iniHas("arrival_sync=1") then pcall(arrGo, 0); log("arrival gate: the host says GO -> our loading screen lifts") end
+        local inm, inp = text and text:match("^CoopIntro:([^:]+):([%d%.]+)$")
+        if inm and iniHas("memory_intro_guest=1") then pcall(introGuestStart, inm, tonumber(inp)) end
         local busy = text and text:match("^CoopBusy:(%d)$")
         if busy then vmCmd("otherbusy " .. busy) end
     end)
