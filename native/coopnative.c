@@ -859,12 +859,18 @@ static void pn_in_append(int data);
 // sends his to the host; the host's gives the go once both PCs are ready and his move is done (CoopNative.arrgo: "<delay ms>", read
 // every frame while held). 15 s at most, then the screen lifts anyway.
 #define ARR_CAP_MS 15000
+// v2 (11-28 21:22, first round: the post-memory cutscene never started on either PC): v1 held the deferred-teleport wait itself,
+// but the scene prepares only when that wait ends (PrepareLargePolySequence came at the go, 17.64) and the host's loading screen had
+// lifted on its own before (UNFADE 101 at 14.70, appear finish), so the scene's "ready" never came and both games waited in
+// WaitForPreparePolyFinished. v2 never holds a game step: the level change (a deferred-teleport wait starting, or the memory start)
+// arms the gate, every unfade while armed is kept back and made again at the go. Ready = our wait has finished or an unfade is kept
+// back. A kept-back unfade whose object is gone (v1, memory start: his memory scene actor, usage 0, so his screen stayed) is made
+// with another kept-back unfade's object.
 static int actor_gone(uintptr_t o);
 static uintptr_t g_arr_cur;                      // the deferred-teleport wait being watched (game thread only, like all of this)
 static ULONGLONG g_arr_start_at, g_arr_ready_at, g_arr_last_upd, g_arr_go_due, g_arr_fade_at;
 static volatile ULONGLONG g_arr_released_at;
-static volatile LONG g_arr_dt_state;             // 0 none, 1 waiting, 2 ready and held
-static LONG g_arr_fade_n, g_arr_reissuing, g_arr_pub = -1;
+static LONG g_arr_dt_done, g_arr_fade_n, g_arr_reissuing, g_arr_pub = -1;
 static uintptr_t g_arr_fade_ctx[8], g_arr_fade_caller[8];
 static uint8_t g_arr_fade_usage[8], g_arr_fade_flag[8];
 static void arr_go_clear(void) {
@@ -872,9 +878,7 @@ static void arr_go_clear(void) {
     DeleteFileA(p);
 }
 static void arr_publish(void) {
-    LONG s = 0;
-    if (g_arr_dt_state == 2 || (g_arr_fade_at && g_arr_fade_n > 0)) s = 2;   // either part at its lift point = ready (no wait in a circle)
-    else if (g_arr_dt_state == 1 || g_arr_fade_at) s = 1;
+    LONG s = !g_arr_fade_at ? 0 : (g_arr_dt_done || g_arr_fade_n > 0) ? 2 : 1;
     if (s == g_arr_pub) return;
     g_arr_pub = s;
     char p[MAX_PATH + 32]; snprintf(p, sizeof p, "%sCoopNative.arrive", g_dir);
@@ -882,32 +886,56 @@ static void arr_publish(void) {
     else { FILE *f = fopen(p, "w"); if (f) { fprintf(f, "%ld %llu\n", s, (unsigned long long)GetTickCount64()); fclose(f); } }
     logf_("arrival gate: this PC is %s", s == 2 ? "READY (its loading screen waits for the go)" : s == 1 ? "loading" : "out of the level change");
 }
+static void arr_arm(const char *why) {
+    if (!g_arr_on || !g_coop_on || g_arr_fade_at) return;   // already armed: what is kept back stays
+    g_arr_fade_n = 0; g_arr_dt_done = 0; g_arr_ready_at = 0; g_arr_go_due = 0;
+    g_arr_fade_at = GetTickCount64();
+    arr_go_clear();
+    logf_("arrival gate: %s -> our loading screen lifts when both PCs are ready", why);
+    arr_publish();
+}
+static void arr_ready_now(void) {
+    if (!g_arr_ready_at) g_arr_ready_at = GetTickCount64();
+    arr_publish();
+}
 static int arr_fade_take(void *ctx, void *caller, uintptr_t usage, uintptr_t flag) {
     if (!g_arr_fade_at || g_arr_reissuing || g_fade_hold || g_arr_fade_n >= 8) return 0;
     LONG n = g_arr_fade_n;
     g_arr_fade_ctx[n] = (uintptr_t)ctx; g_arr_fade_caller[n] = (uintptr_t)caller;
     g_arr_fade_usage[n] = (uint8_t)usage; g_arr_fade_flag[n] = (uint8_t)flag;
     g_arr_fade_n = n + 1;
-    logf_("arrival gate: memory start: unfade (usage %u) kept back until both PCs are ready", (unsigned)(uint8_t)usage);
-    arr_publish();
+    logf_("arrival gate: unfade (usage %u, from 0x%llX) kept back until both PCs are ready", (unsigned)(uint8_t)usage,
+          (unsigned long long)(uintptr_t)caller);
+    arr_ready_now();
     return 1;
 }
-static void arr_memory_start(void) {
-    if (!g_arr_on || !g_coop_on) return;
-    g_arr_fade_n = 0; g_arr_fade_at = GetTickCount64(); g_arr_go_due = 0;
-    arr_go_clear();
-    logf_("arrival gate: memory start -> our loading screen lifts when both PCs are ready (%d s at most)", ARR_CAP_MS / 1000);
+static void arr_memory_start(void) { arr_arm("memory start"); }
+static void arr_release(const char *why) {
+    ULONGLONG now = GetTickCount64();
+    LONG n = g_arr_fade_n;
+    uintptr_t alt = 0;
+    for (LONG i = 0; i < n && i < 8 && !alt; i++) if (g_arr_fade_ctx[i] && !actor_gone(g_arr_fade_ctx[i])) alt = g_arr_fade_ctx[i];
+    g_arr_reissuing = 1;
+    int made = 0, swapped = 0;
+    for (LONG i = 0; i < n && i < 8; i++) {
+        uintptr_t c = g_arr_fade_ctx[i], cl = g_arr_fade_caller[i] ? g_arr_fade_caller[i] : g_arr_fade_ctx[i];
+        if (!c || actor_gone(c)) { c = alt; swapped++; }
+        if (!cl || actor_gone(cl)) cl = c;
+        if (c && !actor_gone(c)) {
+            ((uiunfade_fn)ADDR_UI_REQUEST_UNFADE)((void *)c, (void *)cl, g_arr_fade_usage[i], g_arr_fade_flag[i], 0.5f);
+            made++;
+        }
+    }
+    g_arr_reissuing = 0;
+    logf_("arrival gate: released (%s, %.1f s after the start): %d of %ld kept-back unfade(s) made%s", why, (now - g_arr_fade_at) / 1000.0,
+          made, n, swapped ? " (one or more with another object: theirs was gone)" : "");
+    g_arr_fade_at = 0; g_arr_fade_n = 0; g_arr_dt_done = 0; g_arr_ready_at = 0; g_arr_go_due = 0; g_arr_released_at = now;
     arr_publish();
 }
 static void arr_tick(void) {
-    if (!g_arr_dt_state && !g_arr_fade_at) { g_arr_go_due = 0; return; }
+    if (!g_arr_fade_at) { g_arr_go_due = 0; return; }
     ULONGLONG now = GetTickCount64();
-    if (g_arr_dt_state && now - g_arr_last_upd > 3000) {
-        logf_("arrival gate: our deferred-teleport wait is gone (no update for 3 s)");
-        g_arr_dt_state = 0; g_arr_cur = 0;
-        arr_publish();
-    }
-    int ready = g_arr_dt_state == 2 || (g_arr_fade_at && g_arr_fade_n > 0);
+    int ready = g_arr_dt_done || g_arr_fade_n > 0;
     if (ready && !g_arr_go_due) {
         char p[MAX_PATH + 32]; snprintf(p, sizeof p, "%sCoopNative.arrgo", g_dir);
         if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) {
@@ -920,31 +948,13 @@ static void arr_tick(void) {
             if (d) logf_("arrival gate: go delay %d ms", d);
         }
     }
-    if (g_arr_fade_at) {
-        int go = g_arr_go_due && now >= g_arr_go_due;
-        if (go || now - g_arr_fade_at > ARR_CAP_MS) {
-            LONG n = g_arr_fade_n;
-            ULONGLONG held = now - g_arr_fade_at;
-            g_arr_fade_at = 0;
-            g_arr_reissuing = 1;
-            int made = 0;
-            for (LONG i = 0; i < n && i < 8; i++) {
-                uintptr_t c = g_arr_fade_ctx[i], cl = g_arr_fade_caller[i] ? g_arr_fade_caller[i] : g_arr_fade_ctx[i];
-                if (c && !actor_gone(c) && !actor_gone(cl)) {
-                    ((uiunfade_fn)ADDR_UI_REQUEST_UNFADE)((void *)c, (void *)cl, g_arr_fade_usage[i], g_arr_fade_flag[i], 0.5f);
-                    made++;
-                }
-            }
-            g_arr_reissuing = 0; g_arr_fade_n = 0;
-            logf_("arrival gate: memory start: %d of %ld kept-back unfade(s) made (%s, %.1f s after the start)", made, n, go ? "go" : "15 s without a go", held / 1000.0);
-            if (!g_arr_dt_state) g_arr_go_due = 0;
-            arr_publish();
-        }
-    }
+    if (g_arr_go_due && now >= g_arr_go_due) arr_release("go");
+    else if (ready && g_arr_ready_at && now - g_arr_ready_at > ARR_CAP_MS) arr_release("15 s ready without a go");
+    else if (!ready && now - g_arr_fade_at > 60000) arr_release("60 s without becoming ready");
 }
 static void game_thread_work(void) {
     scene_flags_sample();
-    if (g_arr_dt_state || g_arr_fade_at) arr_tick();
+    if (g_arr_fade_at) arr_tick();
     if (g_unfade_pending && InterlockedExchange(&g_unfade_pending, 0)) run_unfade();
     if (g_memunfade_pending && InterlockedExchange(&g_memunfade_pending, 0)) {
         uintptr_t actor = g_memory_actor;
@@ -2032,7 +2042,7 @@ static uint8_t detour_multiplay(void *ctx) {
         if (now - lastp > 3000) { start = now; gaveup = 0; ext = 0; logf_("scene start: waiting for the other player (game's own sync, 10 s at most)"); }
         lastp = now;
         // (11-28) while our arrival gate holds the loading screen (and 1.5 s after), the game's own both-ready sync keeps waiting
-        int arr_hold = g_arr_on && (g_arr_dt_state == 2 || (g_arr_released_at && now - g_arr_released_at < 1500));
+        int arr_hold = g_arr_on && (g_arr_fade_at || (g_arr_released_at && now - g_arr_released_at < 1500));
         if (now - start < 10000 || (arr_hold && now - start < 60000)) return r;
         ULONGLONG ob = g_other_busy_at;
         if (ob && now - ob < 4000 && now - start < 120000) {
@@ -3723,37 +3733,26 @@ typedef void (*dtupd_fn)(void *self, void *resp);
 static dtupd_fn g_orig_dt_update;
 static void arr_dt_update(void *self, void *resp) {
     uintptr_t r = (uintptr_t)resp;
-    if (!g_arr_on || !g_coop_on || !r || !readable(r + 0x68, 0x10)) { g_orig_dt_update(self, resp); return; }
+    if (!g_arr_on || !g_coop_on || !r || !readable(r + 0x70, 1)) { g_orig_dt_update(self, resp); return; }
     ULONGLONG now = GetTickCount64();
     if ((uintptr_t)self != g_arr_cur || now - g_arr_last_upd > 3000) {
-        // a second wait while the first is still asked: not gated (one per PC)
+        // a second wait while the first is still asked: only the first is watched
         if ((uintptr_t)self != g_arr_cur && g_arr_cur && now - g_arr_last_upd < 500) { g_orig_dt_update(self, resp); return; }
-        g_arr_cur = (uintptr_t)self; g_arr_start_at = now; g_arr_ready_at = 0; g_arr_dt_state = 1;
-        if (!g_arr_fade_at) { g_arr_go_due = 0; arr_go_clear(); }
+        g_arr_cur = (uintptr_t)self; g_arr_start_at = now;
         logf_("arrival gate: our deferred-teleport wait 0x%llX starts", (unsigned long long)(uintptr_t)self);
-        g_arr_last_upd = now;
-        arr_publish();
+        arr_arm("level change");
     }
     g_arr_last_upd = now;
-    int n0 = *(volatile int *)(r + 0x68);
     uint8_t rm0 = *(volatile uint8_t *)(r + 0x70);
     g_orig_dt_update(self, resp);
-    if (rm0 || !*(volatile uint8_t *)(r + 0x70)) return;   // not finishing this frame
-    if (g_arr_dt_state != 2) {
-        g_arr_dt_state = 2; g_arr_ready_at = now;
-        logf_("arrival gate: our wait is ready after %.1f s -> held until both PCs are ready (go, %d s at most)", (now - g_arr_start_at) / 1000.0, ARR_CAP_MS / 1000);
-        arr_publish();
+    if (!rm0 && *(volatile uint8_t *)(r + 0x70)) {   // it finishes now (never held: the scene prepares right after it)
+        g_arr_cur = 0;
+        if (g_arr_fade_at && !g_arr_dt_done) {
+            g_arr_dt_done = 1;
+            logf_("arrival gate: our deferred-teleport wait has finished after %.1f s -> ready", (now - g_arr_start_at) / 1000.0);
+            arr_ready_now();
+        }
     }
-    int go = g_arr_go_due && now >= g_arr_go_due;
-    if (!go && now - g_arr_ready_at < ARR_CAP_MS) {
-        *(volatile int *)(r + 0x68) = n0;          // the link FinishAndTriggerIf added
-        *(volatile uint8_t *)(r + 0x70) = 0;       // bRemoveAction: the wait stays and asks again next frame
-        return;
-    }
-    logf_("arrival gate: our wait goes on after %.1f s held (%s)", (now - g_arr_ready_at) / 1000.0, go ? "go" : "15 s without a go");
-    g_arr_cur = 0; g_arr_dt_state = 0; g_arr_released_at = now;
-    if (!g_arr_fade_at) g_arr_go_due = 0;
-    arr_publish();
 }
 static void detour_dt_update(void *self, void *resp) {
     // (11-27 22:45 round 8, owner: "i decided to do it as the host") the host closed its blood code screen first: its game went on to
