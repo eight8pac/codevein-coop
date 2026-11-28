@@ -3764,6 +3764,7 @@ function busyTick()
     end
 end
 ptsAt, ptsLast = -1000, nil
+stTalkDone = {}
 function partnerTalkScenes(now)
     if now - ptsAt < 0.5 then return end
     ptsAt = now
@@ -3773,6 +3774,21 @@ function partnerTalkScenes(now)
         local lc = cls:lower()
         if (lc:find("_talk", 1, true) or lc:find("_menu", 1, true)) and #parts < 16 then
             parts[#parts + 1] = string.format("%X", try(function() return sa:GetAddress() end) or 0)
+        end
+        -- (11-28, owner chose "option 2": story conversations stay with the host) on a guest, a talk scene that moves the story on
+        -- (BP_Scenario_<npc>_talk_e<number>, e.g. io_talk_e02150, which sets the story flag e02150 on his PC only, so the host's Louis
+        -- never got his next lines) is ended at once with a message; everyday talks (_talk_normalNN) stay his
+        if lc:find("_talk_e%d") and iniHas("guest_story_talk_host=1") and grRoleNow() and grRoleNow() ~= 3 then
+            local a = try(function() return sa:GetAddress() end)
+            if a and not stTalkDone[a] then
+                stTalkDone[a] = true
+                local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+                local ok, e = pcall(function() sm:FinishScenario(sa) end)
+                local pc = localPC()
+                if valid(pc) then pcall(function() pc:ClearAllTemporaryInputMask() end) end
+                pcall(votePopup, "The host continues the story here")
+                log("story talk: " .. cls .. " is a story conversation -> left to the host (FinishScenario " .. (ok and "ok" or tostring(e):sub(1, 80)) .. ")")
+            end
         end
     end
     local line = "talkscenes " .. table.concat(parts, " ")
@@ -4638,7 +4654,17 @@ function guestRestoreTick()
                 if a then addrs[#addrs + 1] = string.format("%X", a) end
             end
         end
+        -- (11-28) the seat cameras too (sitting does not work for him): their start state on each PC
+        local cams = {}
+        for _, q in ipairs(FindAllOf("Character") or {}) do
+            local n = valid(q) and name(q) or ""
+            if n:find("Sitting", 1, true) and n:find("Camera", 1, true) and #cams < 24 then
+                local a = try(function() return q:GetAddress() end)
+                if a then cams[#cams + 1] = string.format("%X", a); log("hb seat camera: " .. n .. string.format(" %X", a)) end
+            end
+        end
         if #addrs > 0 then vmCmd("charflags " .. table.concat(addrs, " ")) end
+        if #cams > 0 then vmCmd("charflags " .. table.concat(cams, " ")) end
     end
     -- (11-27 round 5) guest: the host's character on our PC, for CoopNative's scene wait (guest_wait_host_move): "hostchar <addr>" on change
     if os.clock() - grHcAt >= 0.5 then
