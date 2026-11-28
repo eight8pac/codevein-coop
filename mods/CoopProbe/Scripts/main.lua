@@ -4697,6 +4697,56 @@ function hbPhaseTick()
         end
     end
 end
+-- (11-28 22:00, owner: "the guest gets the same animation and camera movement + effects and stands beside the host" at the memory
+-- start) study recorder, test switch memory_intro_trace=1 (test copies only): for 25 s from the memory start (our memory gate file,
+-- kind 2) log on change: our camera target and its place (rounded), every player character (place, hidden, current montage) and every
+-- level sequence actor. Logs only.
+miAt, miLast = nil, {}
+function miLog(key, line)
+    if miLast[key] == line then return end
+    miLast[key] = line
+    log("memory intro: " .. key .. " " .. line)
+end
+function miLoc(v) return v and string.format("%.0f,%.0f,%.0f", v.X, v.Y, v.Z) or "?" end
+function memIntroTick()
+    if not iniHas("memory_intro_trace=1") then return end
+    local st, kd = arrRead()
+    if st ~= 0 and kd == 2 and not miAt and os.clock() - (miDoneAt or -100) > 60 then miAt, miLast = os.clock(), {}; log("memory intro: recording 25 s") end
+    if not miAt then return end
+    if os.clock() - miAt > 25 then miAt, miDoneAt = nil, os.clock(); log("memory intro: recording over"); return end
+    local pc = localPC()
+    if not valid(pc) then return end
+    local vt = try(function() return pc:GetViewTarget() end)
+    miLog("view", valid(vt) and name(vt) or "none")
+    local cm = try(function() return pc.PlayerCameraManager end)
+    if valid(cm) then
+        local l = try(function() return cm:GetCameraLocation() end)
+        local r = try(function() return cm:GetCameraRotation() end)
+        if l and r then
+            miLog("camera", string.format("%.0f,%.0f,%.0f pitch %.0f yaw %.0f (fov %s)", math.floor(l.X / 50 + 0.5) * 50, math.floor(l.Y / 50 + 0.5) * 50,
+                math.floor(l.Z / 50 + 0.5) * 50, math.floor(r.Pitch / 5 + 0.5) * 5, math.floor(r.Yaw / 5 + 0.5) * 5,
+                tostring(try(function() return math.floor(cm:GetFOVAngle() + 0.5) end))))
+        end
+    end
+    local mine = try(function() return pc.Pawn:GetAddress() end)
+    for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
+        if valid(q) and not name(q):find("Default__", 1, true) then
+            local qa = try(function() return q:GetAddress() end)
+            local anim = try(function() return q.Mesh:GetAnimInstance() end)
+            local mt = valid(anim) and try(function() return anim:GetCurrentActiveMontage() end) or nil
+            miLog(name(q), string.format("%s at %s hidden %s montage %s", qa == mine and "(ours)" or "(other)",
+                miLoc(try(function() return q:K2_GetActorLocation() end)), tostring(try(function() return q.bHidden end)), valid(mt) and name(mt) or "none"))
+        end
+    end
+    for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do
+        if valid(a) and not name(a):find("Default__", 1, true) then
+            local sp = try(function() return a.SequencePlayer end)
+            local playing = valid(sp) and try(function() return sp:IsPlaying() end) or false
+            local seq = try(function() return a.LevelSequence:ToString() end) or "?"
+            miLog(name(a), string.format("%s %s at %s", playing and "PLAYING" or "stopped", tostring(seq), miLoc(try(function() return a:K2_GetActorLocation() end))))
+        end
+    end
+end
 function arrGateTick()
     if not iniHas("arrival_sync=1") then return end
     local role = grRoleNow()
@@ -5188,6 +5238,7 @@ local function groupTeleport()
     pcall(guestRestoreTick)
     pcall(arrGateTick)
     pcall(hbPhaseTick)
+    pcall(memIntroTick)
     pcall(cutsceneHideTick)
     pcall(progressMirrorTick)
     pcall(fallVoiceTick)
