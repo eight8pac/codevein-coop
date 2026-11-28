@@ -4684,10 +4684,23 @@ function guestRestoreTick()
                 end
             end
         end
+        -- (11-28 06:31) at Home Base his new character came 15 s before CoopNative's v6 cleared the stuck appear lock there (copies of
+        -- the host's seat cameras never finish on his PC); v6 cleared its flags but its setup never ran on, so it never started (no
+        -- movement, no animation, no interaction, twitching on the host). Within 75 s after the Home Base levels came ("hbnpc") we also
+        -- need no character in setup here (CoopNative.setupcount 0), so his move follows v6; the 30 s timeout below still applies.
+        if ok and hbNpcSent and os.clock() - hbNpcSent < 75 then
+            local sf = io.open(WIN64 .. "\\plugins\\CoopNative.setupcount", "r")
+            local sc = sf and tonumber((sf:read("*l") or ""):match("%-?%d+")) or 0
+            if sf then sf:close() end
+            if sc > 0 then
+                ok = false
+                if not grSetupLogged then grSetupLogged = true; log("guest restore: " .. sc .. " character(s) still in setup here (Home Base) -> our report waits until the lock is free") end
+            end
+        end
         if ok and n > 0 then grStable = grStable or os.clock() else grStable = nil end
         if (grStable and os.clock() - grStable >= 1.0) or os.clock() - grWaitAt > 30 then
             log(string.format("guest restore: our levels are loaded and the host's character is here (%d level(s)%s) -> telling the host", n, grStable and "" or ", timeout"))
-            fsToHost(31, 1); grWaitAt, grStable = nil, nil
+            fsToHost(31, 1); grWaitAt, grStable, grSetupLogged = nil, nil, nil
             -- (11-27 21:26) he died, was respawned and moved on before the respawn's appear ended: the death fade stayed (black screen at
             -- Home Base). Our moves come without the appear effect, so after a death we end the fade ourselves on the new character.
             local ma2 = try(function() return me:GetAddress() end)
