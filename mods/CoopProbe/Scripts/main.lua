@@ -4751,6 +4751,25 @@ function guestRestoreTick()
     end
     if not iniHas("guest_restore=1") then return end
     if grRoleNow() ~= 3 then return end
+    -- (11-28 08:01, owner: at Home Base his character "has that invisible/visible thing again") his PC puts his character into Home Base
+    -- mode (walk-only movement, no dash) but our copy of it keeps the field mode, so the two simulate his movement differently. Here the
+    -- same Home Base mode goes on our copy of each guest character, once per character, while we are in Home Base.
+    if iniHas("hb_base_mode=1") and os.clock() - (grHostBaseAt or -1000) >= 1 then
+        grHostBaseAt = os.clock()
+        if hbInBase() then
+            grHostBaseFor = grHostBaseFor or {}
+            for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+                local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
+                local ga = valid(g) and name(g):find("BP_Player_C", 1, true) and try(function() return g:GetAddress() end) or nil
+                if ga and not grHostBaseFor[ga] and try(function() return g.CharacterMovement.MovementMode end) == 1 then
+                    grHostBaseFor[ga] = true
+                    local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+                    local okb, eb = pcall(function() hlp:SetRestrictedActionInBaseInfo(g, hbBaseInfo()) end)
+                    log("hb: Home Base mode on our copy of the guest's " .. name(g) .. " -> " .. (okb and "ok" or ("ERROR " .. tostring(eb):sub(1, 100))))
+                end
+            end
+        end
+    end
     local path = WIN64 .. "\\plugins\\CoopNative.grestore"
     local f = io.open(path, "r")
     if f then

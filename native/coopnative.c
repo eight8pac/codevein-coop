@@ -6279,6 +6279,13 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         char path[MAX_PATH];
         snprintf(path, sizeof path, "%sCoopNative.log", g_dir);
         g_log = _fsopen(path, "w", _SH_DENYWR);
+        if (!g_log) {
+            // (11-28 07:53) a crashed copy still held the file when the guest restarted: the whole session ran without a log.
+            // The alternate name keeps the session's lines.
+            snprintf(path, sizeof path, "%sCoopNative.log.1", g_dir);
+            g_log = _fsopen(path, "w", _SH_DENYWR);
+            if (g_log) logf_("CoopNative.log was held by another process -> this session logs to CoopNative.log.1");
+        }
         logf_("CoopNative loaded (probes: GetRescueSignalState, SessionStateHandler; EndCooperativeMode veto and Mistle rest are off unless enabled)");
         {   // the kit number in every log (2026-11-04: nothing showed which kit the guest really ran)
             char kp[MAX_PATH + 32], kv[80] = "none";
