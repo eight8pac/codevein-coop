@@ -5814,10 +5814,17 @@ static DWORD WINAPI worker(LPVOID unused) {
             ULONGLONG now6 = GetTickCount64();
             // (11-27) also after the story's own trip there ("hbnpc", CoopProbe writes the character list then): 20 seat cameras stayed
             // in setup on his PC (they finish only with the host's side), the lock stayed "for good" and his new character never started
-            ULONGLONG hb = g_hb_at > g_hb_npc_at ? g_hb_at : g_hb_npc_at;
+            // (11-28 07:37 host crash in the loading thread 10 ms after a v6 reset at its Home Base cutscene end: its new character was in
+            // its normal setup, count 1, not stuck) the "hbnpc" window arms v6 on the guest only (the host keeps g_hb_at, the menu trip),
+            // and the stuck state must hold 5 s in a row before a reset
+            ULONGLONG hbn = g_host_pc ? 0 : g_hb_npc_at;
+            ULONGLONG hb = g_hb_at > hbn ? g_hb_at : hbn;
             if (v6_for != hb) { v6_for = hb; v6_n = 0; }
+            static ULONGLONG v6_stuck_since;
+            int v6_stuck = *(volatile uint64_t *)0x14413C410ULL == ~0ULL && *(volatile int *)0x14413C404ULL > 0;
+            if (!v6_stuck) v6_stuck_since = 0; else if (!v6_stuck_since) v6_stuck_since = now6;
             if (hb && now6 - hb > 12000 && now6 - hb < 75000 && now6 - v6_last > 2000 && v6_n < 8 &&
-                *(volatile uint64_t *)0x14413C410ULL == ~0ULL && *(volatile int *)0x14413C404ULL > 0) {
+                v6_stuck && now6 - v6_stuck_since >= 5000) {
                 v6_last = now6; v6_n++;
                 logf_("appear lock v6: stuck after the Home Base teleport (count %d, +0xB85 holders %d, +0xB84 holders %d, %d so far) -> lock reset",
                       *(volatile int *)0x14413C404ULL, *(volatile int *)0x14413C408ULL, *(volatile int *)0x14413C40CULL, v6_n);
@@ -5827,7 +5834,7 @@ static DWORD WINAPI worker(LPVOID unused) {
                 *(volatile int *)0x14413C408ULL = 0;
                 *(volatile int *)0x14413C40CULL = 0;
                 *(volatile uint64_t *)0x14413C410ULL = *(volatile uint64_t *)0x144194140ULL;
-            } else if (hb && v6_n > 0 && now6 - hb < 75000 && now6 - v6_last > 2000) {
+            } else if (hb && v6_n > 0 && now6 - hb < 75000 && now6 - v6_last > 2000 && v6_stuck && now6 - v6_stuck_since >= 5000) {
                 // characters that came in after the reset would hang the same way
                 v6_last = now6;
                 int held = clear_holder_flags();
