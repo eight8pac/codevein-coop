@@ -3745,6 +3745,8 @@ function busyTick()
     for _, s in ipairs(FindAllOf("BP_ScenarioGetBC_C") or {}) do if valid(s) and try(function() return s.Role end) == 3 then mine = true; break end end
     if mine or busySent == true then
         local v = mine and 1 or 0
+        -- (11-28) our blood code screen is closed and CoopNative holds its closing fade for the other player's: report 2 (not busy)
+        if mine then local bf = io.open(WIN64 .. "\\plugins\\CoopNative.bcend", "r"); if bf then bf:close(); v = 2 end end
         if isHost then
             for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
                 if valid(c) and not try(function() return c:IsLocalController() end) then pcall(function() c:ClientMessage("CoopBusy:" .. v, FName("None"), 0) end) end

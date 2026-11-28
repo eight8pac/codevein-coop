@@ -117,6 +117,8 @@ static volatile ULONGLONG g_special_poly_at;       // ScenarioManager:PlaySpecia
 static volatile ULONGLONG g_hb_npc_at;             // (11-27) Home Base levels coming (CoopProbe "hbnpc"): its NPCs take the solo setup, 5 min
 static volatile uintptr_t g_player_vt;             // vtable of a player character (our own pawn when it is one), for "every character but players"
 static volatile LONG g_bc_order = 1;               // bc_order_wait (both, default on; 0 = off)
+static volatile uintptr_t g_bc_actor;              // the blood code scene's actor (ScenarioActor:TakeArticle)
+static volatile ULONGLONG g_bc_fadein_at;          // its closing fade began (ScenarioActor:LocalFadeInEx on it)
 static volatile LONG g_iface_guard;                // iface_guard (both, default on; 11-27): interface lookups on freed objects answer "none"
 static volatile LONG g_quiet_arrival;              // quiet_arrival=1 (both, 11-27): "{guestname} has rushed over" / "You have come to the aid" only at the join
 static volatile LONG g_in_spawn_impl;              // inside the Mistle / menu teleport (RequestPlayerSpawnToCheckPoint impl)
@@ -2751,6 +2753,8 @@ static void run_command(char *buf) {
     } else if (strncmp(buf, "otherbusy ", 10) == 0) {
         int b = atoi(buf + 10);
         ULONGLONG was = g_other_busy_at;
+        // (11-28) 2 = his blood code screen is closed and his game waits for ours: not busy (else both would wait for each other)
+        if (b == 2) { static ULONGLONG l2; if (GetTickCount64() - l2 > 10000) { l2 = GetTickCount64(); logf_("scene: the other player closed his blood code screen and waits for ours"); } b = 0; }
         g_other_busy_at = b ? GetTickCount64() : 0;
         if (!was != !b) logf_("scene start: the other player's blood-code scene %s", b ? "runs (his reports come)" : "has ended");
     } else if (strncmp(buf, "talkscenes", 10) == 0) {
@@ -3513,6 +3517,44 @@ static uintptr_t detour_ifl2(uintptr_t obj, uintptr_t iface, uint32_t idx, int *
 // nobody), so his Prepare ran before or with the host's move (rounds 4/5: -13 ms / +16 ms; round 3: +0.8 s), kept the host's OLD
 // character (the scene's "host player actor", TearOffHostPlayerActor) and used it a second later, freed. His wait now also lasts until
 // the host's character here has been replaced (CoopProbe reports it: "hostchar"; the new one present for 0.5 s), 10 s at most.
+// Blood code screen order (11-28 07:11, owner pressed OK first; round 7 / 10 he was first and both Home Base cutscenes started together):
+// the host's game moved to Home Base the moment its screen closed, his game started its Home Base cutscene only when the host's was
+// already playing, missed the game's own both-ready sync and never played it (stuck loading screen). The deferred-teleport hold came
+// too late (the move is issued before it). Now each PC holds the closing fade of its OWN blood code screen (ScenarioActor:
+// WaitForFadeFinished after LocalFadeInEx on the TakeArticle actor; latent update 0x1408DBC50 -> vtable 0x142D84698) while the other
+// player's is still open (his reports, "otherbusy"), with the game's "Waiting for the other player" message; while held, CoopNative.bcend
+// makes our reports say 2 (closed, waiting), so two players closing at once do not wait for each other. 3 minutes at most.
+#define ADDR_FADE_WAIT_UPDATE 0x1408DBC50ULL
+typedef void (*fwupd_fn)(void *self, void *resp);
+static fwupd_fn g_orig_fw_update;
+static void detour_fw_update(void *self, void *resp) {
+    uintptr_t s = (uintptr_t)self;
+    uintptr_t actor = s && readable(s + 0x20, 8) ? *(uintptr_t *)(s + 0x20) : 0;
+    ULONGLONG now = GetTickCount64();
+    if (g_bc_order && g_coop_on && actor && actor == g_bc_actor && g_bc_fadein_at && now - g_bc_fadein_at < 200000) {
+        static uintptr_t fcur; static ULONGLONG fsince; static int fstate;
+        if (s != fcur) { fcur = s; fsince = now; fstate = 0; }
+        ULONGLONG ob = g_other_busy_at;
+        int other_open = ob && now - ob < 2500;
+        char bp[MAX_PATH + 32]; snprintf(bp, sizeof bp, "%sCoopNative.bcend", g_dir);
+        if (fstate != 2) {
+            if (other_open && now - fsince < 180000) {
+                if (fstate == 0) {
+                    fstate = 1;
+                    logf_("scene: our blood code screen closed first -> its closing fade waits for the other player's (\"Waiting for the other player\")");
+                    FILE *bf = fopen(bp, "w"); if (bf) { fputs("1", bf); fclose(bf); }
+                    char wp[MAX_PATH + 32]; snprintf(wp, sizeof wp, "%sCoopNative.waiting", g_dir);
+                    FILE *wf = fopen(wp, "w"); if (wf) { fprintf(wf, "2 %llu\n", (unsigned long long)now); fclose(wf); }
+                }
+                return;
+            }
+            if (fstate == 1) logf_("scene: the other player's blood code screen has closed -> our closing fade goes on (%.1f s)", (now - fsince) / 1000.0);
+            fstate = 2;
+            DeleteFileA(bp);
+        }
+    }
+    g_orig_fw_update(self, resp);
+}
 #define ADDR_DT_WAIT_UPDATE 0x1408DBBC0ULL
 typedef void (*dtupd_fn)(void *self, void *resp);
 static dtupd_fn g_orig_dt_update;
@@ -4337,6 +4379,8 @@ static void st_note(int i, void *c, void *st) {
 // on a flow whose Role (AActor +0x118) is not Authority (3) is not run, so only his own copy (which plays the chain) is registered.
 static int st_hold(int i, void *c, void *st, void *r) {
     if (strcmp(g_st_name[i], "ScenarioManager:PlaySpecialPoly") == 0) g_special_poly_at = GetTickCount64();
+    if (strcmp(g_st_name[i], "ScenarioActor:TakeArticle") == 0) { g_bc_actor = (uintptr_t)c; g_bc_fadein_at = 0; }
+    if (strcmp(g_st_name[i], "ScenarioActor:LocalFadeInEx") == 0 && c && (uintptr_t)c == g_bc_actor) g_bc_fadein_at = GetTickCount64();
     // fallback B (guest_skip_bc_scene=1): on the guest his own blood-code special poly is not played (it crashed twice on his
     // parked body). Only when the script bytes are exactly PlaySpecialPoly(self, "GetBC_...", false): EX_Self 0x17, EX_StringConst
     // 0x1F <text> 0, EX_False 0x28, EX_EndFunctionParms 0x16; Code is moved past them and the call answers false (his flow then
@@ -5506,7 +5550,8 @@ static DWORD WINAPI worker(LPVOID unused) {
             for (int i = 0; i < ST_N; i++) install(g_st_name[i], g_st_addr[i], g_st_expect[i], g_st_det[i], (void **)&g_st_orig[i]);
         } else if (strstr(ini, "guest_flow_dedupe=1") || strstr(ini, "guest_skip_bc_scene=1") || !strstr(ini, "guest_wait_host_move=0")) {
             for (int i = 0; i < ST_N; i++)
-                if (strcmp(g_st_name[i], "ScenarioActor:InitAsFlowDiagram") == 0 || strcmp(g_st_name[i], "ScenarioManager:PlaySpecialPoly") == 0)
+                if (strcmp(g_st_name[i], "ScenarioActor:InitAsFlowDiagram") == 0 || strcmp(g_st_name[i], "ScenarioManager:PlaySpecialPoly") == 0 ||
+                    strcmp(g_st_name[i], "ScenarioActor:TakeArticle") == 0 || strcmp(g_st_name[i], "ScenarioActor:LocalFadeInEx") == 0)
                     install(g_st_name[i], g_st_addr[i], g_st_expect[i], g_st_det[i], (void **)&g_st_orig[i]);
         }
         if (strstr(ini, "trigger_trace=1")) {
@@ -5548,6 +5593,7 @@ static DWORD WINAPI worker(LPVOID unused) {
     // so the guard hooks the real function now (first instruction mov [rsp+20h],r9 = 5 bytes): every caller, the same detour
     // the game's player move (11-27): logged always (what moves whom, when); the guest restore acts only with guest_restore=1
     install("InterfaceLookup2", ADDR_IFACE_LOOKUP2, "\xE9\xCB\xD7\x45\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_ifl2, (void **)&g_orig_ifl2);
+    install("FadeWait", ADDR_FADE_WAIT_UPDATE, "\xE9\x0B\x28\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_fw_update, (void **)&g_orig_fw_update);
     install("DeferredTeleportWait", ADDR_DT_WAIT_UPDATE, "\xE9\x9B\x22\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_dt_update, (void **)&g_orig_dt_update);
     install("InterfaceLookup", ADDR_IFACE_LOOKUP, "\xE9\x1B\xD5\x45\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_ifl, (void **)&g_orig_ifl);
     install("GameModePlayerSpawn", ADDR_GM_PLAYER_SPAWN,
