@@ -4841,6 +4841,16 @@ function introGuestTick()
                 if ml and ql and (ml.X - ql.X) ^ 2 + (ml.Y - ql.Y) ^ 2 < 5000 * 5000 then near = true end
             end
             if near then
+                -- (11-28 22:32 round 2: bound, the sequence's animation ran, but his height flipped between z 60 and 106: the sequence put
+                -- him at the floor, his own movement and collision pushed him up; the host's character is held still in its intro) his
+                -- movement and collision are off while he has the lead role, back on when the intro ends
+                if valid(g.boundObj) then
+                    pcall(function() g.boundObj:SetActorEnableCollision(true) end)
+                    pcall(function() g.boundObj.CharacterMovement:SetMovementMode(1, 0) end)
+                end
+                pcall(function() me.CharacterMovement:DisableMovement() end)
+                pcall(function() me:SetActorEnableCollision(false) end)
+                g.boundObj = me
                 local okb, eb = pcall(function() g.a:SetBinding(g.bind, { me }, false) end)
                 g.boundTo = ma
                 log(string.format("memory intro: our %s takes the lead role in our intro (SetBinding %s, %.1f s in)", name(me),
@@ -4850,7 +4860,12 @@ function introGuestTick()
         return
     end
     for _, q in ipairs(g.hidden) do if valid(q) then pcall(function() q:SetActorHiddenInGame(false) end) end end
-    log(string.format("memory intro: ours %s %s after %.1f s -> %d character(s) shown again", g.n, playing and "still plays (60 s)" or "is over", os.clock() - g.at, #g.hidden))
+    if valid(g.boundObj) then
+        pcall(function() g.boundObj:SetActorEnableCollision(true) end)
+        pcall(function() g.boundObj.CharacterMovement:SetMovementMode(1, 0) end)
+    end
+    log(string.format("memory intro: ours %s %s after %.1f s -> %d character(s) shown again%s", g.n, playing and "still plays (60 s)" or "is over", os.clock() - g.at, #g.hidden,
+        valid(g.boundObj) and (", our " .. name(g.boundObj) .. " walks again") or ""))
     giIntro = nil
 end
 function arrGateTick()
