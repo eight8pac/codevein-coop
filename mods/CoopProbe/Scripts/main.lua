@@ -400,7 +400,8 @@ local function unlockInput()
         return
     end
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
-    if unlockedPawn ~= name(mine) then pcall(function() pc:SetViewTargetWithBlend(mine, 0.3, 0, 0, false) end) end
+    -- (11-28 22:38) not while our memory intro plays: its camera has the view (the unlock pulled it to our character for a moment)
+    if unlockedPawn ~= name(mine) and not giIntro then pcall(function() pc:SetViewTargetWithBlend(mine, 0.3, 0, 0, false) end) end
     local a = pcall(function() pc:ClearAllTemporaryInputMask() end)
     local b = pcall(function() pc:ResetIgnoreInputFlags() end)
     local c = pcall(function() helper:EnableInputByPlayerController(mine) end)
@@ -4833,6 +4834,16 @@ function introGuestTick()
         -- and again whenever it is replaced
         local me = try(function() return localPC().Pawn end)
         local ma = valid(me) and name(me):find("BP_Player_C", 1, true) and try(function() return me:GetAddress() end) or nil
+        -- (round 3) the host's restore hold (flying) and its release (walking) switch our movement during the intro: off again at once
+        if valid(g.boundObj) and ma == g.boundTo then
+            local mm = try(function() return g.boundObj.CharacterMovement.MovementMode end)
+            if mm and mm ~= 0 then
+                pcall(function() g.boundObj.CharacterMovement:DisableMovement() end)
+                pcall(function() g.boundObj:SetActorEnableCollision(false) end)
+                g.reheld = (g.reheld or 0) + 1
+                if g.reheld <= 5 then log("memory intro: our lead character's movement was switched to " .. tostring(mm) .. " -> off again") end
+            end
+        end
         if g.bind and ma and ma ~= g.boundTo then
             local ml = try(function() return me:K2_GetActorLocation() end)
             local near = false
@@ -6920,6 +6931,9 @@ local memCtlPawn, memCtlAt, memCtlLog = nil, nil, -1000
 memWinAt, floatFixed, floatCheckAt, floatZ = nil, {}, -1000, nil
 function memoryFloatFix()
     if not memWinAt or os.clock() - memWinAt > 90 or os.clock() - floatCheckAt < 1 then return end
+    -- (11-28 22:38 intro round 3) not while our memory intro plays: it switched our lead character's movement back on (tick off ->
+    -- movement true) and the host's (hidden) one to walking, and the intro's character went up and down
+    if giIntro then return end
     floatCheckAt = os.clock()
     for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
         local qn = valid(q) and name(q)
