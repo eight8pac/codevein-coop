@@ -4630,20 +4630,23 @@ function grRoleNow()
     return grRole
 end
 -- Arrival gate (11-28, owner: "use game internal/native 'wait' function to make it so that both the host and guest leave the loading
--- screen at the same time"), arrival_sync=1 on both PCs. CoopNative holds this PC's loading screen at the game's own ready point and
--- writes CoopNative.arrive (1 loading, 2 ready and held). The guest sends his state to the host (kind 33, again every 3 s while not 0).
--- The host gives the go once neither PC is still loading and his move next to us is done (not a move that waits for the blood code
--- scene): "CoopArriveGo" to him, and its own release (CoopNative.arrgo) half his ping later, so both screens lift together.
+-- screen at the same time"; v3 21:30: "recognize when things are being told to play and harness that function"), arrival_sync=1 on
+-- both PCs. CoopNative holds the game's last wait before a cutscene / the memory sequence plays and writes CoopNative.arrive
+-- ("<state> <tick> <kind>": 1 preparing, 2 ready to play; kind 1 cutscene, 2 memory). The guest sends state + 4 * kind to the host
+-- (kind 33, again every 3 s while not 0). The host gives the go once neither PC is still preparing and, for a cutscene, his move next to
+-- us is done (not a move that waits for the blood code scene; at the memory start his move comes after the memory sequence starts):
+-- "CoopArriveGo" to him, and its own go (CoopNative.arrgo) half his ping later, so both start playing together.
 arrGuest, arrMine, arrSentAt, arrGoAt, arrWhy = nil, 0, 0, -100, nil
 function arrStateText(s)
-    return ({ [0] = "out of the level change", [1] = "loading", [2] = "ready (loading screen held for the go)", [3] = "given the go" })[s] or tostring(s)
+    return ({ [0] = "out of the scene start", [1] = "preparing", [2] = "READY TO PLAY (held for the go)", [3] = "given the go" })[s] or tostring(s)
 end
 function arrRead()
     local f = io.open(WIN64 .. "\\plugins\\CoopNative.arrive", "r")
     if not f then return 0 end
     local t = f:read("*l") or ""
     f:close()
-    return tonumber(t:match("^(%d)")) or 0
+    local st, kd = t:match("^(%d) %d+ (%d)")
+    return tonumber(st or t:match("^(%d)")) or 0, tonumber(kd) or 1
 end
 function arrGo(delayMs)
     local f = io.open(WIN64 .. "\\plugins\\CoopNative.arrgo", "w")
@@ -4668,16 +4671,46 @@ function arrGuestPing()
     end
     return 0
 end
+-- (11-28 21:35, owner: "she's phasing in and out again in the home base") host, Home Base: for 40 s after Home Base mode went on our
+-- copy of a guest character, log every change of what our screen does with it (hidden, mesh visible, its parts on, movement mode)
+hbPhase = {}
+function hbPhaseTick()
+    if grRoleNow() ~= 3 or not hbInBase() then return end
+    for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+        local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
+        local ga = valid(g) and name(g):find("BP_Player_C", 1, true) and try(function() return g:GetAddress() end) or nil
+        if ga then
+            local e = hbPhase[ga]
+            if not e then e = { at = os.clock(), last = nil, n = 0 }; hbPhase[ga] = e end
+            if os.clock() - e.at < 40 and e.n < 120 then
+                local m = try(function() return g.Mesh end)
+                local on, all = 0, 0
+                for _, k in ipairs((valid(m) and try(function() return m.AttachChildren end)) or {}) do
+                    all = all + 1
+                    if try(function() return k:IsVisible() end) then on = on + 1 end
+                end
+                local line = string.format("hidden %s mesh %s parts %d/%d mode %s", tostring(try(function() return g.bHidden end)),
+                    tostring(valid(m) and try(function() return m:IsVisible() end)), on, all,
+                    tostring(try(function() return g.CharacterMovement.MovementMode end)))
+                if line ~= e.last then
+                    e.last = line; e.n = e.n + 1
+                    log(string.format("hb phase: %s %s", name(g), line))
+                end
+            end
+        end
+    end
+end
 function arrGateTick()
     if not iniHas("arrival_sync=1") then return end
     local role = grRoleNow()
     if not role then return end
-    local mine, now = arrRead(), os.clock()
+    local mine, mkind = arrRead()
+    local now = os.clock()
     if role ~= 3 then
         if mine ~= arrMine or (mine ~= 0 and now - arrSentAt > 3) then
-            if mine ~= arrMine then log("arrival gate: our PC is " .. arrStateText(mine) .. " -> telling the host") end
+            if mine ~= arrMine then log("arrival gate: our PC is " .. arrStateText(mine) .. (mkind == 2 and " (memory)" or "") .. " -> telling the host") end
             arrMine, arrSentAt = mine, now
-            fsToHost(33, mine)
+            fsToHost(33, mine + 4 * (mine ~= 0 and mkind or 0))
         end
         return
     end
@@ -4686,7 +4719,8 @@ function arrGateTick()
     local gs = (g and now - g.at < 8) and g.s or 0
     if mine == 1 then return end
     if mine == 0 and gs ~= 2 then return end
-    local why = gs == 1 and "his PC is still loading" or arrRestoreBusy()
+    local memory = (mine ~= 0 and mkind == 2) or (gs ~= 0 and g and g.k == 2)
+    local why = gs == 1 and "his PC is still preparing" or (not memory and arrRestoreBusy()) or nil
     if why then
         if why ~= arrWhy then
             arrWhy = why
@@ -4697,7 +4731,7 @@ function arrGateTick()
     if now - arrGoAt < 1 then return end
     arrGoAt, arrWhy = now, nil
     local ping = arrGuestPing()
-    if gs == 2 then fsToGuests("CoopArriveGo"); arrGuest = { s = 3, at = now } end
+    if gs == 2 then fsToGuests("CoopArriveGo"); arrGuest = { s = 3, k = g and g.k, at = now } end
     if mine == 2 then arrGo(gs == 2 and math.min(300, math.floor(ping / 2)) or 0) end
     log(string.format("arrival gate: GO for %s (his ping %d ms)", (mine == 2 and gs == 2) and "both PCs" or (mine == 2 and "our PC" or "his PC"), ping))
 end
@@ -5125,6 +5159,7 @@ local function groupTeleport()
     pcall(chainFollowTick)
     pcall(guestRestoreTick)
     pcall(arrGateTick)
+    pcall(hbPhaseTick)
     pcall(cutsceneHideTick)
     pcall(progressMirrorTick)
     pcall(fallVoiceTick)
@@ -7293,10 +7328,11 @@ function fsHostIn()
                 log("guest restore: the guest's PC answers where its character is: " .. tostring(data))
             elseif kind == 33 then
                 local prev = arrGuest and arrGuest.s
-                if prev == 3 and data == 2 and os.clock() - arrGoAt < 3 then arrGuest.at = os.clock()   -- the go is on its way
+                local gst, gk = data % 4, data // 4
+                if prev == 3 and gst == 2 and os.clock() - arrGoAt < 3 then arrGuest.at = os.clock()   -- the go is on its way
                 else
-                    arrGuest = { s = data, at = os.clock() }
-                    if prev ~= data then log("arrival gate: the guest's PC is " .. arrStateText(data)) end
+                    arrGuest = { s = gst, k = gk, at = os.clock() }
+                    if prev ~= gst then log("arrival gate: the guest's PC is " .. arrStateText(gst) .. (gk == 2 and " (memory)" or "")) end
                 end
             elseif kind == 31 then
                 grReadyAt = os.clock()
