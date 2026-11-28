@@ -4765,14 +4765,38 @@ function introHostTick()
             if valid(sp) and try(function() return sp:IsPlaying() end) then
                 introSent[n] = true
                 local pos = try(function() return sp:GetPlaybackPosition() end) or 0
-                fsToGuests(string.format("CoopIntro:%s:%.2f", n, pos))
+                -- (step 2) the binding the memory level's script set with AddBinding (our character in the lead role): its id goes along,
+                -- so his PC binds its own character to the same slot
+                local bstr = ""
+                local bo = try(function() return a.BindingOverrides end)
+                local bd = valid(bo) and try(function() return bo.BindingData end) or nil
+                if bd then
+                    pcall(function() bd:ForEach(function(i, e)
+                        local d = e:get()
+                        local id = d.ObjectBindingId
+                        local g = id.Guid
+                        local line = string.format("%d,%d,%d,%d,%d,%d", g.A, g.B, g.C, g.D, id.SequenceID, id.Space)
+                        local obj = try(function() return d.Object:Get() end)
+                        log("memory intro: our intro's binding " .. tostring(i) .. ": " .. line .. " -> " .. (valid(obj) and name(obj) or "?"))
+                        if bstr == "" then bstr = line end
+                    end) end)
+                end
+                fsToGuests(string.format("CoopIntro:%s:%.2f:%s", n, pos, bstr))
                 log(string.format("memory intro: ours %s plays (at %.2f s of %.1f) -> his PC plays it too", n, pos, try(function() return sp:GetLength() end) or -1))
             end
         end
     end
 end
 giIntro = nil
-function introGuestStart(n, pos)
+function introOthers()
+    local out = {}
+    local mine = try(function() return localPC().Pawn:GetAddress() end)
+    for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
+        if valid(q) and not name(q):find("Default__", 1, true) and try(function() return q:GetAddress() end) ~= mine then out[#out + 1] = q end
+    end
+    return out
+end
+function introGuestStart(n, pos, bind)
     local got
     for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do if valid(a) and name(a) == n then got = a; break end end
     local sp = valid(got) and try(function() return got.SequencePlayer end) or nil
@@ -4780,21 +4804,51 @@ function introGuestStart(n, pos)
     local ok, e = pcall(function() sp:Play() end)
     local ok2 = pcall(function() sp:SetPlaybackPosition((pos or 0) + 0.15) end)
     local hidden = {}
-    local mine = try(function() return localPC().Pawn:GetAddress() end)
-    for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
-        if valid(q) and not name(q):find("Default__", 1, true) and try(function() return q:GetAddress() end) ~= mine then
-            if pcall(function() q:SetActorHiddenInGame(true) end) then hidden[#hidden + 1] = q end
-        end
+    for _, q in ipairs(introOthers()) do
+        if pcall(function() q:SetActorHiddenInGame(true) end) then hidden[#hidden + 1] = q end
     end
-    giIntro = { a = got, sp = sp, at = os.clock(), hidden = hidden, n = n }
-    log(string.format("memory intro: the host's intro %s -> ours plays from %.2f s (Play %s, position %s, length %.1f), %d other character(s) hidden here",
-        n, (pos or 0) + 0.15, ok and "ok" or tostring(e):sub(1, 80), ok2 and "ok" or "failed", try(function() return sp:GetLength() end) or -1, #hidden))
+    local A, B, C, D, sid, spc = (bind or ""):match("^(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+)$")
+    giIntro = { a = got, sp = sp, at = os.clock(), hidden = hidden, n = n,
+        bind = A and { SequenceID = tonumber(sid), Space = tonumber(spc), Guid = { A = tonumber(A), B = tonumber(B), C = tonumber(C), D = tonumber(D) } } or nil }
+    log(string.format("memory intro: the host's intro %s -> ours plays from %.2f s (Play %s, position %s, length %.1f), %d other character(s) hidden here, binding %s",
+        n, (pos or 0) + 0.15, ok and "ok" or tostring(e):sub(1, 80), ok2 and "ok" or "failed", try(function() return sp:GetLength() end) or -1, #hidden,
+        A and bind or "none"))
+    pcall(introGuestTick)
 end
 function introGuestTick()
     local g = giIntro
     if not g then return end
     local playing = valid(g.sp) and try(function() return g.sp:IsPlaying() end)
-    if playing and os.clock() - g.at < 60 then return end
+    if playing and os.clock() - g.at < 60 then
+        -- (step 2) the host's character stays hidden here (its hidden flag comes from the host's PC and is set back there)
+        for _, q in ipairs(introOthers()) do
+            if not try(function() return q.bHidden end) then
+                pcall(function() q:SetActorHiddenInGame(true) end)
+                local known = false
+                for _, h in ipairs(g.hidden) do if h == q then known = true end end
+                if not known then g.hidden[#g.hidden + 1] = q end
+            end
+        end
+        -- (step 2) our own character in the lead role: once it is our new one next to the host's (his move comes during the intro),
+        -- and again whenever it is replaced
+        local me = try(function() return localPC().Pawn end)
+        local ma = valid(me) and name(me):find("BP_Player_C", 1, true) and try(function() return me:GetAddress() end) or nil
+        if g.bind and ma and ma ~= g.boundTo then
+            local ml = try(function() return me:K2_GetActorLocation() end)
+            local near = false
+            for _, q in ipairs(introOthers()) do
+                local ql = try(function() return q:K2_GetActorLocation() end)
+                if ml and ql and (ml.X - ql.X) ^ 2 + (ml.Y - ql.Y) ^ 2 < 5000 * 5000 then near = true end
+            end
+            if near then
+                local okb, eb = pcall(function() g.a:SetBinding(g.bind, { me }, false) end)
+                g.boundTo = ma
+                log(string.format("memory intro: our %s takes the lead role in our intro (SetBinding %s, %.1f s in)", name(me),
+                    okb and "ok" or ("ERROR " .. tostring(eb):sub(1, 100)), try(function() return g.sp:GetPlaybackPosition() end) or -1))
+            end
+        end
+        return
+    end
     for _, q in ipairs(g.hidden) do if valid(q) then pcall(function() q:SetActorHiddenInGame(false) end) end end
     log(string.format("memory intro: ours %s %s after %.1f s -> %d character(s) shown again", g.n, playing and "still plays (60 s)" or "is over", os.clock() - g.at, #g.hidden))
     giIntro = nil
@@ -5876,8 +5930,9 @@ pcall(function()
         if text == "CoopWhereCheck" then grWhereAt = os.clock(); grWhereQuiet = nil; log("guest restore: the host moved next to us -> it asks where our own character is (after the scene)") end
         if text == "CoopRestoreWait" then grWaitAt = os.clock(); grStable = nil; log("guest restore: the host moved us with its own move -> reporting once our levels are loaded") end
         if text == "CoopArriveGo" and iniHas("arrival_sync=1") then pcall(arrGo, 0); log("arrival gate: the host says GO -> our loading screen lifts") end
-        local inm, inp = text and text:match("^CoopIntro:([^:]+):([%d%.]+)$")
-        if inm and iniHas("memory_intro_guest=1") then pcall(introGuestStart, inm, tonumber(inp)) end
+        local inm, inp, inb = nil, nil, nil
+        if text then inm, inp, inb = text:match("^CoopIntro:([^:]+):([%d%.]+):?(.*)$") end
+        if inm and iniHas("memory_intro_guest=1") then pcall(introGuestStart, inm, tonumber(inp), inb) end
         local busy = text and text:match("^CoopBusy:(%d)$")
         if busy then vmCmd("otherbusy " .. busy) end
     end)
