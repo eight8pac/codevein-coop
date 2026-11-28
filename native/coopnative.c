@@ -2661,6 +2661,20 @@ static void run_command(char *buf) {
         // session 10: the memory's fade (usage 106 MemoryResidue, Caller = the scenario actor) stays on the host
         InterlockedExchange(&g_memunfade_pending, 1);
         logf_("memunfade requested (memory actor 0x%llX)", (unsigned long long)g_memory_actor);
+    } else if (strncmp(buf, "charflags ", 10) == 0) {
+        // (11-28, log only) a character's start state: tick registered (+0x35) / enabled (+0x37), setup flags +0xB80..+0xB85, reports
+        // +0xB9C, reported +0xBA0, Role +0x118
+        const char *q = buf + 10; int k = 0;
+        while (*q && k < 40) {
+            char *end; unsigned long long v = strtoull(q, &end, 16);
+            if (end == q) break;
+            uintptr_t c = (uintptr_t)v;
+            if (c && readable(c + 0x118, 1) && readable(c + 0xB80, 0x24))
+                logf_("charflags 0x%llX: role %u tick %u/%u b80 %u b83 %u b84 %u b85 %u reports %d ba0 %u", v, *(uint8_t *)(c + 0x118),
+                      *(uint8_t *)(c + 0x35), *(uint8_t *)(c + 0x37), *(uint8_t *)(c + 0xB80), *(uint8_t *)(c + 0xB83), *(uint8_t *)(c + 0xB84),
+                      *(uint8_t *)(c + 0xB85), *(int *)(c + 0xB9C), *(uint8_t *)(c + 0xBA0));
+            q = end; while (*q == ' ') q++; k++;
+        }
     } else if (strncmp(buf, "hbnpc", 5) == 0) {
         if (!g_hb_npc_at || GetTickCount64() - g_hb_npc_at > 60000) logf_("hb: Home Base levels are coming -> its NPCs take the solo setup for 5 min (setup count %d)", *(volatile int *)0x14413C404ULL);
         g_hb_npc_at = GetTickCount64();

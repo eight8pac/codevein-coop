@@ -4615,6 +4615,25 @@ function guestRestoreTick()
     -- (11-27 round 10) after the story's trip to Home Base ("hbnpc") the character list for CoopNative's v6 lock reset is written as on
     -- a menu trip (every 2 s, from 8 s to 75 s after)
     if hbNpcSent and os.clock() - hbNpcSent > 8 and os.clock() - hbNpcSent < 75 then pcall(hbHolders) end
+    -- (11-28, log only) 25 s after the Home Base levels came: each Home Base NPC's state here, once (owner: no Coco for the guest)
+    if hbNpcSent and not hbNpcLogged and os.clock() - hbNpcSent > 25 then
+        hbNpcLogged = true
+        local addrs, k = {}, 0
+        for _, q in ipairs(FindAllOf("ScenarioCharacter") or {}) do
+            local n = valid(q) and name(q) or ""
+            if n:find("Base01_", 1, true) and not n:find("AttentionPoint", 1, true) and k < 40 then
+                k = k + 1
+                local m = try(function() return q.Mesh end)
+                local l = try(function() return q:K2_GetActorLocation() end)
+                log(string.format("hb npc: %s hidden %s mesh visible %s mesh hiddenInGame %s at %s", n, tostring(try(function() return q.bHidden end)),
+                    tostring(valid(m) and try(function() return m.bVisible end)), tostring(valid(m) and try(function() return m.bHiddenInGame end)),
+                    l and string.format("%.0f,%.0f,%.0f", l.X, l.Y, l.Z) or "?"))
+                local a = try(function() return q:GetAddress() end)
+                if a then addrs[#addrs + 1] = string.format("%X", a) end
+            end
+        end
+        if #addrs > 0 then vmCmd("charflags " .. table.concat(addrs, " ")) end
+    end
     -- (11-27 round 5) guest: the host's character on our PC, for CoopNative's scene wait (guest_wait_host_move): "hostchar <addr>" on change
     if os.clock() - grHcAt >= 0.5 then
         grHcAt = os.clock()
@@ -4629,6 +4648,19 @@ function guestRestoreTick()
                 end
             end
             if hc ~= ghLast then ghLast = hc; vmCmd(string.format("hostchar %X", hc)) end
+            -- (11-28 06:45, owner: at Home Base he "can't interact with anything (including npcs)"; the old menu-trip arrival worked) the
+            -- game's Home Base flow sets Home Base mode (SetRestrictedActionInBaseInfo) on the player character of each PC; on his it hit
+            -- his OLD character, which our move then replaced. The menu trip's arrival (hbWatch) applied it on his character itself; the
+            -- story trip never runs that. So: a new character of ours, walking, in Home Base, outside a menu-trip watch -> the same
+            -- Home Base mode and look as there, once per character.
+            if valid(me0) and ma0 and ma0 ~= grBaseFor and name(me0):find("BP_Player_C", 1, true) and os.clock() >= hbUntil and
+                iniHas("hb_base_mode=1") and try(function() return me0.CharacterMovement.MovementMode end) == 1 and hbInBase() then
+                grBaseFor = ma0
+                local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+                local okb, eb = pcall(function() hlp:SetRestrictedActionInBaseInfo(me0, hbBaseInfo()) end)
+                log("hb: Home Base mode on our new character " .. name(me0) .. " (story trip) -> " .. (okb and "ok" or ("ERROR " .. tostring(eb):sub(1, 120))))
+                pcall(hbApplyLook, hlp, me0)
+            end
         end
     end
     if grWhereAt then
