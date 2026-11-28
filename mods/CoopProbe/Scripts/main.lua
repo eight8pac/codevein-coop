@@ -4629,6 +4629,78 @@ function grRoleNow()
     end
     return grRole
 end
+-- Arrival gate (11-28, owner: "use game internal/native 'wait' function to make it so that both the host and guest leave the loading
+-- screen at the same time"), arrival_sync=1 on both PCs. CoopNative holds this PC's loading screen at the game's own ready point and
+-- writes CoopNative.arrive (1 loading, 2 ready and held). The guest sends his state to the host (kind 33, again every 3 s while not 0).
+-- The host gives the go once neither PC is still loading and his move next to us is done (not a move that waits for the blood code
+-- scene): "CoopArriveGo" to him, and its own release (CoopNative.arrgo) half his ping later, so both screens lift together.
+arrGuest, arrMine, arrSentAt, arrGoAt, arrWhy = nil, 0, 0, -100, nil
+function arrStateText(s)
+    return ({ [0] = "out of the level change", [1] = "loading", [2] = "ready (loading screen held for the go)", [3] = "given the go" })[s] or tostring(s)
+end
+function arrRead()
+    local f = io.open(WIN64 .. "\\plugins\\CoopNative.arrive", "r")
+    if not f then return 0 end
+    local t = f:read("*l") or ""
+    f:close()
+    return tonumber(t:match("^(%d)")) or 0
+end
+function arrGo(delayMs)
+    local f = io.open(WIN64 .. "\\plugins\\CoopNative.arrgo", "w")
+    if f then f:write(tostring(delayMs or 0)); f:close() end
+end
+function arrRestoreBusy()
+    for _, e in ipairs(grList or {}) do
+        if not e.gaveUp and os.clock() - e.at < 60 then
+            if e.held then return "his new character waits for his PC's report" end
+            if e.check and not e.staged then return "his PC has not said yet where its character is" end
+            if e.staged and not e.bcWait then return "his move next to us is still to come" end
+        end
+    end
+    return nil
+end
+function arrGuestPing()
+    for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+        if valid(c) and not try(function() return c:IsLocalController() end) then
+            local p = try(function() return c.PlayerState.Ping end)
+            if p then return p * 4 end
+        end
+    end
+    return 0
+end
+function arrGateTick()
+    if not iniHas("arrival_sync=1") then return end
+    local role = grRoleNow()
+    if not role then return end
+    local mine, now = arrRead(), os.clock()
+    if role ~= 3 then
+        if mine ~= arrMine or (mine ~= 0 and now - arrSentAt > 3) then
+            if mine ~= arrMine then log("arrival gate: our PC is " .. arrStateText(mine) .. " -> telling the host") end
+            arrMine, arrSentAt = mine, now
+            fsToHost(33, mine)
+        end
+        return
+    end
+    if mine ~= arrMine then arrMine = mine; arrWhy = nil; log("arrival gate: our PC is " .. arrStateText(mine)) end
+    local g = arrGuest
+    local gs = (g and now - g.at < 8) and g.s or 0
+    if mine == 1 then return end
+    if mine == 0 and gs ~= 2 then return end
+    local why = gs == 1 and "his PC is still loading" or arrRestoreBusy()
+    if why then
+        if why ~= arrWhy then
+            arrWhy = why
+            log("arrival gate: " .. (mine == 2 and "we are ready" or "his PC is ready") .. ", the go waits: " .. why)
+        end
+        return
+    end
+    if now - arrGoAt < 1 then return end
+    arrGoAt, arrWhy = now, nil
+    local ping = arrGuestPing()
+    if gs == 2 then fsToGuests("CoopArriveGo"); arrGuest = { s = 3, at = now } end
+    if mine == 2 then arrGo(gs == 2 and math.min(300, math.floor(ping / 2)) or 0) end
+    log(string.format("arrival gate: GO for %s (his ping %d ms)", (mine == 2 and gs == 2) and "both PCs" or (mine == 2 and "our PC" or "his PC"), ping))
+end
 function guestRestoreTick()
     -- (11-27 round 10) after the story's trip to Home Base ("hbnpc") the character list for CoopNative's v6 lock reset is written as on
     -- a menu trip (every 2 s, from 8 s to 75 s after)
@@ -4881,6 +4953,7 @@ function guestRestoreTick()
             -- After the scene his move waits 3 s, so a move that follows it (the Home Base trip) replaces this entry first.
             if bcBusy then e.bcSeen = true; e.bcEndAt = nil elseif e.bcSeen and not e.bcEndAt then e.bcEndAt = os.clock() end
             if e.bcEndAt and os.clock() - e.bcEndAt < 3 then bcBusy = true end
+            e.bcWait = bcBusy   -- (11-28) the arrival gate does not wait for a move that waits for the blood code scene
             if e.askedAt and ourOk and not bcBusy and (rep or os.clock() - e.askedAt > 20) and (not e.triedAt or os.clock() - e.triedAt > 5) then
                 local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
                 -- (11-27 21:26) the game's target for our move, not our live place (the post-memory cutscene had us on its stage at
@@ -5051,6 +5124,7 @@ local function groupTeleport()
     gtPending = pendingTp ~= nil   -- (global copy for groupRespawn, which sits above the pendingTp local)
     pcall(chainFollowTick)
     pcall(guestRestoreTick)
+    pcall(arrGateTick)
     pcall(cutsceneHideTick)
     pcall(progressMirrorTick)
     pcall(fallVoiceTick)
@@ -5633,6 +5707,7 @@ pcall(function()
         if text == "CoopTeleportCancel" then tpfCancelAt = os.clock() end
         if text == "CoopWhereCheck" then grWhereAt = os.clock(); grWhereQuiet = nil; log("guest restore: the host moved next to us -> it asks where our own character is (after the scene)") end
         if text == "CoopRestoreWait" then grWaitAt = os.clock(); grStable = nil; log("guest restore: the host moved us with its own move -> reporting once our levels are loaded") end
+        if text == "CoopArriveGo" and iniHas("arrival_sync=1") then pcall(arrGo, 0); log("arrival gate: the host says GO -> our loading screen lifts") end
         local busy = text and text:match("^CoopBusy:(%d)$")
         if busy then vmCmd("otherbusy " .. busy) end
     end)
@@ -7216,6 +7291,13 @@ function fsHostIn()
             elseif kind == 32 then
                 grWhere = { at = os.clock(), code = data }
                 log("guest restore: the guest's PC answers where its character is: " .. tostring(data))
+            elseif kind == 33 then
+                local prev = arrGuest and arrGuest.s
+                if prev == 3 and data == 2 and os.clock() - arrGoAt < 3 then arrGuest.at = os.clock()   -- the go is on its way
+                else
+                    arrGuest = { s = data, at = os.clock() }
+                    if prev ~= data then log("arrival gate: the guest's PC is " .. arrStateText(data)) end
+                end
             elseif kind == 31 then
                 grReadyAt = os.clock()
                 log("guest restore: the guest's PC reports its levels loaded")
