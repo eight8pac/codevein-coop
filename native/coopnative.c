@@ -5825,8 +5825,18 @@ static DWORD WINAPI worker(LPVOID unused) {
             // restarting the 5 s; the count of characters in setup with +0xB84 holders does not
             int v6_stuck = *(volatile int *)0x14413C404ULL > 0 && *(volatile int *)0x14413C40CULL > 0;
             if (!v6_stuck) v6_stuck_since = 0; else if (!v6_stuck_since) v6_stuck_since = now6;
-            if (hb && now6 - hb > 12000 && now6 - hb < 75000 && now6 - v6_last > 2000 && v6_n < 8 &&
-                v6_stuck && now6 - v6_stuck_since >= 5000) {
+            // (11-28 07:51 guest UE4SS crash 0.8 s after his new character came, with CoopProbe searching every character every 2 s for
+            // this list) the list is asked for once, when a reset is due: CoopNative.wantholders, CoopProbe writes it at its next tick
+            static ULONGLONG v6_asked;
+            int v6_due = hb && now6 - hb > 12000 && now6 - hb < 75000 && now6 - v6_last > 2000 && v6_n < 8 && v6_stuck && now6 - v6_stuck_since >= 5000;
+            if (v6_due && (!v6_asked || now6 - v6_asked > 10000)) {
+                v6_asked = now6;
+                char wq[MAX_PATH + 32]; snprintf(wq, sizeof wq, "%sCoopNative.wantholders", g_dir);
+                FILE *wqf = fopen(wq, "w"); if (wqf) { fputs("1", wqf); fclose(wqf); }
+                v6_due = 0;
+            } else if (v6_due && now6 - v6_asked < 1000) v6_due = 0;
+            if (v6_due) {
+                v6_asked = 0;
                 v6_last = now6; v6_n++;
                 logf_("appear lock v6: stuck after the Home Base teleport (count %d, +0xB85 holders %d, +0xB84 holders %d, %d so far) -> lock reset",
                       *(volatile int *)0x14413C404ULL, *(volatile int *)0x14413C408ULL, *(volatile int *)0x14413C40CULL, v6_n);

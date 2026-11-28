@@ -4616,7 +4616,11 @@ end
 function guestRestoreTick()
     -- (11-27 round 10) after the story's trip to Home Base ("hbnpc") the character list for CoopNative's v6 lock reset is written as on
     -- a menu trip (every 2 s, from 8 s to 75 s after)
-    if hbNpcSent and os.clock() - hbNpcSent > 8 and os.clock() - hbNpcSent < 75 then pcall(hbHolders) end
+    -- (11-28 07:51) not every 2 s any more (a full character search each time, during the Home Base arrival): once, when CoopNative asks
+    do
+        local wq = io.open(WIN64 .. "\\plugins\\CoopNative.wantholders", "r")
+        if wq then wq:close(); os.remove(WIN64 .. "\\plugins\\CoopNative.wantholders"); hbHoldersAt = -1000; pcall(hbHolders); log("hb: character list written for CoopNative's lock reset") end
+    end
     -- (11-28, log only) 25 s after the Home Base levels came: each Home Base NPC's state here, once (owner: no Coco for the guest)
     if hbNpcSent and not hbNpcLogged and os.clock() - hbNpcSent > 25 then
         hbNpcLogged = true
