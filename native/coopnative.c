@@ -3531,7 +3531,10 @@ static void detour_fw_update(void *self, void *resp) {
     uintptr_t s = (uintptr_t)self;
     uintptr_t actor = s && readable(s + 0x20, 8) ? *(uintptr_t *)(s + 0x20) : 0;
     ULONGLONG now = GetTickCount64();
-    if (g_bc_order && g_coop_on && actor && actor == g_bc_actor && g_bc_fadein_at && now - g_bc_fadein_at < 200000) {
+    // (11-28 07:23 v2) only the HOST waits, and until his blood code scene has ENDED: his game starts its Home Base cutscene when it sees
+    // the host's start, so his scene must be over first (rounds 7 / 10, he first: worked). v1 held both ways: he closed first, waited
+    // 2.3 s for the host, the host's scene ended 1.4 s before his and his cutscene missed the start again.
+    if (g_bc_order && g_coop_on && g_host_pc && actor && actor == g_bc_actor && g_bc_fadein_at && now - g_bc_fadein_at < 200000) {
         static uintptr_t fcur; static ULONGLONG fsince; static int fstate;
         if (s != fcur) { fcur = s; fsince = now; fstate = 0; }
         ULONGLONG ob = g_other_busy_at;
@@ -3541,14 +3544,14 @@ static void detour_fw_update(void *self, void *resp) {
             if (other_open && now - fsince < 180000) {
                 if (fstate == 0) {
                     fstate = 1;
-                    logf_("scene: our blood code screen closed first -> its closing fade waits for the other player's (\"Waiting for the other player\")");
+                    logf_("scene: our blood code screen closed while his scene still runs -> its closing fade waits until his has ended (\"Waiting for the other player\")");
                     FILE *bf = fopen(bp, "w"); if (bf) { fputs("1", bf); fclose(bf); }
                     char wp[MAX_PATH + 32]; snprintf(wp, sizeof wp, "%sCoopNative.waiting", g_dir);
                     FILE *wf = fopen(wp, "w"); if (wf) { fprintf(wf, "2 %llu\n", (unsigned long long)now); fclose(wf); }
                 }
                 return;
             }
-            if (fstate == 1) logf_("scene: the other player's blood code screen has closed -> our closing fade goes on (%.1f s)", (now - fsince) / 1000.0);
+            if (fstate == 1) logf_("scene: the other player's blood code scene has ended -> our closing fade goes on (%.1f s)", (now - fsince) / 1000.0);
             fstate = 2;
             DeleteFileA(bp);
         }
