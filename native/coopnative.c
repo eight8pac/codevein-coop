@@ -3686,9 +3686,51 @@ static void detour_fw_update(void *self, void *resp) {
 #define ADDR_DT_WAIT_UPDATE 0x1408DBBC0ULL
 typedef void (*dtupd_fn)(void *self, void *resp);
 static dtupd_fn g_orig_dt_update;
+// v4 (11-28 21:45 round 3: in sync, but most cutscenes waited 15 s): the guest's cutscene wait itself waits for the host's start.
+// Its done check (0x147061180) needs the ready flags (+0x20C, online also +0x20D), our own move over (0x1409039B0(actor) == 0, the
+// deferred-teleport check), the host's character (0x1404E2B80) and that character in its playing state (0x140901280): on the guest it
+// finished 0.2 s after the host's cutscene started (21:43:54.56 -> 54.77). So for a cutscene only the HOST holds; the guest never holds
+// and reports "ready" once everything but the host's start is there (the same check without its last step). The memory start is held
+// on both PCs (his memory wait does not depend on the host).
+typedef char (*arr_q_fn)(void *actor);
+typedef uintptr_t (*arr_host_fn)(uintptr_t actor);
+static int arr_guest_ready(uintptr_t actor) {
+    uintptr_t m = g_scen_mgr;
+    if (!m || !readable(m + 0x20C, 2)) return 0;
+    if (!*(volatile uint8_t *)(m + 0x20C) || !*(volatile uint8_t *)(m + 0x20D)) return 0;
+    if (!actor || !readable(actor + 0x430, 4)) return 0;
+    if (((arr_q_fn)0x1409039B0ULL)((void *)actor)) return 0;          // our own move is still on
+    if (!((arr_host_fn)0x1404E2B80ULL)(actor)) return 0;              // no host character (guarded lookup)
+    return 1;
+}
 static void arr_wait_update(int kind, void *self, void *resp, dtupd_fn orig) {
     uintptr_t r = (uintptr_t)resp;
     if (!g_arr_on || !g_coop_on || !r || !readable(r + 0x68, 0x10)) { orig(self, resp); return; }
+    if (kind == 1 && !g_host_pc) {   // guest, cutscene: watched, never held
+        ULONGLONG now = GetTickCount64();
+        if ((uintptr_t)self != g_arr_cur || now - g_arr_last_upd > 3000) {
+            if ((uintptr_t)self != g_arr_cur && g_arr_cur && now - g_arr_last_upd < 500) { orig(self, resp); return; }
+            g_arr_cur = (uintptr_t)self; g_arr_start_at = now; g_arr_state = 1; g_arr_kind = 1; g_arr_go_due = 0;
+            logf_("arrival gate: our cutscene wait 0x%llX starts (the host's start decides ours)", (unsigned long long)(uintptr_t)self);
+            arr_publish();
+        }
+        g_arr_last_upd = now;
+        uint8_t rm0 = *(volatile uint8_t *)(r + 0x70);
+        orig(self, resp);
+        if (!rm0 && *(volatile uint8_t *)(r + 0x70)) {
+            logf_("arrival gate: our cutscene plays (%.1f s after its wait started)", (now - g_arr_start_at) / 1000.0);
+            g_arr_cur = 0; g_arr_state = 0;
+            arr_publish();
+            return;
+        }
+        LONG s = arr_guest_ready(readable((uintptr_t)self + 0x20, 8) ? *(uintptr_t *)((uintptr_t)self + 0x20) : 0) ? 2 : 1;
+        if (s != g_arr_state) {
+            g_arr_state = s;
+            if (s == 2) logf_("arrival gate: our cutscene is ready apart from the host's start (%.1f s)", (now - g_arr_start_at) / 1000.0);
+            arr_publish();
+        }
+        return;
+    }
     ULONGLONG now = GetTickCount64();
     if ((uintptr_t)self != g_arr_cur || now - g_arr_last_upd > 3000) {
         // a second wait while the first is still asked: only the first is gated

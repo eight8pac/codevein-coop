@@ -4679,18 +4679,15 @@ function hbPhaseTick()
     for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
         local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
         local ga = valid(g) and name(g):find("BP_Player_C", 1, true) and try(function() return g:GetAddress() end) or nil
-        if ga then
+        if ga and grHostBaseFor and grHostBaseFor[ga] and name(try(function() return localPC().Pawn end) or g):find("BP_Player_C", 1, true) then
             local e = hbPhase[ga]
             if not e then e = { at = os.clock(), last = nil, n = 0 }; hbPhase[ga] = e end
             if os.clock() - e.at < 40 and e.n < 120 then
+                -- (21:45 the host crashed in UE4SS's object search while v1 of this read his old character's AttachChildren during the
+                -- Home Base load) no part list any more, and only once Home Base mode is on this character
                 local m = try(function() return g.Mesh end)
-                local on, all = 0, 0
-                for _, k in ipairs((valid(m) and try(function() return m.AttachChildren end)) or {}) do
-                    all = all + 1
-                    if try(function() return k:IsVisible() end) then on = on + 1 end
-                end
-                local line = string.format("hidden %s mesh %s parts %d/%d mode %s", tostring(try(function() return g.bHidden end)),
-                    tostring(valid(m) and try(function() return m:IsVisible() end)), on, all,
+                local line = string.format("hidden %s mesh %s hiddenInGame %s mode %s", tostring(try(function() return g.bHidden end)),
+                    tostring(valid(m) and try(function() return m:IsVisible() end)), tostring(valid(m) and try(function() return m.bHiddenInGame end)),
                     tostring(try(function() return g.CharacterMovement.MovementMode end)))
                 if line ~= e.last then
                     e.last = line; e.n = e.n + 1
@@ -4714,26 +4711,48 @@ function arrGateTick()
         end
         return
     end
-    if mine ~= arrMine then arrMine = mine; arrWhy = nil; log("arrival gate: our PC is " .. arrStateText(mine)) end
+    if mine ~= arrMine then
+        arrMine, arrWhy = mine, nil
+        if mine == 2 then arrMineAt = now end
+        log("arrival gate: our PC is " .. arrStateText(mine) .. (mkind == 2 and " (memory)" or ""))
+    end
+    -- (v4, 11-28 21:45) a cutscene: only we hold, his game starts its own when ours starts; the memory start: both hold
     local g = arrGuest
     local gs = (g and now - g.at < 8) and g.s or 0
+    local gk = g and g.k or 1
     if mine == 1 then return end
-    if mine == 0 and gs ~= 2 then return end
-    local memory = (mine ~= 0 and mkind == 2) or (gs ~= 0 and g and g.k == 2)
-    local why = gs == 1 and "his PC is still preparing" or (not memory and arrRestoreBusy()) or nil
-    if why then
-        if why ~= arrWhy then
-            arrWhy = why
-            log("arrival gate: " .. (mine == 2 and "we are ready" or "his PC is ready") .. ", the go waits: " .. why)
-        end
+    local why, goOwn, goHis = nil, false, false
+    if mine == 2 and mkind == 2 then
+        if gs == 2 then goOwn, goHis = true, true
+        elseif gs == 1 then why = "his PC is still loading its memory"
+        elseif now - (arrMineAt or now) > 5 then goOwn = true
+        else why = "his memory wait has not started yet (5 s)" end
+    elseif mine == 2 then
+        why = (gs == 1 and "his PC is not ready yet (loading or his move)") or arrRestoreBusy()
+        goOwn = not why
+    elseif mine == 0 and gs == 2 and gk == 2 then
+        if now - (g.readyAt or now) > 5 then goHis = true else why = "our memory wait has not started yet (5 s)" end
+    else
         return
     end
-    if now - arrGoAt < 1 then return end
-    arrGoAt, arrWhy = now, nil
+    if why then
+        if why ~= arrWhy then arrWhy = why; log("arrival gate: " .. (mine == 2 and "we are ready" or "his PC is ready") .. ", the go waits: " .. why) end
+        return
+    end
+    if goHis and now - (arrGoHisAt or -100) >= 1 then
+        arrGoHisAt = now
+        fsToGuests("CoopArriveGo"); arrGuest = { s = 3, k = gk, at = now }
+    else goHis = false end
     local ping = arrGuestPing()
-    if gs == 2 then fsToGuests("CoopArriveGo"); arrGuest = { s = 3, k = g and g.k, at = now } end
-    if mine == 2 then arrGo(gs == 2 and math.min(300, math.floor(ping / 2)) or 0) end
-    log(string.format("arrival gate: GO for %s (his ping %d ms)", (mine == 2 and gs == 2) and "both PCs" or (mine == 2 and "our PC" or "his PC"), ping))
+    if goOwn and now - (arrGoOwnAt or -100) >= 1 then
+        arrGoOwnAt = now
+        arrGo((goHis and math.min(300, math.floor(ping / 2))) or 0)
+    else goOwn = false end
+    if goOwn or goHis then
+        arrWhy = nil
+        arrGoAt = now
+        log(string.format("arrival gate: GO for %s (his ping %d ms)", (goOwn and goHis) and "both PCs" or (goOwn and "our PC" or "his PC"), ping))
+    end
 end
 function guestRestoreTick()
     -- (11-27 round 10) after the story's trip to Home Base ("hbnpc") the character list for CoopNative's v6 lock reset is written as on
@@ -7331,7 +7350,7 @@ function fsHostIn()
                 local gst, gk = data % 4, data // 4
                 if prev == 3 and gst == 2 and os.clock() - arrGoAt < 3 then arrGuest.at = os.clock()   -- the go is on its way
                 else
-                    arrGuest = { s = gst, k = gk, at = os.clock() }
+                    arrGuest = { s = gst, k = gk, at = os.clock(), readyAt = gst == 2 and os.clock() or nil }
                     if prev ~= gst then log("arrival gate: the guest's PC is " .. arrStateText(gst) .. (gk == 2 and " (memory)" or "")) end
                 end
             elseif kind == 31 then
