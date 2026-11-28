@@ -4732,7 +4732,8 @@ function guestRestoreTick()
             end
         end
         if ok and n > 0 then grStable = grStable or os.clock() else grStable = nil end
-        if (grStable and os.clock() - grStable >= 1.0) or os.clock() - grWaitAt > 30 then
+        local grLimit = (hbNpcSent and os.clock() - hbNpcSent < 75) and 45 or 30   -- (11-28) Home Base: the lock reset may need longer
+        if (grStable and os.clock() - grStable >= 1.0) or os.clock() - grWaitAt > grLimit then
             log(string.format("guest restore: our levels are loaded and the host's character is here (%d level(s)%s) -> telling the host", n, grStable and "" or ", timeout"))
             fsToHost(31, 1); grWaitAt, grStable, grSetupLogged = nil, nil, nil
             -- (11-27 21:26) he died, was respawned and moved on before the respawn's appear ended: the death fade stayed (black screen at

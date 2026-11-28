@@ -5821,7 +5821,9 @@ static DWORD WINAPI worker(LPVOID unused) {
             ULONGLONG hb = g_hb_at > hbn ? g_hb_at : hbn;
             if (v6_for != hb) { v6_for = hb; v6_n = 0; }
             static ULONGLONG v6_stuck_since;
-            int v6_stuck = *(volatile uint64_t *)0x14413C410ULL == ~0ULL && *(volatile int *)0x14413C404ULL > 0;
+            // (11-28 07:42) the frame block itself flickers (the keep_outro rule sets it to the current frame now and then), which kept
+            // restarting the 5 s; the count of characters in setup with +0xB84 holders does not
+            int v6_stuck = *(volatile int *)0x14413C404ULL > 0 && *(volatile int *)0x14413C40CULL > 0;
             if (!v6_stuck) v6_stuck_since = 0; else if (!v6_stuck_since) v6_stuck_since = now6;
             if (hb && now6 - hb > 12000 && now6 - hb < 75000 && now6 - v6_last > 2000 && v6_n < 8 &&
                 v6_stuck && now6 - v6_stuck_since >= 5000) {
