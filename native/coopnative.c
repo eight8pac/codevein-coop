@@ -117,6 +117,7 @@ static volatile ULONGLONG g_special_poly_at;       // ScenarioManager:PlaySpecia
 static volatile ULONGLONG g_hb_npc_at;             // (11-27) Home Base levels coming (CoopProbe "hbnpc"): its NPCs take the solo setup, 5 min
 static volatile uintptr_t g_player_vt;             // vtable of a player character (our own pawn when it is one), for "every character but players"
 static volatile LONG g_bc_order = 1;               // bc_order_wait (both, default on; 0 = off)
+static volatile LONG g_host_guard = 1;             // host_actor_guard (both, default on; 0 = off)
 static volatile uintptr_t g_bc_actor;              // the blood code scene's actor (ScenarioActor:TakeArticle)
 static volatile ULONGLONG g_bc_fadein_at;          // its closing fade began (ScenarioActor:LocalFadeInEx on it)
 static volatile LONG g_iface_guard;                // iface_guard (both, default on; 11-27): interface lookups on freed objects answer "none"
@@ -2935,6 +2936,8 @@ static void read_settings(void) {
     if (InterlockedExchange(&g_gr_together, grt) != grt) logf_("setting guest_restore_together = %ld", grt);
     LONG qar = have_ini && strstr(buf, "quiet_arrival=1") != NULL;
     if (InterlockedExchange(&g_quiet_arrival, qar) != qar) logf_("setting quiet_arrival = %ld", qar);
+    LONG hag = !(have_ini && strstr(buf, "host_actor_guard=0") != NULL);
+    if (InterlockedExchange(&g_host_guard, hag) != hag) logf_("setting host_actor_guard = %ld", hag);
     LONG bco = !(have_ini && strstr(buf, "bc_order_wait=0") != NULL);
     if (InterlockedExchange(&g_bc_order, bco) != bco) logf_("setting bc_order_wait = %ld", bco);
     LONG gwh = !(have_ini && strstr(buf, "guest_wait_host_move=0") != NULL);
@@ -3524,6 +3527,54 @@ static uintptr_t detour_ifl2(uintptr_t obj, uintptr_t iface, uint32_t idx, int *
 // WaitForFadeFinished after LocalFadeInEx on the TakeArticle actor; latent update 0x1408DBC50 -> vtable 0x142D84698) while the other
 // player's is still open (his reports, "otherbusy"), with the game's "Waiting for the other player" message; while held, CoopNative.bcend
 // makes our reports say 2 (closed, waiting), so two players closing at once do not wait for each other. 3 minutes at most.
+// Host actor guard (11-28 07:28, his crash at the memory start; also the source of the blood code scene crashes, 11-27 21:59 / 22:09):
+// the scenario code on his PC asks "the host's character" and gets a pointer the game keeps: CharacterHelper:GetHostActor (thunk
+// 0x1404E2B80 -> 0x1460D0960) returns a raw field (+0x538), ScenarioActor:GetHostPlayerActor (0x146FAC7E0) caches it at +0x4D0 and only
+// checks the pending-kill flag through the object's own index (after the garbage collection freed it, that index is garbage too).
+// The host replaces its character at every move, so both handed out the replaced, freed one (Memory_e01900 CheckPlayer -> IsPrepared;
+// the blood code scene's TearOffHostPlayerActor / player checks). Here: an answer that is not the object under its index any more (or
+// pending kill / unreachable) becomes "none", and the scene's cache is cleared so its next call looks the host up again.
+#define ADDR_GET_HOST_ACTOR 0x1404E2B80ULL
+#define ADDR_GET_HOST_PLAYER_ACTOR 0x146FAC7E0ULL
+typedef uintptr_t (*gha_fn)(void *wco);
+typedef uintptr_t (*ghpa_fn)(uintptr_t sa);
+static gha_fn g_orig_gha;
+static ghpa_fn g_orig_ghpa;
+static int actor_gone(uintptr_t o) {
+    if (!o) return 0;
+    if (!readable(o + 0xC, 4)) return 1;
+    int idx = *(volatile int *)(o + 0xC), num = *(volatile int *)0x14429EC5CULL;
+    uintptr_t items = *(volatile uintptr_t *)0x14429EC50ULL;
+    if (idx < 0 || idx >= num || !items) return 1;
+    uintptr_t it = items + (uintptr_t)idx * 0x18;
+    if (*(volatile uintptr_t *)it != o) return 1;
+    return ((*(volatile uint32_t *)(it + 8)) & 0x30000000u) != 0;
+}
+static uintptr_t detour_gha(void *wco) {
+    uintptr_t r = g_orig_gha(wco);
+    if (r && g_host_guard && actor_gone(r)) {
+        static volatile LONG n; if (InterlockedIncrement(&n) <= 30) logf_("crash guard: the host-character lookup gave 0x%llX, which is gone -> none (from 0x%llX)",
+            (unsigned long long)r, (unsigned long long)(uintptr_t)__builtin_return_address(0));
+        return 0;
+    }
+    return r;
+}
+static uintptr_t detour_ghpa(uintptr_t sa) {
+    if (g_host_guard && sa && readable(sa + 0x4D0, 8)) {
+        uintptr_t c = *(volatile uintptr_t *)(sa + 0x4D0);
+        if (c && actor_gone(c)) {
+            *(volatile uintptr_t *)(sa + 0x4D0) = 0;
+            static volatile LONG n; if (InterlockedIncrement(&n) <= 30) logf_("crash guard: scene 0x%llX had saved host character 0x%llX, which is gone -> looked up again", (unsigned long long)sa, (unsigned long long)c);
+        }
+    }
+    uintptr_t r = g_orig_ghpa(sa);
+    if (r && g_host_guard && actor_gone(r)) {
+        if (sa && readable(sa + 0x4D0, 8)) *(volatile uintptr_t *)(sa + 0x4D0) = 0;
+        static volatile LONG n2; if (InterlockedIncrement(&n2) <= 30) logf_("crash guard: scene 0x%llX's host-character lookup gave 0x%llX, which is gone -> none", (unsigned long long)sa, (unsigned long long)r);
+        return 0;
+    }
+    return r;
+}
 #define ADDR_FADE_WAIT_UPDATE 0x1408DBC50ULL
 typedef void (*fwupd_fn)(void *self, void *resp);
 static fwupd_fn g_orig_fw_update;
@@ -5596,6 +5647,8 @@ static DWORD WINAPI worker(LPVOID unused) {
     // so the guard hooks the real function now (first instruction mov [rsp+20h],r9 = 5 bytes): every caller, the same detour
     // the game's player move (11-27): logged always (what moves whom, when); the guest restore acts only with guest_restore=1
     install("InterfaceLookup2", ADDR_IFACE_LOOKUP2, "\xE9\xCB\xD7\x45\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_ifl2, (void **)&g_orig_ifl2);
+    install("GetHostActor", ADDR_GET_HOST_ACTOR, "\xE9\xDB\xDD\xBE\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_gha, (void **)&g_orig_gha);
+    install("GetHostPlayerActor", ADDR_GET_HOST_PLAYER_ACTOR, "\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x48\x8B\x81\xD0\x04\x00", detour_ghpa, (void **)&g_orig_ghpa);
     install("FadeWait", ADDR_FADE_WAIT_UPDATE, "\xE9\x0B\x28\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_fw_update, (void **)&g_orig_fw_update);
     install("DeferredTeleportWait", ADDR_DT_WAIT_UPDATE, "\xE9\x9B\x22\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_dt_update, (void **)&g_orig_dt_update);
     install("InterfaceLookup", ADDR_IFACE_LOOKUP, "\xE9\x1B\xD5\x45\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_ifl, (void **)&g_orig_ifl);
