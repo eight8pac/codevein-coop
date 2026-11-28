@@ -4723,7 +4723,11 @@ function arrGateTick()
     if mine == 1 then return end
     local why, goOwn, goHis = nil, false, false
     if mine == 2 and mkind == 2 then
-        if gs == 2 then goOwn, goHis = true, true
+        -- (11-28 21:58, owner: "going to memory" still off) his move next to us comes before the memory sequence starts, so both PCs
+        -- start it with him already beside us (rec-1128-gate5: sequences 16 ms apart, but he was moved 1.1 s later, black, then beside us)
+        if gs == 2 then
+            why = arrRestoreBusy()
+            goOwn, goHis = not why, not why
         elseif gs == 1 then why = "his PC is still loading its memory"
         elseif now - (arrMineAt or now) > 5 then goOwn = true
         else why = "his memory wait has not started yet (5 s)" end
@@ -4861,7 +4865,12 @@ function guestRestoreTick()
             for _, x in ipairs(FindAllOf("BP_Player_C") or {}) do
                 if valid(x) and not name(x):find("Default__", 1, true) and try(function() return x:GetAddress() end) ~= ma then other = true end
             end
-            if not other then ok = false end
+            -- (11-28 21:58) while our memory start is held (arrival gate) the host's character may not show on our side before the
+            -- memory sequence starts, and the host's go for it now waits for this move: the memory level loaded is enough then
+            if not other then
+                local ast, akind = arrRead()
+                if not (iniHas("arrival_sync=1") and ast ~= 0 and akind == 2) then ok = false end
+            end
         end
         if ok then
             for _, l in ipairs(FindAllOf("LevelStreamingKismet") or {}) do
