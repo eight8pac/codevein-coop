@@ -4766,8 +4766,43 @@ introSent, introAt, introScanAt, hostIntroSp = {}, nil, 0, nil
 function introHostPlaying()
     return hostIntroSp ~= nil and valid(hostIntroSp) and try(function() return hostIntroSp:IsPlaying() end) == true
 end
+-- (11-29 09:35 round 12: his PC set his place, by the next tick he was back at his old spot every time: his old character is held there
+-- by our restore and its place is ours to decide) memory_intro_hostplace=1: while our intro plays, each guest character is put on our
+-- intro place here, where his place is decided (hidden on our screen during our intro); his PC only plays the animation
+hostIntroNoColl = {}
+function introHostPlaceTick()
+    if not iniHas("memory_intro_hostplace=1") or not hostIntroPlace then return end
+    if not introHostPlaying() then
+        -- our intro is over: the guest characters we put on our place collide again (his move next to us follows)
+        for k, q in pairs(hostIntroNoColl) do
+            if valid(q) then pcall(function() q:SetActorEnableCollision(true) end) end
+            hostIntroNoColl[k] = nil
+        end
+        return
+    end
+    for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+        local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
+        if valid(g) and name(g):find("BP_Player_C", 1, true) then
+            local gl = try(function() return g:K2_GetActorLocation() end)
+            local P = hostIntroPlace.l
+            if gl and ((gl.X - P.X) ^ 2 + (gl.Y - P.Y) ^ 2 + (gl.Z - P.Z) ^ 2) > 50 * 50 then
+                local ok = pcall(function() g:K2_SetActorLocationAndRotation(P, hostIntroPlace.r, false, {}, true) end)
+                -- (no collision while it stands on our place: our character walks off from there when the intro ends)
+                pcall(function() g:SetActorEnableCollision(false) end)
+                local ga = try(function() return g:GetAddress() end)
+                if ga then hostIntroNoColl[ga] = g end
+                hostIntroPlaced = (hostIntroPlaced or 0) + 1
+                if hostIntroPlaced <= 6 then
+                    local now = try(function() return g:K2_GetActorLocation() end)
+                    log(string.format("memory intro: the guest's %s put on our intro place %s for his intro (%s) -> now at %s", name(g), miLoc(P), ok and "ok" or "ERROR", now and miLoc(now) or "?"))
+                end
+            end
+        end
+    end
+end
 function introHostTick()
     if not iniHas("memory_intro_guest=1") or grRoleNow() ~= 3 then return end
+    pcall(introHostPlaceTick)
     local st, kd = arrRead()
     if st ~= 0 and kd == 2 then introAt = os.clock() end
     -- (11-29 08:50, owner: "start a round with just the guest going to the memory so you can log what animation is playing on their
@@ -4783,6 +4818,13 @@ function introHostTick()
             if valid(sp) and try(function() return sp:IsPlaying() end) then
                 introSent[n] = true
                 hostIntroSp = sp
+                do
+                    local mine = try(function() return localPC().Pawn end)
+                    local ml = valid(mine) and try(function() return mine:K2_GetActorLocation() end) or nil
+                    local mr = valid(mine) and try(function() return mine:K2_GetActorRotation() end) or nil
+                    hostIntroPlace = ml and mr and { l = { X = ml.X, Y = ml.Y, Z = ml.Z }, r = { Pitch = mr.Pitch, Yaw = mr.Yaw, Roll = mr.Roll } } or nil
+                    hostIntroPlaced = 0
+                end
                 local pos = try(function() return sp:GetPlaybackPosition() end) or 0
                 -- (step 2) the binding the memory level's script set with AddBinding (our character in the lead role): its id goes along,
                 -- so his PC binds its own character to the same slot
@@ -5141,7 +5183,8 @@ function introGuestTick()
                     local hl = valid(host) and try(function() return host:K2_GetActorLocation() end) or nil
                     local hr = valid(host) and try(function() return host:K2_GetActorRotation() end) or nil
                     g.spot = hl and hr and { l = { X = hl.X, Y = hl.Y, Z = hl.Z }, r = { Pitch = hr.Pitch, Yaw = hr.Yaw, Roll = hr.Roll } } or nil
-                    if g.spot then introPlace(g, me, "start") else log("memory intro: no host character here to take the intro place from") end
+                    if iniHas("memory_intro_hostplace=1") then g.spot = nil; log("memory intro: the host puts our character on its intro place")
+                    elseif g.spot then introPlace(g, me, "start") else log("memory intro: no host character here to take the intro place from") end
                     g.direct = true
                     okb = introDirectApply(g, me, "start")
                 else
