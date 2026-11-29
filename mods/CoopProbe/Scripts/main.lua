@@ -4921,6 +4921,18 @@ function introAnim(g)
         g.anim and name(g.anim) or "NOT FOUND", g.animStart or 0, g.animOffs or 0, g.animRate or 1))
     return g.anim
 end
+-- (11-29 09:29 round 11: K2_TeleportTo ran without an error but left him where he was, -16674,-10327; the animation ran there) the place
+-- is set directly (teleport, no sweep) and kept: whenever he is more than 50 units off, it is set again
+function introPlace(g, me, why)
+    if not g.spot then return end
+    local l, r = g.spot.l, g.spot.r
+    local ok = pcall(function() me:K2_SetActorLocationAndRotation(l, r, false, {}, true) end)
+    local now = try(function() return me:K2_GetActorLocation() end)
+    g.placed = (g.placed or 0) + 1
+    if g.placed <= 6 then
+        log(string.format("memory intro: our %s set to the host's intro place %s (%s, %s) -> now at %s", name(me), miLoc(l), why, ok and "ok" or "ERROR", now and miLoc(now) or "?"))
+    end
+end
 function introDirectPos(g)
     local t = try(function() return g.sp:GetPlaybackPosition() end) or 0
     return math.max(0, (t - (g.animStart or 0)) * (g.animRate or 1) + (g.animOffs or 0))
@@ -5067,6 +5079,10 @@ function introGuestTick()
             end
             return
         end
+        if g.direct and ma and ma == g.boundTo and valid(g.boundObj) and g.spot then
+            local ml = try(function() return g.boundObj:K2_GetActorLocation() end)
+            if ml and ((ml.X - g.spot.l.X) ^ 2 + (ml.Y - g.spot.l.Y) ^ 2 + (ml.Z - g.spot.l.Z) ^ 2) > 50 * 50 then introPlace(g, g.boundObj, "kept") end
+        end
         if g.direct and ma and ma == g.boundTo and valid(g.boundObj) then
             local m = try(function() return g.boundObj.Mesh end)
             local am = valid(m) and try(function() return m.AnimationMode end)
@@ -5124,8 +5140,8 @@ function introGuestTick()
                     local host = introOthers()[1]
                     local hl = valid(host) and try(function() return host:K2_GetActorLocation() end) or nil
                     local hr = valid(host) and try(function() return host:K2_GetActorRotation() end) or nil
-                    local okt = hl and hr and pcall(function() me:K2_TeleportTo(hl, hr) end)
-                    log(string.format("memory intro: our %s goes to the host's intro place %s (%s)", name(me), hl and miLoc(hl) or "?", tostring(okt)))
+                    g.spot = hl and hr and { l = { X = hl.X, Y = hl.Y, Z = hl.Z }, r = { Pitch = hr.Pitch, Yaw = hr.Yaw, Roll = hr.Roll } } or nil
+                    if g.spot then introPlace(g, me, "start") else log("memory intro: no host character here to take the intro place from") end
                     g.direct = true
                     okb = introDirectApply(g, me, "start")
                 else
