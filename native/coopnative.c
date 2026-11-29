@@ -1696,11 +1696,15 @@ static void note_rest_event(void *frame) {
 #define ADDR_EXEC_ONLINE_MULTIPLAY 0x140A056C0ULL
 static exec_fn g_orig_exec_multiplay;
 static volatile LONG g_talk_name = -1, g_talk_answers;
+// (11-29 21:40) the time of this PC's last press on a story character (BP_ScenarioStarter:ProcessInputButtonEvent asks IsOnlineMultiplay
+// there): a story scene that starts right after it was started by our own conversation, not by the level (detour_flow_exec)
+static volatile ULONGLONG g_talk_press_at;
 static void detour_exec_multiplay(void *ctx, void *stack, void *result) {
     g_orig_exec_multiplay(ctx, stack, result);
     LONG want = g_talk_name;
     if (want >= 0 && stack && result) {
         uintptr_t node = *(uintptr_t *)((uintptr_t)stack + 0x10);
+        if (node && *(int *)(node + 0x18) == want) g_talk_press_at = GetTickCount64();
         if (node && *(int *)(node + 0x18) == want && *(uint8_t *)result) {
             *(uint8_t *)result = 0;
             if (InterlockedIncrement(&g_talk_answers) <= 300) logf_("talk: IsOnlineMultiplay answered false for ProcessInputButtonEvent (Node 0x%llX, object 0x%llX)", (unsigned long long)node, (unsigned long long)*(uintptr_t *)((uintptr_t)stack + 0x18));
@@ -3809,9 +3813,27 @@ static void detour_dcheck(void *c) {
 #define ADDR_FLOW_EXEC 0x1408F2EF0ULL
 typedef uint8_t (*flowexec_fn)(void *ctx, void *cls);
 static flowexec_fn g_orig_flow_exec;
+// (11-30 00:15, owner: "when the guest is about to reach a point where he would start a cutscene, it tells him that the host has to
+// initiate it" + "the host should also get a message saying that the guests haven't caught up to that point yet if he tries to enter a
+// conversation that would cause a cutscene" + "Block until he's caught up but this should be an option in the .ini file")
+// story_scene_gate=block|warn|off (with story_mode=host): a story scene that this PC's own press on a story character starts (<= 4 s):
+// guest (block or warn): never started here; host (block): not started while plugins\CoopNative.scenegate says "1" (the guest still has
+// held conversations; CoopProbe keeps it from his reports). A blocked start returns false to the game's caller and writes
+// plugins\CoopNative.sceneblocked "<guest|host> <path>" for CoopProbe's message.
+static int g_scene_gate = -1;   // 0 off, 1 warn, 2 block
+static int scene_gate_mode(void) {
+    if (g_scene_gate < 0) {
+        char ini[8192];
+        g_scene_gate = 0;
+        if (read_small_file("CoopNative.ini", ini, sizeof ini) && strstr(ini, "story_mode=host")) {
+            if (strstr(ini, "story_scene_gate=block")) g_scene_gate = 2;
+            else if (strstr(ini, "story_scene_gate=warn")) g_scene_gate = 1;
+        }
+    }
+    return g_scene_gate;
+}
 static uint8_t detour_flow_exec(void *ctx, void *cls) {
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
-    uint8_t r = g_orig_flow_exec(ctx, cls);
     uintptr_t c = (uintptr_t)cls;
     char cn[160] = "?", pn[256] = "?";
     if (c && ac_is_obj(c)) {
@@ -3819,11 +3841,29 @@ static uint8_t detour_flow_exec(void *ctx, void *cls) {
         uintptr_t pk = *(uintptr_t *)(c + 0x20);
         if (pk && ac_is_obj(pk)) ac_name(pk, pn, sizeof pn);
     }
-    logf_("FLOW ExecuteFlowDiagram %s.%s -> %u (from 0x%llX)", pn, cn, r, (unsigned long long)ret);
+    ULONGLONG now = GetTickCount64(), tp = g_talk_press_at;
+    long long talk_ms = tp ? (long long)(now - tp) : -1;
+    if (talk_ms >= 0 && talk_ms <= 4000 && strncmp(cn, "BP_ScenarioFlowDiagram_e", 24) == 0) {
+        int mode = scene_gate_mode();
+        const char *who = NULL;
+        if (mode >= 1 && !g_host_pc) who = "guest";
+        else if (mode == 2 && g_host_pc) {
+            char g[16];
+            if (read_small_file("CoopNative.scenegate", g, sizeof g) && g[0] == '1') who = "host";
+        }
+        if (who) {
+            logf_("FLOW ExecuteFlowDiagram %s.%s NOT started (story_scene_gate, %s; our press %lld ms before)", pn, cn, who, talk_ms);
+            char bp[MAX_PATH + 32]; snprintf(bp, sizeof bp, "%sCoopNative.sceneblocked", g_dir);
+            FILE *bf = fopen(bp, "a"); if (bf) { fprintf(bf, "%s %s.%s\n", who, pn, cn); fclose(bf); }
+            return 0;
+        }
+    }
+    uint8_t r = g_orig_flow_exec(ctx, cls);
+    logf_("FLOW ExecuteFlowDiagram %s.%s -> %u (from 0x%llX; our last press on a story character %lld ms before)", pn, cn, r, (unsigned long long)ret, talk_ms);
     char fp[MAX_PATH + 32];
     snprintf(fp, sizeof fp, "%sCoopNative.flowexec", g_dir);
     FILE *f = fopen(fp, "a");
-    if (f) { fprintf(f, "%llu %u %s.%s\n", (unsigned long long)GetTickCount64(), r, pn, cn); fclose(f); }
+    if (f) { fprintf(f, "%llu %u t%lld %s.%s\n", (unsigned long long)now, r, talk_ms, pn, cn); fclose(f); }
     return r;
 }
 // (11-29 15:10, hb7: the shared e02175 left the guest on its loading screen) the game's own scene-start handshake: a PC whose models are
@@ -4806,8 +4846,20 @@ static void st_arg(uintptr_t s, char *str, size_t n, int *nidx) {
     }
 }
 static void st_note(int i, void *c, void *st) {
-    if (InterlockedIncrement(&g_st_count[i]) > 400) return;
     uintptr_t o = (uintptr_t)c, s = (uintptr_t)st;
+    // (11-29 22:00, story_mode=host) every story point a game script sets goes to CoopProbe, before the log cap (400 calls per hook
+    // would silence it in a long session), with the setting object's name: "<symbol>\t<object>". Our own Lua calls (CoopProgress's
+    // SetGameProgress) carry no script argument here and are not written.
+    if (strstr(g_st_name[i], ":SetProgressFlag") || strstr(g_st_name[i], ":SetGameProgress")) {
+        char a0[88]; int n0 = 0; st_arg(s, a0, sizeof a0, &n0);
+        if (a0[0]) {
+            char who[128] = "-";
+            if (o && ac_is_obj(o)) ac_name(o, who, sizeof who);
+            char fp[MAX_PATH + 32]; snprintf(fp, sizeof fp, "%sCoopNative.flagset", g_dir);
+            FILE *ff = fopen(fp, "a"); if (ff) { fprintf(ff, "%s\t%s\n", a0, who); fclose(ff); }
+        }
+    }
+    if (InterlockedIncrement(&g_st_count[i]) > 400) return;
     int oi = 0, on = 0, ci = 0, fi = 0, ui = 0, un = 0, ni = 0;
     if (o && readable(o + 0x10, 0x18)) {
         oi = *(int *)(o + 0x18); on = *(int *)(o + 0x1C);
@@ -4825,11 +4877,7 @@ static void st_note(int i, void *c, void *st) {
     FILE *f = fopen(p, "a");
     if (f) { fprintf(f, "STORY:%s %d %d %d %d %d %d %d %s\n", g_st_name[i], oi, on, ci, fi, ui, un, ni, a[0] ? a : "-"); fclose(f); }
     // (11-29 11:05) every story flag this game sets goes to CoopProbe (the guest's story notice: the game's own call, not a read-back;
-    // ScenarioActor:GetProgressFlag on the guest gave false before and after the conversation had set it)
-    if (a[0] && strstr(g_st_name[i], ":SetProgressFlag")) {
-        char fp[MAX_PATH + 32]; snprintf(fp, sizeof fp, "%sCoopNative.flagset", g_dir);
-        FILE *ff = fopen(fp, "a"); if (ff) { fprintf(ff, "%s\n", a); fclose(ff); }
-    }
+    // ScenarioActor:GetProgressFlag on the guest gave false before and after the conversation had set it): written above, before the cap
 }
 // (11-27 09:12, co-op chain trace) a flow the host starts at run time (ScenarioManager:ExecuteFlowDiagram, e.g. e02000_e02100 at the
 // memory end) is replicated: its copy reached the guest 19 ms later (Role SimulatedProxy, it never starts there: BP_Scenario starts
@@ -5685,6 +5733,63 @@ static void cw_where(uintptr_t a, char *out, size_t n) {
     }
     snprintf(out, n, "?");
 }
+// (11-29 22:10, lua_crash_lines=1, test copies) the crashes inside UE4SS are in its Lua (UE4SS v3.0.1-1181, zDEV UE4SS.pdb: lua_getiuservalue,
+// getgeneric, an IsValid's get_userdata): the Lua lines running at that moment name the code of ours that made the call. With UE4SS's own
+// lua_getstack / lua_getinfo (offsets from its pdb, first bytes checked, so another UE4SS build gets nothing): lua_State candidates from
+// the registers and the stack (Lua 5.4: tt +8 == LUA_VTHREAD 8, top +0x10, l_G +0x18, ci +0x20, stack_last +0x28, stack +0x30), up to 3,
+// up to 10 levels each: "LUA state <addr>: | <what> <short_src>:<line> <name> | ...". Once per session, the game thread only.
+#define UE4SS_LUA_GETSTACK 0xC6EC30ULL
+#define UE4SS_LUA_GETINFO 0xC6E760ULL
+typedef int (*lua_getstack_fn)(void *L, int level, void *ar);
+typedef int (*lua_getinfo_fn)(void *L, const char *what, void *ar);
+static volatile LONG g_lua_dump_done;
+static int g_lua_crash_lines = -1;
+static void cw_lua_dump(CONTEXT *c) {
+    if (InterlockedExchange(&g_lua_dump_done, 1)) return;
+    HMODULE ue = GetModuleHandleA("UE4SS.dll");
+    if (!ue) return;
+    uintptr_t b = (uintptr_t)ue;
+    static const uint8_t gs_exp[8] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74};
+    static const uint8_t gi_exp[8] = {0x48, 0x89, 0x54, 0x24, 0x10, 0x53, 0x55, 0x56};
+    if (!readable(b + UE4SS_LUA_GETSTACK, 8) || memcmp((void *)(b + UE4SS_LUA_GETSTACK), gs_exp, 8) != 0 ||
+        !readable(b + UE4SS_LUA_GETINFO, 8) || memcmp((void *)(b + UE4SS_LUA_GETINFO), gi_exp, 8) != 0) {
+        logf_("LUA: this UE4SS build differs (lua_getstack / lua_getinfo bytes) -> no Lua lines");
+        return;
+    }
+    lua_getstack_fn gs = (lua_getstack_fn)(b + UE4SS_LUA_GETSTACK);
+    lua_getinfo_fn gi = (lua_getinfo_fn)(b + UE4SS_LUA_GETINFO);
+    uintptr_t cand[80]; int nc = 0;
+    uintptr_t regs[15] = {c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi, c->Rbp, c->R8, c->R9, c->R10, c->R11, c->R12, c->R13, c->R14, c->R15};
+    for (int i = 0; i < 15; i++) cand[nc++] = regs[i];
+    for (size_t i = 0; i < 0x800 && nc < 80; i += 8) { if (!readable(c->Rsp + i, 8)) break; cand[nc++] = *(uintptr_t *)(c->Rsp + i); }
+    uintptr_t seen[3]; int ns = 0;
+    for (int i = 0; i < nc && ns < 3; i++) {
+        uintptr_t L = cand[i];
+        if (L < 0x10000 || (L & 7) || !readable(L, 0x60) || *(volatile uint8_t *)(L + 8) != 8) continue;
+        uintptr_t top = *(uintptr_t *)(L + 0x10), G = *(uintptr_t *)(L + 0x18), ci = *(uintptr_t *)(L + 0x20);
+        uintptr_t last = *(uintptr_t *)(L + 0x28), stk = *(uintptr_t *)(L + 0x30);
+        if (!G || !readable(G, 0x10) || !ci || !readable(ci, 0x40) || !stk || stk > top || top > last + 0x200) continue;
+        int dup = 0;
+        for (int j = 0; j < ns; j++) if (seen[j] == L) dup = 1;
+        if (dup) continue;
+        seen[ns++] = L;
+        char out[1100] = "";
+        uint8_t ar[256];
+        for (int lv = 0; lv < 10; lv++) {
+            memset(ar, 0, sizeof ar);
+            if (!gs((void *)L, lv, ar)) break;
+            if (!gi((void *)L, "Sln", ar)) break;
+            const char *what = *(const char **)(ar + 24), *nm = *(const char **)(ar + 8);
+            int line = *(int *)(ar + 48);
+            char ss[64]; memcpy(ss, ar + 68, 60); ss[60] = 0;
+            char one[180];
+            snprintf(one, sizeof one, " | %s %s:%d %s", (what && readable((uintptr_t)what, 2)) ? what : "?", ss, line, (nm && readable((uintptr_t)nm, 2)) ? nm : "");
+            strcat_s(out, sizeof out, one);
+        }
+        logf_("LUA state 0x%llX:%s", (unsigned long long)L, out[0] ? out : " (no levels)");
+    }
+    if (!ns) logf_("LUA: no Lua state in the registers or on the stack");
+}
 static LONG CALLBACK cw_handler(PEXCEPTION_POINTERS ep) {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_STACK_OVERFLOW &&
@@ -5745,6 +5850,9 @@ static LONG CALLBACK cw_handler(PEXCEPTION_POINTERS ep) {
         }
         logf_("CRASH stack (other modules from rsp):%s", st);
     }
+    if (g_lua_crash_lines < 0) { char li[8192]; g_lua_crash_lines = read_small_file("CoopNative.ini", li, sizeof li) && strstr(li, "lua_crash_lines=1") ? 1 : 0; }
+    if (g_lua_crash_lines == 1 && g_game_tid && GetCurrentThreadId() == g_game_tid && code == EXCEPTION_ACCESS_VIOLATION && hm && hm == GetModuleHandleA("UE4SS.dll"))
+        cw_lua_dump(c);
     if (n == 1 && g_game_tid) {   // names only once the engine runs
         g_ac_regs[0] = c->Rbx; g_ac_regs[1] = c->Rsi; g_ac_regs[2] = c->Rdi; g_ac_regs[3] = c->Rbp;
         g_ac_regs[4] = c->R12; g_ac_regs[5] = c->R13; g_ac_regs[6] = c->R14; g_ac_regs[7] = c->R15;
@@ -6040,8 +6148,9 @@ static DWORD WINAPI worker(LPVOID unused) {
                 if (strcmp(g_st_name[i], "ScenarioActor:InitAsFlowDiagram") == 0 || strcmp(g_st_name[i], "ScenarioManager:PlaySpecialPoly") == 0 ||
                     strcmp(g_st_name[i], "ScenarioActor:TakeArticle") == 0 || strcmp(g_st_name[i], "ScenarioActor:LocalFadeInEx") == 0 ||
                     // (11-29 11:05) the guest's story notice: which story flags his game sets (CoopNative.flagset)
-                    (strstr(ini, "guest_story_talk_host=1") && (strcmp(g_st_name[i], "ScenarioActor:SetProgressFlag") == 0 ||
-                                                                 strcmp(g_st_name[i], "ScenarioManager:SetProgressFlag") == 0)))
+                    ((strstr(ini, "guest_story_talk_host=1") || strstr(ini, "story_mode=host")) && (strcmp(g_st_name[i], "ScenarioActor:SetProgressFlag") == 0 ||
+                                                                 strcmp(g_st_name[i], "ScenarioManager:SetProgressFlag") == 0)) ||
+                    (strstr(ini, "story_mode=host") && strcmp(g_st_name[i], "AppSaveManager:SetGameProgress") == 0))
                     install(g_st_name[i], g_st_addr[i], g_st_expect[i], g_st_det[i], (void **)&g_st_orig[i]);
         }
         if (strstr(ini, "trigger_trace=1")) {

@@ -108,6 +108,7 @@ end
 -- sticky intent, set by what the player did in this game run
 local hostSticky, guestSticky, hostName = false, false, nil
 local allowSend = false            -- read by the IsSendRescueSignal override
+local allowReceive = false         -- read by the IsReceiveRescueSignal override (hb_session=1, Home Base only)
 local publicConnections = 3        -- what the vanilla field menu passes (BP_FieldMenuUIComponent bytecode); likely unused
 local calmSince, lastCreate, lastOpen, lastSearch = nil, -1e9, -1e9, -1e9
 local lastLine, lastPawnName = "", ""
@@ -147,6 +148,25 @@ local function loadState()
     return st
 end
 
+-- (11-29 22:45, owner: "let's stage another save from the home base for the next run. this naturally also means we have to allow for
+-- distress signals in the home base ... if it proves too difficult to implement, then we just continue with what we have been doing")
+-- hb_session=1 (CoopNative.ini, test copies): at Home Base the game reports session operations as prohibited
+-- (IsSessionOperationProhibition true, the Field channel closed), so the auto host never created a lobby there and a guest could not
+-- join. In Home Base (AppFieldManager:IsInHideout) that answer is taken as "allowed" for our own decisions (calm check, menu send): the
+-- host creates its lobby and opens the Field channel the usual way. Whether the game itself goes along is what the test shows.
+local hbIniAt, hbIniOn = -100, false
+local function hbSessionOn()
+    if os.clock() - hbIniAt > 5 then
+        hbIniAt = os.clock()
+        local base = (debug.getinfo(1, "S").source:match("^@(.*)[/\\]ue4ss[/\\]Mods[/\\]")) or "."
+        local f = io.open(base .. "\\plugins\\CoopNative.ini", "r")
+        local txt = f and f:read("*a") or ""
+        if f then f:close() end
+        hbIniOn = txt:find("hb_session=1", 1, true) ~= nil
+    end
+    return hbIniOn
+end
+local hbLogged = nil
 local function snapshot()
     local sm = FindFirstOf("AppSessionManager")
     local gs = FindFirstOf("BP_AppGameState_C")
@@ -159,6 +179,14 @@ local function snapshot()
     s.created = try(function() return sm:IsCreateSession(gs) end)
     s.public = try(function() return sm:IsPublicSession(gs) end)
     s.prohib = try(function() return sm:IsSessionOperationProhibition(gs) end)
+    if s.prohib == true and hbSessionOn() then
+        local fm = FindFirstOf("AppFieldManager")
+        s.hideout = valid(fm) and try(function() return fm:IsInHideout(fm) end) == true
+        if s.hideout then
+            s.prohib = false
+            if not hbLogged then hbLogged = true; log("hb_session: at Home Base the game prohibits session operations -> allowed for our hosting (lobby, Field channel)") end
+        end
+    end
     s.searching = try(function() return sm:IsSearchingSessions(gs) end)
     s.signal = try(function() return sm:GetRescueSignalState(gs) end)
     s.others = try(function() return sm:GetOnlineOtherPlayerNum(gs) end)
@@ -475,6 +503,9 @@ local function tick()
 
     -- un-grey the menu entry wherever hosting makes sense, also before the first (manual) signal
     allowSend = cfg.host ~= "off" and s.online and s.prohib == false and s.boss == 0
+    -- (11-29 23:45, owner: "'search for distress signals' is greyed out so i cant start it manually") at Home Base, with hb_session=1, the
+    -- menu's search for other players' signals is allowed too (the game's IsReceiveRescueSignal says no there)
+    allowReceive = s.hideout == true and s.online and hbSessionOn()
     if isCalm(s) then calmSince = calmSince or now else calmSince = nil end
     if s.pawnName ~= lastPawnName then   -- respawn or travel: wait the full settle time again
         lastPawnName = s.pawnName
@@ -511,6 +542,12 @@ local okSend, errSend = pcall(function()
         function() if allowSend then return true end end)
 end)
 log("IsSendRescueSignal override " .. (okSend and "registered" or ("FAILED " .. tostring(errSend))))
+local okRecv, errRecv = pcall(function()
+    RegisterHook("/Script/Extensions.AppSessionManager:IsReceiveRescueSignal",
+        function() if allowReceive then return true end end,
+        function() if allowReceive then return true end end)
+end)
+log("IsReceiveRescueSignal override " .. (okRecv and "registered" or ("FAILED " .. tostring(errRecv))))
 
 -- Leaving: the menu's "cancel signal" / "leave" ends in the native DestroyOnlineSessionLatent (seen
 -- 2026-10-25), while vanilla boss and wipe teardowns do not call it (session 2). Hooks on Blueprint

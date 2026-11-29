@@ -95,7 +95,11 @@ do
     end
 end
 local function valid(o) return o ~= nil and try(function() return o:IsValid() end) end
-local function name(o) return try(function() return o:GetFName():ToString() end) or "?" end
+-- (11-29 22:20, three guest crashes 22:00 / 22:04 / 22:17, all UE4SS.dll+0x2AED17 with identical registers; CoopNative's Lua lines:
+-- GetFName <- name() <- unlockInput's "waiting for our new character (controller holds <name>)" while his controller had NO character
+-- during the memory's character swap) GetFName on an empty object reads address 0x18 inside UE4SS, an access violation that pcall
+-- cannot catch. name() checks the object first.
+local function name(o) if not valid(o) then return "?" end return try(function() return o:GetFName():ToString() end) or "?" end
 
 local function stateLine()
     local sm = FindFirstOf("AppSessionManager")
@@ -1795,7 +1799,7 @@ function voteLiftOwnFade()
     if c then c:write(string.format("tpfade %X 0\n", a)); c:close() end
 end
 VOTE_DIALOG_CLASSES = { "WDT_YesNoDialog_C", "WDT_CommonDialog_C" }
-function voteOpenDialog(text)
+function voteOpenDialog(text, onAnswer)
     local before = {}
     for _, cn in ipairs(VOTE_DIALOG_CLASSES) do
         for _, w in ipairs(FindAllOf(cn) or {}) do
@@ -1807,7 +1811,7 @@ function voteOpenDialog(text)
     local caller = FindFirstOf("BP_FieldIndicatorUIComponent_C")
     local uih = StaticFindObject("/Script/Extensions.Default__UIHelper")
     local ok, e = pcall(function() uih:OpenGeneralYesNoDialog(caller, FName("GeneralYesNoDialog"), 7, 0, FName("CoopTeleportVote"), "") end)
-    voteDialog = { at = os.clock(), text = text, before = before }
+    voteDialog = { at = os.clock(), text = text, before = before, onAnswer = onAnswer }
     log("teleport vote: yes/no dialog opened " .. tostring(ok) .. " (caller " .. tostring(valid(caller)) .. ", UIHelper " .. tostring(valid(uih)) .. ")" .. (ok and "" or (" " .. tostring(e):sub(1, 120))))
 end
 function voteStyle(w)
@@ -1881,7 +1885,10 @@ function voteCloseDialog()
         log("teleport vote: the vote is over -> our dialog closed " .. tostring(ok))
     end
 end
-function voteSendAnswer(host, yes)
+function voteSendAnswer(host, yes, d)
+    -- (11-29 22:00) a box opened with its own answer function (the story gate) answers there: true, false, or nil (closed / no answer)
+    if d and d.onAnswer then pcall(d.onAnswer, yes); return end
+    if yes == nil then yes = false end
     if host then voteAnswer(yes, "we")
     else log("teleport vote: our answer " .. (yes and "yes" or "no") .. " sent " .. tostring(fsToHost(17, yes and 1 or 0))) end
 end
@@ -1914,7 +1921,7 @@ function voteDialogTick(host)
         elseif now - d.at > 5 then
             log("teleport vote: no dialog widget appeared -> counted as no")
             voteDialog = nil
-            if not d.ignore then voteSendAnswer(host, false) end
+            if not d.ignore then voteSendAnswer(host, nil, d) end
         end
         return
     end
@@ -1939,7 +1946,7 @@ function voteDialogTick(host)
             if not okc then log("teleport vote: closing the dialog failed") end
         end
         voteDialog = nil
-        if not d.ignore then voteSendAnswer(host, yes) end
+        if not d.ignore then voteSendAnswer(host, yes, d) end
         return
     end
     local active = alive and try(function() return w.bIsActive end) == true
@@ -1947,12 +1954,15 @@ function voteDialogTick(host)
     if (active or inVp) and not d.seenOpen then d.seenOpen = true; log("teleport vote: dialog is open (active " .. tostring(active) .. ", in viewport " .. tostring(inVp) .. ")") end
     local closed = not alive or (d.seenOpen and not active and not inVp)
     if not closed then
-        if now - d.at > 45 then log("teleport vote: no answer from the dialog within 45 s -> closed"); voteCloseDialog(); voteDialog = nil end
+        if now - d.at > 45 then
+            log("teleport vote: no answer from the dialog within 45 s -> closed"); voteCloseDialog(); voteDialog = nil
+            if d.onAnswer then voteSendAnswer(host, nil, d) end
+        end
         return
     end
     log("teleport vote: dialog closed without a choice (cancelled) -> no" .. (d.ignore and " (vote already over, ignored)" or ""))
     voteDialog = nil
-    if not d.ignore then voteSendAnswer(host, false) end
+    if not d.ignore then voteSendAnswer(host, nil, d) end
 end
 function votePlayerName(c)
     local n = valid(c) and try(function() return c.PlayerState.PlayerName:ToString() end)
@@ -3855,6 +3865,65 @@ end
 -- the multiplayer indicator's line (where "Sending a distress signal..." shows): our text for a few seconds, then what was there before
 hudNoticeState = nil
 function hudNotice(msg, secs)
+    -- (11-29 23:35-23:55, owner: "the message on the top left still doesnt appear and never did"; "It should appear on the top left where the
+    -- message 'A distress signal will be sent to other revenants' appears") three WDT_MultiplayIndicator exist; the one on screen is the one
+    -- inside WDT_NetworkIndicator (it held "Sending a distress signal..." and a parent of it was hidden during the session: "shown false"),
+    -- while the earlier code wrote into another one. The game's ShowMultiplayIcon cannot be called from here (UE4SS: "Tried storing
+    -- reference to a Lua table"). So: that indicator's text, and for the notice its hidden parents (and a transparent one) shown; afterwards
+    -- text, visibilities and opacities go back exactly as they were.
+    -- (11-30 00:05: no indicator's full name held WDT_NetworkIndicator_C) the one on screen: its widget chain (GetParent up to the top)
+    -- ends in a user widget (outer of the tree's outer) that is in the viewport; every candidate is logged once
+    local real
+    local diag = {}
+    for _, w in ipairs(FindAllOf("WDT_MultiplayIndicator_C") or {}) do
+        if valid(w) and not name(w):find("Default__", 1, true) then
+            local top, steps = w, 0
+            while steps < 16 do
+                local p = try(function() return top:GetParent() end)
+                if not valid(p) then break end
+                top, steps = p, steps + 1
+            end
+            local owner = try(function() return top:GetOuter():GetOuter() end)
+            local inVp = (valid(owner) and try(function() return owner:IsInViewport() end) == true) or try(function() return w:IsInViewport() end) == true
+            diag[#diag + 1] = string.format("%s [top %s, owner %s, in viewport %s]", tostring(try(function() return w:GetFullName() end)):sub(1, 140),
+                name(top), valid(owner) and name(owner) or "-", tostring(inVp))
+            if inVp and not real then real = w end
+        end
+    end
+    if not hudDiagDone then hudDiagDone = true; log("story notice: multiplayer indicators: " .. table.concat(diag, " || ")) end
+    local rtb = valid(real) and try(function() return real.NetworkStateText end) or nil
+    -- (11-30 00:20, owner: "the notice shouldnt be persistent. it should only show up for like 2-3 seconds") 3 s at most; a notice that
+    -- comes while one is showing keeps the line's real original text and parents (the second one had taken our first text as the
+    -- original and put it back for good)
+    secs = math.min(secs or 3, 3)
+    if valid(rtb) then
+        local prev = hudNoticeState
+        local st = { w = real, tb = rtb, until_ = os.clock() + secs, msg = msg, chain = {},
+            text = try(function() return rtb:GetText():ToString() end) or "", tvis = try(function() return rtb:GetVisibility() end) }
+        if prev and prev.chain and prev.w == real then st.text, st.tvis, st.chain = prev.text, prev.tvis, prev.chain end
+        local ok1 = pcall(function() rtb:SetText(FText(msg)) end)
+        if st.tvis == 1 or st.tvis == 2 then pcall(function() rtb:SetVisibility(4) end) end
+        local x, steps, shown = real, 0, {}
+        while valid(x) and steps < 12 do
+            steps = steps + 1
+            local v = try(function() return x:GetVisibility() end)
+            local op = try(function() return x:GetRenderOpacity() end)
+            local e = { x = x, v = v, op = op }
+            if v == 1 or v == 2 then pcall(function() x:SetVisibility(4) end); e.changed = true end
+            if type(op) == "number" and op < 0.1 then pcall(function() x:SetRenderOpacity(1.0) end); e.opChanged = true end
+            if e.changed or e.opChanged then
+                local known = false
+                for _, k in ipairs(st.chain) do if k.x == x then known = true end end
+                if not known then st.chain[#st.chain + 1] = e end
+                shown[#shown + 1] = name(x) .. "(" .. tostring(v) .. "/" .. tostring(op) .. ")"
+            end
+            x = try(function() return x:GetParent() end)
+        end
+        hudNoticeState = st
+        log(string.format("story notice: '%s' in the on-screen multiplayer line %s (set %s; shown for it: %s; was '%s')", msg, name(real), tostring(ok1),
+            #shown > 0 and table.concat(shown, ", ") or "nothing hidden", st.text))
+        return ok1
+    end
     local pick
     for _, w in ipairs(FindAllOf("WDT_MultiplayIndicator_C") or {}) do
         if valid(w) and not name(w):find("Default__", 1, true) and valid(try(function() return w.NetworkStateText end)) then
@@ -3878,6 +3947,20 @@ function hudNoticeTick()
     local st = hudNoticeState
     if not st or os.clock() < st.until_ then return end
     hudNoticeState = nil
+    if st.chain then
+        if valid(st.tb) and try(function() return st.tb:GetText():ToString() end) == st.msg then
+            pcall(function() st.tb:SetText(FText(st.text)) end)
+            if st.tvis then pcall(function() st.tb:SetVisibility(st.tvis) end) end
+        end
+        for _, e in ipairs(st.chain) do
+            if valid(e.x) then
+                if e.changed and e.v then pcall(function() e.x:SetVisibility(e.v) end) end
+                if e.opChanged and e.op then pcall(function() e.x:SetRenderOpacity(e.op) end) end
+            end
+        end
+        log("story notice: the on-screen multiplayer line back as it was ('" .. tostring(st.text) .. "', " .. #st.chain .. " parent(s) put back)")
+        return
+    end
     if valid(st.tb) and try(function() return st.tb:GetText():ToString() end) == st.msg then
         pcall(function() st.tb:SetText(FText(st.text)) end)
         if st.tvis then pcall(function() st.tb:SetVisibility(st.tvis) end) end
@@ -3897,15 +3980,215 @@ function stJournalPos()
     for n in tail:gmatch("\tPOSITION\t(%d+)/") do pos = tonumber(n) end
     return pos
 end
+-- (11-29 22:00, owner: "sounds good, let's go with that") story_mode=host, the conversation gate. A story conversation of the host's
+-- sets a main story point (Io -> e02150); CoopProgress used to hand it to the guest within 10 s, so his Io was "done" before he heard it.
+-- Host: a main story point its game sets while one of its own conversations runs (a _talk scene of Role 3 seen in the last 2 s) goes to
+-- the guests as CoopTalkPt:<symbol>:<npc>, before CoopProgress's own sync (0.5 s vs 2 / 10 s). Guest: the point is held
+-- (plugins\CoopProgress.hold; CoopProgress collects the host's story changes meanwhile and applies them in order once it is gone) and a
+-- Yes/No box asks: hear it yourself (yes: his NPCs keep their lines; a reminder top left every 90 s) or catch up now (no). Released when
+-- his own game sets the same point and his conversation is over, when he says no, or when a shared story scene is over (what he has
+-- seen then is past that point). All held points go together (the story line is ordered). Everyday talks (non-main flags) are not held.
+sgHolds, sgTalkSeen, sgHostSent, sgSceneRel, sgRemindAt, sgSkip, sgWasInHb = {}, nil, {}, nil, -1000, false, nil
+os.remove(WIN64 .. "\\plugins\\CoopProgress.hold")
+os.remove(WIN64 .. "\\plugins\\CoopNative.scenegate")
+os.remove(WIN64 .. "\\plugins\\CoopNative.sceneblocked")
+function sgNpc(npc) return (npc and npc ~= "?" and (npc:sub(1, 1):upper() .. npc:sub(2))) or "a story character" end
+function sgWriteHold()
+    if grRoleNow() ~= 3 then pcall(fsToHost, 43, #sgHolds); sgReportAt = os.clock() end
+    local p = WIN64 .. "\\plugins\\CoopProgress.hold"
+    if #sgHolds == 0 then os.remove(p); return end
+    local f = io.open(p, "w")
+    if not f then log("story gate: hold file not writable -> nothing held"); return end
+    for _, h in ipairs(sgHolds) do f:write(h.sym .. "\t" .. h.npc .. "\t" .. (h.idx and "main" or "flag") .. "\n") end
+    f:close()
+end
+function sgRelease(why)
+    if #sgHolds == 0 then return end
+    local list = {}
+    for _, h in ipairs(sgHolds) do list[#list + 1] = h.sym .. " (" .. sgNpc(h.npc) .. ")" end
+    sgHolds, sgSceneRel, sgSkip = {}, nil, false
+    sgWriteHold()
+    log("story gate: caught up with the host (" .. why .. "): " .. table.concat(list, ", "))
+    pcall(hudNotice, "Caught up with the host's story", 5)
+end
+-- (11-29 23:35, owner: "for Io, pressing accept seemed to have skipped it instead of kept it") 23:26:07 yes on Io's box (held), 23:26:36
+-- no on the next box (Louis normal23): sgRelease let EVERYTHING go, Io's e02150 too. A "no" now releases only its own conversation.
+function sgReleaseGroup(group, why)
+    local keep, gone = {}, {}
+    for _, h in ipairs(sgHolds) do
+        if (h.talk or h.sym) == group then gone[#gone + 1] = h.sym .. " (" .. sgNpc(h.npc) .. ")" else keep[#keep + 1] = h end
+    end
+    if #gone == 0 then return end
+    if #keep == 0 then sgRelease(why); return end
+    sgHolds = keep
+    sgWriteHold()
+    log("story gate: " .. why .. ": " .. table.concat(gone, ", ") .. " released; still held: " .. #keep)
+end
+function sgFlagLines(txt)
+    local now = os.clock()
+    stMainLoad()
+    local host = grRoleNow() == 3
+    for line in txt:gmatch("[^\r\n]+") do
+        local sym, who = line:match("^([^\t]+)\t?(.*)$")
+        local idx = sym and stMain and stMain[sym]
+        -- (11-29 22:35, owner: "it sort of worked but only once ... the host still overwrites the dialogue/progress for the guest") Io's
+        -- talk sets a main point (e02150, held), Louis's talks set plain story flags (louis_normal13/14/23/25, Get_LouisBC) that went to
+        -- him at once: every story flag a conversation of ours sets is reported now (item pickups IAF_ / WAF_ stay out), with the
+        -- conversation's class so his PC asks once per conversation
+        if sym and host and not sym:find("^IAF_") and not sym:find("^WAF_") then
+            local talk = sgTalkSeen and now - sgTalkSeen.at < 2 and sgTalkSeen.cls or nil
+            if talk and not sgHostSent[sym] then
+                sgHostSent[sym] = true
+                local npc = talk:match("^BP_Scenario_(%a+)_talk") or "?"
+                pcall(fsToGuests, "CoopTalkPt:" .. sym .. ":" .. npc .. ":" .. talk)
+                log(string.format("story gate: our conversation %s set %s (%s) -> the guests may hear it first", talk, sym, idx and ("main story point " .. idx) or "story flag"))
+            elseif not talk and idx then
+                log(string.format("story gate: main story point %d (%s) set by %s, no conversation of ours -> not held", idx, sym, tostring(who)))
+            end
+        elseif sym and not host then
+            local group
+            for _, h in ipairs(sgHolds) do if h.sym == sym and not h.heard then group = h.talk or h.sym end end
+            if group then
+                local applied = {}
+                for _, h in ipairs(sgHolds) do
+                    if (h.talk or h.sym) == group and not h.heard then
+                        h.heard = now
+                        -- (11-30 00:05, owner: "talking to Louis straight up would just repeat his lines") his own SetProgressFlag does not
+                        -- stick in co-op; the release went through CoopProgress 1-4 s later. A heard story FLAG is set here at once, with the
+                        -- same call CoopProgress uses (AppSaveManager:SetGameProgress), at the moment his game sets it in single player
+                        if not h.idx then
+                            local sm = StaticFindObject("/Script/Extensions.Default__AppSaveManager")
+                            local ctx = try(function() return localPC().Pawn end) or FindFirstOf("BP_AppGameState_C")
+                            local ok = valid(sm) and pcall(function() sm:SetGameProgress(h.sym, ctx, true) end)
+                            applied[#applied + 1] = h.sym .. (ok and "" or " (FAILED)")
+                        end
+                    end
+                end
+                log("story gate: our own game set " .. sym .. " -> the conversation " .. group .. " is heard" .. (#applied > 0 and (", set here at once: " .. table.concat(applied, ", ")) or "") .. "; released once our conversation is over")
+            end
+        end
+    end
+end
+-- our own story flag store (GameProgressFlagTable BoolMap, as CoopProgress reads it): is this flag already true here?
+function sgHaveFlag(sym)
+    local t = FindFirstOf("GameProgressFlagTable")
+    if not valid(t) then return nil end
+    local have
+    pcall(function() t.BoolMap:ForEach(function(k, v)
+        if have == nil then
+            local key = try(function() return k:get():ToString() end)
+            if key == sym then have = try(function() return v:get() end) == true end
+        end
+    end) end)
+    return have
+end
+function sgGuestHold(sym, npc, talk)
+    if not iniHas("story_mode=host") then return end
+    stMainLoad()
+    local idx = stMain and stMain[sym]
+    talk = (talk and talk ~= "") and talk or nil
+    for _, h in ipairs(sgHolds) do if h.sym == sym then return end end
+    if idx then
+        -- (11-30 00:20, deadlock: his Io offered io_normal03, e02150 could never be heard, the host's scene waited for good) the talk a
+        -- main-story NPC offers follows the host's world; until his PC can elect that talk's starter itself, main points are not held
+        log(string.format("story gate: the host's main story point %s (%d) from its conversation with %s -> not held (that NPC offers the host's next talk here)", sym, idx, sgNpc(npc)))
+        return
+    else
+        local have = sgHaveFlag(sym)
+        if have then log("story gate: the host's conversation flag " .. sym .. " is already set here -> nothing held"); return end
+    end
+    local sameTalk = false
+    for _, h in ipairs(sgHolds) do if talk and h.talk == talk then sameTalk = true end end
+    sgWasInHb = sgWasInHb or sgInHomeBase()
+    sgHolds[#sgHolds + 1] = { sym = sym, npc = npc, idx = idx, talk = talk, at = os.clock() }
+    sgWriteHold()
+    log(string.format("story gate: the host's conversation with %s (%s) set %s (%s) -> held", sgNpc(npc), tostring(talk), sym, idx and ("main story point " .. idx) or "story flag"))
+    if sameTalk then return end   -- the same conversation's other flags: one line per conversation
+    -- (11-29 23:55, owner: "its kind of annoying how it comes up everytime i speak to someone", chose "silent hold") no box: his NPCs keep
+    -- their lines until he talks to them; one line in the top-left multiplayer line per conversation
+    pcall(hudNotice, "New conversation: " .. sgNpc(npc), 6)
+end
+-- (11-30 00:15) story_scene_gate: the host keeps plugins\CoopNative.scenegate "1" while the guest reports held conversations (block mode;
+-- a report older than 20 s counts as none), and both show the message for a scene start CoopNative refused
+sgGuestHoldN, sgGuestHoldAt = 0, -1000
+function sgSceneGateTick()
+    local now = os.clock()
+    if grRoleNow() == 3 then
+        local want = iniHas("story_scene_gate=block") and sgGuestHoldN > 0 and now - sgGuestHoldAt < 20
+        local p = WIN64 .. "\\plugins\\CoopNative.scenegate"
+        if want ~= sgGateOn then
+            sgGateOn = want
+            if want then local f = io.open(p, "w"); if f then f:write("1"); f:close() end else os.remove(p) end
+            log("story gate: the guest has " .. sgGuestHoldN .. " conversation(s) still to hear -> our story scenes " .. (want and "wait (story_scene_gate=block)" or "start again"))
+        end
+    end
+    local bp = WIN64 .. "\\plugins\\CoopNative.sceneblocked"
+    local f = io.open(bp, "r")
+    if not f then return end
+    local txt = f:read("*a") or ""; f:close(); os.remove(bp)
+    for line in txt:gmatch("[^\r\n]+") do
+        local who, path = line:match("^(%a+) (.+)$")
+        local cls = path and (path:match("%.([^%.]+)$") or path) or "?"
+        local pc = localPC()
+        if valid(pc) then pcall(function() pc:ClearAllTemporaryInputMask() end) end
+        if who == "guest" then
+            log("story gate: our conversation would start " .. cls .. " -> not started here, the host has to start it")
+            pcall(hudNotice, "The host has to start this scene", 6)
+        else
+            log("story gate: our conversation would start " .. cls .. " -> not started, the guest has " .. sgGuestHoldN .. " conversation(s) still to hear")
+            pcall(hudNotice, "Your partner hasn't caught up to this point yet", 6)
+        end
+    end
+end
+function sgInHomeBase()
+    local fm = FindFirstOf("AppFieldManager")
+    return valid(fm) and try(function() return fm:IsInHideout(fm) end) == true
+end
+function sgTick()
+    if #sgHolds == 0 or grRoleNow() == 3 then return end
+    local now = os.clock()
+    if now - (sgReportAt or -100) > 5 then sgReportAt = now; pcall(fsToHost, 43, #sgHolds) end
+    -- his own conversation set a held point: released once no conversation of his has been seen for 1 s
+    local talking = sgTalkSeen and now - sgTalkSeen.at < 1
+    if not talking then
+        local keep = {}
+        for _, h in ipairs(sgHolds) do if not h.heard then keep[#keep + 1] = h end end
+        if #keep < #sgHolds then
+            if #keep == 0 then sgRelease("we heard the conversation ourselves")
+            else
+                sgHolds = keep; sgWriteHold()
+                log("story gate: one conversation heard, " .. #keep .. " still to hear")
+            end
+            return
+        end
+    end
+    -- a shared story scene is over: what we saw is past the held points
+    local r = sgSceneRel
+    if r then
+        local running = flowRunning(r.cls)
+        if running then r.seen, r.goneAt = true, nil
+        elseif r.seen then
+            r.goneAt = r.goneAt or now
+            if now - r.goneAt > 1.5 then sgRelease("the shared story scene " .. r.cls .. " is over"); return end
+        elseif now - r.at > 60 then sgSceneRel = nil end
+    end
+    -- leaving Home Base: the story moves on there, so he catches up
+    if sgWasInHb and now - sgRemindAt > 2 then
+        sgRemindAt = now
+        if not sgInHomeBase() then sgWasInHb = nil; sgRelease("we left Home Base") end
+    end
+end
 function stTalkEndTick()
     pcall(hudNoticeTick)
     local ff = io.open(WIN64 .. "\\plugins\\CoopNative.flagset", "r")
     if not ff then return end
     local txt = ff:read("*a") or ""
     ff:close(); os.remove(WIN64 .. "\\plugins\\CoopNative.flagset")
+    if iniHas("story_mode=host") then pcall(sgFlagLines, txt) end
     if grRoleNow() == 3 or not iniHas("guest_story_talk_host=1") then return end
     stMainLoad()
-    for fl in txt:gmatch("[^\r\n]+") do
+    for line in txt:gmatch("[^\r\n]+") do
+        local fl = line:match("^([^\t]+)") or line
         stFlagsSet[fl] = os.clock()
         local idx = stMain and stMain[fl]
         if idx and not stNoticed[fl] and not stTalkSyms[fl] then
@@ -3930,6 +4213,7 @@ function partnerTalkScenes(now)
     if now - ptsAt < 0.5 then return end
     ptsAt = now
     pcall(stTalkEndTick)
+    if iniHas("story_mode=host") then pcall(sgTick); pcall(sgSceneGateTick) end
     local parts = {}
     for _, sa in ipairs(FindAllOf("ScenarioActor") or {}) do
         local cls = valid(sa) and try(function() return sa:GetClass():GetFName():ToString() end) or ""
@@ -3937,6 +4221,7 @@ function partnerTalkScenes(now)
         if (lc:find("_talk", 1, true) or lc:find("_menu", 1, true)) and #parts < 16 then
             parts[#parts + 1] = string.format("%X", try(function() return sa:GetAddress() end) or 0)
         end
+        if lc:find("_talk", 1, true) and try(function() return sa.Role end) == 3 then sgTalkSeen = { cls = cls, at = now } end
         -- (11-28, owner chose "option 2": story conversations stay with the host) on a guest, a talk scene that moves the story on
         -- (BP_Scenario_<npc>_talk_e<number>, e.g. io_talk_e02150, which sets the story flag e02150 on his PC only, so the host's Louis
         -- never got his next lines) is ended at once with a message; everyday talks (_talk_normalNN) stay his
@@ -5445,13 +5730,38 @@ function floatRecTick()
         end
     end
 end
-function introGuestStart(n, pos, bind)
-    introHostMesh, introMeshLines = nil, 0
+-- (11-29 22:12, owner: "the memory segment was just like before (he was stuck on the floor and guest could still move)") 22:09:54.75 the
+-- host's intro message came before his memory level had loaded its intro (his "preparing (memory)" 0.8 s later): it was looked for once,
+-- "not found here", and never again. Now the message waits up to 10 s for the intro to load; once it is there, ours starts at the host's
+-- position plus the time that has passed (the host's mesh values that came meanwhile are kept).
+introPending = nil
+function introPendingTick()
+    local p = introPending
+    if not p then return end
+    local age = os.clock() - p.at
+    local got
+    for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do if valid(a) and name(a) == p.n then got = a; break end end
+    local sp = valid(got) and try(function() return got.SequencePlayer end) or nil
+    if valid(sp) then
+        introPending = nil
+        log(string.format("memory intro: the host's intro %s is loaded here now (%.1f s after its message) -> ours starts at %.2f s", p.n, age, p.pos + age))
+        pcall(introGuestStart, p.n, p.pos + age, p.bind, true)
+    elseif age > 10 then
+        introPending = nil
+        log("memory intro: the host's intro " .. p.n .. " did not load here within 10 s -> no intro on our side")
+    end
+end
+function introGuestStart(n, pos, bind, retry)
+    if not retry then introHostMesh, introMeshLines = nil, 0 end
     pcall(floatRecArm)
     local got
     for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do if valid(a) and name(a) == n then got = a; break end end
     local sp = valid(got) and try(function() return got.SequencePlayer end) or nil
-    if not valid(sp) then log("memory intro: the host's intro " .. n .. " -> not found here") return end
+    if not valid(sp) then
+        if not retry then introPending = { n = n, pos = pos or 0, bind = bind, at = os.clock() } end
+        log("memory intro: the host's intro " .. n .. " -> not loaded here yet" .. (retry and "" or " -> waiting for it (10 s at most)"))
+        return
+    end
     local ok, e = pcall(function() sp:Play() end)
     local ok2 = pcall(function() sp:SetPlaybackPosition((pos or 0) + 0.15) end)
     local hidden = {}
@@ -5706,10 +6016,12 @@ flowQueue, flowOwn, flowLastAt, flowAt = {}, {}, -1000, 0
 -- (DeleteFlowDiagram, DestoryLargePoly, ForceQuitScenario, ClearAllTemporaryInputMask) and his screen comes back.
 flowHoldAt, flowShared, flowSkipAt = nil, nil, nil
 -- (11-29 15:25, owner chose "host is pulled in") a story scene the GUEST's own conversation starts (hb8: his Louis press -> his
--- e02175, stuck on his loading screen until the host started it too) goes to the host with the game's own guest-to-host symbol call
--- (ScenarioPlayerComponent:ServerSetSyncedSymbols {"CoopFlowGuest", <package>.<class>}); the host starts the same scene the same way
+-- e02175, stuck on his loading screen until the host started it too) goes to the host; the host starts the same scene the same way
 -- the guest starts the host's (1.2 s, unless its own game started it, one runs or it loads; its open conversation or menu closed first),
 -- and shares its start back as usual (his game sees its own copy and does nothing more).
+-- (11-29 21:40) channel: the first one (ServerSetSyncedSymbols {"CoopFlowGuest", path}) crashed the host at 15:28 (the game's own
+-- server side of that call took our marker); now the path goes as a string over the numbers channel (fsStrSend, kinds 40-42), and
+-- only for a scene that starts within 4 s of his own press on a story character (CoopNative.flowexec "t<ms>"), never a level scene.
 flowHostQueue, flowOursAt, flowHostSeenAt = {}, {}, {}
 os.remove(WIN64 .. "\\plugins\\CoopNative.flowhold")
 function flowHoldSet(on)
@@ -5766,6 +6078,73 @@ function flowGuestNetTick(now)
     elseif now - sh.at > 25 then pcall(flowGuestEnd, "25 s after its start") end
 end
 flowPosLast, flowPosAt, flowLineAt = nil, 0, -1000
+-- (11-29 21:40) guest -> host strings over the numbers channel (fsToHost = Server_AddExp, numbers only): kind 40 head (type * 65536 +
+-- length), kind 41 piece (place * 65536 + 2 bytes), kind 42 tail (checksum). Every piece carries its place, so a lost, doubled or
+-- reordered message cannot spoil a string: the host puts it together only when every piece is there and the checksum matches, and
+-- drops it otherwise (a new head after 6 s starts over). Each string goes twice, 24 messages per tick (200 ms).
+-- Types: 1 = a story scene path under /Game/Cinematics/Scenario/ without its ".<name>_C" end (both put back by the host), 2 = a full path.
+FS_STR_SCEN = "/Game/Cinematics/Scenario/"
+fsStrOut, fsStrIn = {}, nil
+function fsStrChecksum(str) local c = 0; for i = 1, #str do c = (c * 31 + str:byte(i)) % 16777213 end; return c end
+function fsStrSend(typ, str)
+    if #str == 0 or #str > 510 then return 0 end
+    local msgs = { { 40, typ * 65536 + #str } }
+    for i = 1, #str, 2 do msgs[#msgs + 1] = { 41, ((i - 1) // 2) * 65536 + str:byte(i) * 256 + (str:byte(i + 1) or 0) } end
+    msgs[#msgs + 1] = { 42, fsStrChecksum(str) }
+    for _ = 1, 2 do for _, m in ipairs(msgs) do fsStrOut[#fsStrOut + 1] = m end end
+    return #msgs
+end
+function fsStrSendPath(path)
+    local pkg, obj = path:match("^(.-)%.([^%.]+)$")
+    local last = pkg and pkg:match("([^/]+)$")
+    if pkg and pkg:sub(1, #FS_STR_SCEN) == FS_STR_SCEN and obj == last .. "_C" then return fsStrSend(1, pkg:sub(#FS_STR_SCEN + 1)) end
+    return fsStrSend(2, path)
+end
+function fsStrOutTick()
+    local n = 0
+    while #fsStrOut > 0 and n < 24 do
+        local m = table.remove(fsStrOut, 1)
+        pcall(fsToHost, m[1], m[2]); n = n + 1
+    end
+end
+function fsStrInMsg(kind, data)
+    local now = os.clock()
+    if kind == 40 then
+        local typ, len = data // 65536, data % 65536
+        local e = fsStrIn
+        if e and e.typ == typ and e.len == len and now - e.at < 6 then return end   -- the second copy of the same string
+        fsStrIn = { typ = typ, len = len, parts = {}, at = now }
+        return
+    end
+    local e = fsStrIn
+    if not e or e.done then return end
+    if kind == 41 then
+        local b = data % 65536
+        e.parts[data // 65536] = string.char(b // 256) .. (b % 256 > 0 and string.char(b % 256) or "")
+    elseif kind == 42 then e.sum = data end
+    if not e.sum then return end
+    local t = {}
+    for i = 0, (e.len + 1) // 2 - 1 do
+        if not e.parts[i] then return end
+        t[#t + 1] = e.parts[i]
+    end
+    local str = table.concat(t):sub(1, e.len)
+    if fsStrChecksum(str) ~= e.sum then log("string from the guest: checksum differs -> waiting for its second copy"); e.parts, e.sum = {}, nil; return end
+    e.done = true
+    pcall(fsStrReceived, e.typ, str)
+end
+function fsStrReceived(typ, str)
+    local path = str
+    if typ == 1 then
+        local last = str:match("([^/]+)$") or str
+        path = FS_STR_SCEN .. str .. "." .. last .. "_C"
+    end
+    if typ == 1 or typ == 2 then
+        if not iniHas("story_scene_share_guest=1") then log("story scene: the guest sent " .. path .. " (story_scene_share_guest off here)"); return end
+        flowHostQueue[#flowHostQueue + 1] = { path = path, at = os.clock() }
+        log("story scene: the guest's conversation started " .. (path:match("%.([^%.]+)$") or path) .. " (numbers channel)")
+    end
+end
 function flowReadOwn()
     local fp = WIN64 .. "\\plugins\\CoopNative.flowexec"
     local f = io.open(fp, "r")
@@ -5774,8 +6153,9 @@ function flowReadOwn()
     f:close(); os.remove(fp)
     local out = {}
     for line in txt:gmatch("[^\r\n]+") do
-        local r, path = line:match("^%d+ (%d+) (.+)$")
-        if path then out[#out + 1] = { ok = r == "1", path = path, cls = path:match("%.([^%.]+)$") or path } end
+        local r, tk, path = line:match("^%d+ (%d+) t(%-?%d+) (.+)$")
+        if not path then r, path = line:match("^%d+ (%d+) (.+)$") end
+        if path then out[#out + 1] = { ok = r == "1", path = path, cls = path:match("%.([^%.]+)$") or path, talk = tonumber(tk) } end
     end
     return out
 end
@@ -5784,10 +6164,16 @@ function flowShareTick()
     local now = os.clock()
     if now - flowAt < 0.2 then return end
     flowAt = now
+    if #fsStrOut > 0 then pcall(fsStrOutTick) end
     local own = flowReadOwn()
     local host = grRoleNow() == 3
     for _, e in ipairs(own) do
         flowOwn[e.cls], flowLastAt = now, now
+        if host and e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") and iniHas("story_scene_gate=warn") and e.talk and e.talk >= 0 and e.talk <= 4000
+            and sgGuestHoldN > 0 and now - sgGuestHoldAt < 20 then
+            log("story gate: our conversation started " .. e.cls .. " while the guest has " .. sgGuestHoldN .. " conversation(s) still to hear (warn)")
+            pcall(hudNotice, "Your partner hasn't caught up to this point yet", 6)
+        end
         if host and e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") then
             pcall(fsToGuests, "CoopFlow:" .. e.path)
             if #(fsGuests() or {}) > 0 then flowHoldSet(true) end
@@ -5795,13 +6181,14 @@ function flowShareTick()
         elseif not host then
             log("story scene: our game started " .. e.cls .. " itself (" .. (e.ok and "ok" or "refused") .. ")")
             local fromShare = (flowOursAt[e.cls] and now - flowOursAt[e.cls] < 5) or (flowHostSeenAt[e.cls] and now - flowHostSeenAt[e.cls] < 5)
-            -- (11-29 15:28: the first channel, ServerSetSyncedSymbols with our marker, crashed the host) off until it has a safe channel
             if iniHas("story_scene_share_guest=1") and e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") and not fromShare and not coopLoading then
-                local pawn = try(function() return localPC().Pawn end)
-                local comp = valid(pawn) and try(function() return pawn.ScenarioPlayer end) or nil
-                local sent = valid(comp) and pcall(function() comp:ServerSetSyncedSymbols({ "CoopFlowGuest", e.path }) end)
-                flowShared = { cls = e.cls, at = now, prep = false, done = false }
-                log("story scene: " .. e.cls .. " started by our own conversation -> sent to the host (" .. tostring(sent) .. ")")
+                if e.talk and e.talk >= 0 and e.talk <= 4000 then
+                    local n = fsStrSendPath(e.path)
+                    flowShared = { cls = e.cls, at = now, prep = false, done = false }
+                    log(string.format("story scene: %s started by our own conversation (our press %.1f s before) -> sent to the host (%d messages, twice)", e.cls, e.talk / 1000, n))
+                else
+                    log("story scene: " .. e.cls .. " not started by our own conversation (" .. (e.talk and e.talk >= 0 and string.format("last press %.1f s before", e.talk / 1000) or "no press") .. ") -> not sent")
+                end
             end
         end
     end
@@ -6419,6 +6806,7 @@ local function groupTeleport()
     pcall(hbPhaseTick)
     pcall(memIntroTick)
     pcall(introHostTick)
+    if introPending then pcall(introPendingTick) end
     pcall(introGuestTick)
     pcall(autoBossTick)
     pcall(cutsceneHideTick)
@@ -7007,12 +7395,17 @@ pcall(function()
         local inm, inp, inb = nil, nil, nil
         if text then inm, inp, inb = text:match("^CoopIntro:([^:]+):([%d%.]+):?(.*)$") end
         if inm and iniHas("memory_intro_guest=1") then pcall(introGuestStart, inm, tonumber(inp), inb) end
+        local tps, tpn = nil, nil
+        local tpt = nil
+        if text then tps, tpn, tpt = text:match("^CoopTalkPt:([^:]+):([^:]*):?(.*)$") end
+        if tps then pcall(sgGuestHold, tps, tpn, tpt) end
         local imv = text and text:match("^CoopIntroMesh:(.+)$")
         if imv and iniHas("memory_intro_guest=1") then pcall(introMeshFromHost, imv) end
         local flowPath = text and text:match("^CoopFlow:(.+)$")
         if flowPath and iniHas("story_scene_share=1") then
             flowQueue[#flowQueue + 1] = { path = flowPath, at = os.clock() }
             flowHostSeenAt[flowPath:match("%.([^%.]+)$") or flowPath] = os.clock()
+            if #sgHolds > 0 then sgSceneRel = { cls = flowPath:match("%.([^%.]+)$") or flowPath, at = os.clock() } end
             log("story scene: the host started " .. (flowPath:match("%.([^%.]+)$") or flowPath))
         end
         local busy = text and text:match("^CoopBusy:(%d)$")
@@ -7036,16 +7429,6 @@ pcall(function()
         local v = try(function() return b:get() end)
         if v ~= nil then tpfReady[v and "host" or "guest"] = true end
         if iniHas("story_scene_share=1") then log("handshake: MulticastSetReadyToPlay(" .. tostring(v) .. ") on " .. tostring(try(function() return name(ctx:get()) end))) end
-    end)
-    RegisterHook("/Script/Extensions.ScenarioPlayerComponent:ServerSetSyncedSymbols", function(ctx, arr)
-        if not iniHas("story_scene_share_guest=1") then return end
-        local list = {}
-        local v = try(function() return arr:get() end)
-        if v then pcall(function() v:ForEach(function(_, e) list[#list + 1] = try(function() return e:get():ToString() end) or "" end) end) end
-        if list[1] == "CoopFlowGuest" and list[2] and list[2] ~= "" then
-            flowHostQueue[#flowHostQueue + 1] = { path = list[2], at = os.clock() }
-            log("story scene: the guest's conversation started " .. (list[2]:match("%.([^%.]+)$") or list[2]))
-        end
     end)
     RegisterHook("/Script/Extensions.ScenarioPlayerComponent:ServerSetReadyToPlay", function(ctx, b)
         if iniHas("story_scene_share=1") then
@@ -8441,7 +8824,8 @@ function fsKitNumber()
     if not f then return 0 end
     local s = f:read("*a") or ""
     f:close()
-    return tonumber(s:match("update%-(%d+)")) or 0
+    -- (11-29) the kit number: "update-<n>" (old kits) or "v0.<n>" (from v0.258 on: 0.<kits so far>; the first number is for releases)
+    return tonumber(s:match("update%-(%d+)") or s:match("v%d+%.(%d+)")) or 0
 end
 function fsClassOf(i)
     local p = FS_ANIMS[i]
@@ -8643,6 +9027,11 @@ function fsHostIn()
                     arrGuest = { s = gst, k = gk, at = os.clock(), readyAt = gst == 2 and os.clock() or nil }
                     if prev ~= gst then log("arrival gate: the guest's PC is " .. arrStateText(gst) .. (gk == 2 and " (memory)" or "")) end
                 end
+            elseif kind == 43 then
+                if data ~= sgGuestHoldN then log("story gate: the guest reports " .. data .. " conversation(s) still to hear") end
+                sgGuestHoldN, sgGuestHoldAt = data, os.clock()
+            elseif kind == 40 or kind == 41 or kind == 42 then
+                pcall(fsStrInMsg, kind, data)
             elseif kind == 31 then
                 grReadyAt = os.clock()
                 log("guest restore: the guest's PC reports its levels loaded")
