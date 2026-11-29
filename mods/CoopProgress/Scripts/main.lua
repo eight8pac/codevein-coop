@@ -575,11 +575,24 @@ end)
 -- himself (plugins\CoopProgress.hold exists), the host's flags and position are collected here instead of set, and applied in the order
 -- they came once the file is gone (the position last, as the newest one; it implies the earlier main story points).
 local heldQueue, heldLogged = {}, {}
-local function gateHeld()
+-- (11-29 23:35) the hold file names each held story point and whether it is a main point ("<symbol>\t<npc>\tmain|flag"): a flag waits
+-- only while that flag is held, the position only while a main point is held; everything else goes through as before
+local function gateRead()
     local f = io.open(PLUGINS .. "CoopProgress.hold", "r")
-    if not f then return false end
+    if not f then return nil end
     local s = f:read("*a") or ""; f:close()
-    return s:find("%S") ~= nil
+    local held, main = {}, false
+    for line in s:gmatch("[^\r\n]+") do
+        local sym, kind = line:match("^([^\t]+)\t[^\t]*\t?(%a*)")
+        if sym then held[sym] = true; if kind ~= "flag" then main = true end end
+    end
+    return next(held) and { held = held, main = main } or nil
+end
+local function gateHeld(kind, sym)
+    local g = gateRead()
+    if not g then return false end
+    if kind == "pos" then return g.main end
+    return g.held[sym] == true
 end
 local function gateQueue(kind, sym)
     if kind == "pos" then
@@ -592,15 +605,16 @@ local function gateQueue(kind, sym)
     if not heldLogged[key] then heldLogged[key] = true; journal("GUEST", "held while the guest hears the host's conversation first: " .. key) end
 end
 local function gateApply()
-    if #heldQueue == 0 or gateHeld() then return end
-    local q = heldQueue
-    heldQueue, heldLogged = {}, {}
-    local pos
-    for _, e in ipairs(q) do
-        if e.kind == "flag" then pcall(setFlag, e.sym) else pos = e.sym end
+    if #heldQueue == 0 then return end
+    local keep, done, pos = {}, 0, nil
+    for _, e in ipairs(heldQueue) do
+        if gateHeld(e.kind, e.sym) then keep[#keep + 1] = e
+        elseif e.kind == "flag" then pcall(setFlag, e.sym); done = done + 1; heldLogged["flag:" .. e.sym] = nil
+        else pos = e.sym; done = done + 1; heldLogged["pos:" .. e.sym] = nil end
     end
+    heldQueue = keep
     if pos then pcall(moveProgress, pos) end
-    journal("GUEST", "released: " .. #q .. " held story change(s) applied (position " .. tostring(pos) .. ")")
+    if done > 0 then journal("GUEST", "released: " .. done .. " held story change(s) applied (position " .. tostring(pos) .. "), " .. #keep .. " still held") end
 end
 -- the guest asks with ServerSetSyncedSymbols, the host answers everyone with MulticastSetSyncedSymbols (symbols, results).
 -- (11-06: ServerSetSyncedSymbols and the two FlowDiagram ones were logging only and are called from conversation scripts: see the freeze note above)
@@ -631,7 +645,7 @@ for _, fn in ipairs({"ScenarioPlayerComponent:MulticastSetSyncedSymbols",
         if fn:find("MulticastSetSyncedSymbols", 1, true) and parts[1] and parts[1]:find("^%[" .. FLAG_MARKER:gsub("%.", "%%.") .. ",")
            and isGuestSide() and cfg.guest_progress == "1" then
             local fl = parts[1]:match("^%[[^,]+,([^%]]+)%]")
-            if fl and iniHas("story_mode=host") and gateHeld() then gateQueue("flag", fl); fl = nil end
+            if fl and iniHas("story_mode=host") and gateHeld("flag", fl) then gateQueue("flag", fl); fl = nil end
             if fl then
                 local ok, err = pcall(setFlag, fl)
                 if not ok then journal("GUEST", "host flag error: " .. tostring(err):sub(1, 120)) end
@@ -641,7 +655,7 @@ for _, fn in ipairs({"ScenarioPlayerComponent:MulticastSetSyncedSymbols",
         if fn:find("MulticastSetSyncedSymbols", 1, true) and parts[1] and parts[1]:find("^%[" .. MARKER:gsub("%.", "%%.") .. ",")
            and isGuestSide() and cfg.guest_progress == "1" then
             local sym = parts[1]:match("^%[[^,]+,([^,%]]+)")
-            if sym and iniHas("story_mode=host") and gateHeld() then gateQueue("pos", sym); sym = nil end
+            if sym and iniHas("story_mode=host") and gateHeld("pos", sym) then gateQueue("pos", sym); sym = nil end
             if sym then
                 local ok, err = pcall(moveProgress, sym)
                 if not ok then journal("GUEST", "host position error: " .. tostring(err):sub(1, 120)) end

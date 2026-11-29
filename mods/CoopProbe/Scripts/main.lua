@@ -3865,6 +3865,16 @@ end
 -- the multiplayer indicator's line (where "Sending a distress signal..." shows): our text for a few seconds, then what was there before
 hudNoticeState = nil
 function hudNotice(msg, secs)
+    -- (11-29 23:35, owner: "the message on the top left still doesnt appear and never did") the indicator line below was set and "shown"
+    -- but held "Sending a distress signal..." while he was joined: not on screen once a session runs. The game's own top-left line is
+    -- the active user message ("... has come to your aid"): UIHelper:ShowActiveUserMessage(WorldContext, Message, Duration)
+    local uih = StaticFindObject("/Script/Extensions.Default__UIHelper")
+    local pc = localPC()
+    if valid(uih) and valid(pc) then
+        local ok, e = pcall(function() uih:ShowActiveUserMessage(pc, FText(msg), secs or 6) end)
+        log("story notice: '" .. msg .. "' as the game's active user message (top left) " .. (ok and "ok" or ("ERROR " .. tostring(e):sub(1, 100))))
+        if ok then return true end
+    end
     local pick
     for _, w in ipairs(FindAllOf("WDT_MultiplayIndicator_C") or {}) do
         if valid(w) and not name(w):find("Default__", 1, true) and valid(try(function() return w.NetworkStateText end)) then
@@ -3923,7 +3933,7 @@ function sgWriteHold()
     if #sgHolds == 0 then os.remove(p); return end
     local f = io.open(p, "w")
     if not f then log("story gate: hold file not writable -> nothing held"); return end
-    for _, h in ipairs(sgHolds) do f:write(h.sym .. "\t" .. h.npc .. "\n") end
+    for _, h in ipairs(sgHolds) do f:write(h.sym .. "\t" .. h.npc .. "\t" .. (h.idx and "main" or "flag") .. "\n") end
     f:close()
 end
 function sgRelease(why)
@@ -3934,6 +3944,19 @@ function sgRelease(why)
     sgWriteHold()
     log("story gate: caught up with the host (" .. why .. "): " .. table.concat(list, ", "))
     pcall(hudNotice, "Caught up with the host's story", 5)
+end
+-- (11-29 23:35, owner: "for Io, pressing accept seemed to have skipped it instead of kept it") 23:26:07 yes on Io's box (held), 23:26:36
+-- no on the next box (Louis normal23): sgRelease let EVERYTHING go, Io's e02150 too. A "no" now releases only its own conversation.
+function sgReleaseGroup(group, why)
+    local keep, gone = {}, {}
+    for _, h in ipairs(sgHolds) do
+        if (h.talk or h.sym) == group then gone[#gone + 1] = h.sym .. " (" .. sgNpc(h.npc) .. ")" else keep[#keep + 1] = h end
+    end
+    if #gone == 0 then return end
+    if #keep == 0 then sgRelease(why); return end
+    sgHolds = keep
+    sgWriteHold()
+    log("story gate: " .. why .. ": " .. table.concat(gone, ", ") .. " released; still held: " .. #keep)
 end
 function sgFlagLines(txt)
     local now = os.clock()
@@ -4002,10 +4025,11 @@ function sgGuestHold(sym, npc, talk)
     if sameTalk then return end   -- the same conversation's other flags: one question per conversation
     if sgSkip then sgRelease("we chose to catch up"); return end
     if voteDialog then log("story gate: another question is open -> held without asking (the reminder follows)"); return end
+    local group = talk or sym
     pcall(voteOpenDialog, "The host had a story conversation you haven't heard yet (" .. sgNpc(npc) .. "). Hear it yourself?", function(yes)
         if yes == false then
-            log("story gate: we chose to catch up now")
-            sgRelease("we chose to catch up")
+            log("story gate: we chose to catch up now with " .. group)
+            sgReleaseGroup(group, "we chose to catch up (" .. sgNpc(npc) .. ")")
         else
             log("story gate: we hear it ourselves" .. (yes == nil and " (no answer)" or ""))
             sgRemindAt = os.clock()
