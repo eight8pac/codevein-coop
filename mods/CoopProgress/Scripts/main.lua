@@ -692,9 +692,35 @@ local function coopEngineReady()
     if f then f:close(); coopReady = true elseif os.time() - coopReadyStart > 120 then coopReady = true end
     return coopReady
 end
-LoopAsync(DIFF_S * 1000, function()
-    if not coopEngineReady() then return false end
-    ExecuteInGameThread(function()
+-- (11-29 20:55) UE4SS v3.0.1-1181 runs a LoopAsync callback on its own thread WITHOUT its Lua lock (LuaMod::process_delayed_actions:
+-- the lock only guards the queue, then async_lua()->call_function), in a lua_newthread of the same Lua state the game-thread hooks use
+-- (lua_unreal_script_function_hook_pre takes no lock either): two OS threads in one Lua state, same heap and GC. Guest crashes with the
+-- matching UE4SS.pdb: 20:06 +0xC77370 getgeneric <- luaH_next <- luaL_traceback on a table node holding our string "grDone"; 20:41
+-- +0xC692ED lua_getiuservalue <- FString:ToString in our ClientMessage hook; the 11-07 piano crash came with a 50 ms LoopAsync too.
+-- lua_game_thread_loop=1 (CoopNative.ini): the loop runs on the game thread only (LoopInGameThreadWithDelay, re-armed by UE4SS);
+-- no Lua runs on the async thread at all. Without it: the old LoopAsync + ExecuteInGameThread.
+function coopLoopGT(ms, body)
+    local f = io.open(PLUGINS .. "CoopNative.ini", "r")
+    local s = f and f:read("*a") or ""
+    if f then f:close() end
+    if s:find("lua_game_thread_loop=1", 1, true) and LoopInGameThreadWithDelay then
+        local errs = 0
+        LoopInGameThreadWithDelay(ms, function()
+            if not coopEngineReady() then return end
+            local ok, e = pcall(body)
+            if not ok then errs = errs + 1; if errs <= 5 then print("[coop loop] error: " .. tostring(e):sub(1, 200) .. "\n") end end
+        end)
+        print("[coop loop] " .. ms .. " ms loop on the game thread (lua_game_thread_loop=1)\n")
+        return true
+    end
+    LoopAsync(ms, function()
+        if not coopEngineReady() then return false end
+        ExecuteInGameThread(body)
+        return false
+    end)
+    return false
+end
+coopLoopGT(DIFF_S * 1000, function()
         if backupDone == nil and isGuestSide() and (cfg.guest_progress == "1" or cfg.guest_rewards == "1") and localPawn() then
             local t0 = os.clock()
             pcall(ensureBackup)
@@ -713,8 +739,6 @@ LoopAsync(DIFF_S * 1000, function()
             ok, err = pcall(publishPosition)
             if not ok then log("publish error: " .. tostring(err):sub(1, 120)) end
         end
-    end)
-    return false
 end)
 
 log("loaded from " .. MOD_DIR .. " | hooks: " .. table.concat(hooked, ", "))

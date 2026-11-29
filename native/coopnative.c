@@ -3900,6 +3900,48 @@ static void detour_rnotify(void *comp, uint8_t own) {
     if (InterlockedIncrement(&g_ready_logs) <= 400) logf_("HANDSHAKE ready sent through the scenario player component 0x%llX: %s", (unsigned long long)(uintptr_t)comp, own ? "own" : "partner");
     g_orig_rnotify(comp, own);
 }
+// (11-29 20:10, float rec, asi 375c1d77: on the guest's PC the host's character's base mesh offset Z (ACharacter::BaseTranslationOffset,
+// +0x464, Z +0x46C) went from -78 to about 0 whenever the host walked, so the network smoothing drew its mesh 78 too high; set back
+// by the intro restore, up again within 0.4 s) study, float_rec=1: the game's two writers of that Z (exe scan of float stores to +0x46C):
+// 0x14046E8F0 (body 0x145DD9670): Z = Mesh (+0x3E8) RelativeLocation.Z (+0x16C) when they differ, if the mesh is valid; one caller
+// 0x1467C4E41 (after an IsA check on the character); 0x1404693A0 (body 0x145DCEED0): Z = this->vfunc[0x2B0](), virtual (4 vtables).
+// Logged only when the value changes: the character, before -> after, the mesh's relative Z, exe addresses on the stack.
+typedef void (*btoz_fn)(void *ch);
+static btoz_fn g_orig_bto_mesh, g_orig_bto_virt;
+static volatile LONG g_bto_logs;
+static void bto_note(const char *which, uintptr_t c, float before, void **retp) {
+    if (!readable(c + 0x3E8, 0x90)) return;
+    float after = *(volatile float *)(c + 0x46C);
+    // (20:33 second run: the game's copy runs every frame while a character walks, +-2 jitter: 400 lines in 9 s) jumps of 5+ only
+    if (fabsf(after - before) < 5.0f) return;
+    char nm[96]; ac_name(c, nm, sizeof nm);
+    // (20:30 first run: the virtual also runs on enemy anim instances, where +0x46C is another field: 200 lines in 15 s) players only
+    if (strncmp(nm, "BP_Player", 9) != 0) return;
+    if (InterlockedIncrement(&g_bto_logs) > 400) return;
+    uintptr_t m = *(uintptr_t *)(c + 0x3E8);
+    float mz = (m && readable(m + 0x16C, 4)) ? *(volatile float *)(m + 0x16C) : -99999.0f;
+    char st[160]; int sl = 0, k = 0;
+    st[0] = 0;
+    for (int i = 0; i < 64 && k < 6; i++) {
+        uintptr_t v = (uintptr_t)retp[i];
+        if (v >= 0x140001000ULL && v < 0x156179000ULL) { sl += snprintf(st + sl, sizeof st - sl, " %llX", (unsigned long long)v); k++; if (sl >= (int)sizeof st - 20) break; }
+    }
+    logf_("FLOAT base Z of %s 0x%llX: %.1f -> %.1f (mesh relative Z %.1f) by %s; stack%s", nm, (unsigned long long)c, before, after, mz, which, st);
+}
+static void detour_bto_mesh(void *ch) {
+    uintptr_t c = (uintptr_t)ch;
+    float before = readable(c + 0x46C, 4) ? *(volatile float *)(c + 0x46C) : 0.0f;
+    void *here = 0;
+    g_orig_bto_mesh(ch);
+    bto_note("the mesh copy 0x14046E8F0", c, before, (void **)&here);
+}
+static void detour_bto_virt(void *ch) {
+    uintptr_t c = (uintptr_t)ch;
+    float before = readable(c + 0x46C, 4) ? *(volatile float *)(c + 0x46C) : 0.0f;
+    void *here = 0;
+    g_orig_bto_virt(ch);
+    bto_note("the virtual 0x1404693A0", c, before, (void **)&here);
+}
 static void arr_wait_update(int kind, void *self, void *resp, dtupd_fn orig) {
     uintptr_t r = (uintptr_t)resp;
     if (!g_arr_on || !g_coop_on || !r || !readable(r + 0x68, 0x10)) { orig(self, resp); return; }
@@ -6054,6 +6096,9 @@ static DWORD WINAPI worker(LPVOID unused) {
       install("ModelsReady", ADDR_MODELS_READY, "\x48\x89\x5C\x24\x08\x48\x89\x6C\x24\x10\x48\x89\x74\x24\x18\x57", detour_mready, (void **)&g_orig_mready);
       install("ReadyFlagSet", ADDR_SET_READY, "\xE9\x4B\x3B\x77\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_setready, (void **)&g_orig_setready);
       install("ReadyNotify", ADDR_READY_NOTIFY, "\xE9\x3B\x04\x3B\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_rnotify, (void **)&g_orig_rnotify); } }
+    { char rini[8192]; if (read_small_file("CoopNative.ini", rini, sizeof rini) && strstr(rini, "float_rec=1"))
+    { install("BaseZFromMesh", 0x14046E8F0ULL, "\xE9\x7B\xAD\x96\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_bto_mesh, (void **)&g_orig_bto_mesh);
+      install("BaseZVirtual", 0x1404693A0ULL, "\xE9\x2B\x5B\x96\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_bto_virt, (void **)&g_orig_bto_virt); } }
     install("PolyPrepareWait", ADDR_POLY_WAIT_UPDATE, "\xE9\xCB\x32\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_pw_update, (void **)&g_orig_pw_update);
     install("MemoryResidueWait", ADDR_MEM_WAIT_UPDATE, "\xE9\x4B\x2F\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_mw_update, (void **)&g_orig_mw_update);
     install("InterfaceLookup", ADDR_IFACE_LOOKUP, "\xE9\x1B\xD5\x45\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_ifl, (void **)&g_orig_ifl);

@@ -1775,14 +1775,14 @@ end
 function voteSendAll(msg)
     for _, c in ipairs(voteGuests()) do pcall(function() c:ClientMessage(msg, FName("None"), 0) end) end
 end
-function votePopup(msg)
+function votePopup(msg, secs)
     local fc = FindFirstOf("BP_FieldIndicatorUIComponent_C")
     local uih = StaticFindObject("/Script/Extensions.Default__UIHelper")
     local wc = localPC()
     local ok, e = false, "no UIHelper / world context"
-    if valid(uih) and valid(wc) then ok, e = pcall(function() uih:ShowPopupMessage(wc, FText(msg), 4.0, true) end) end
+    if valid(uih) and valid(wc) then ok, e = pcall(function() uih:ShowPopupMessage(wc, FText(msg), secs or 4.0, true) end) end
     if not ok and valid(fc) then
-        local ok2, e2 = pcall(function() fc:ShowPopupMessage(FText(msg), 4.0, true) end)
+        local ok2, e2 = pcall(function() fc:ShowPopupMessage(FText(msg), secs or 4.0, true) end)
         if ok2 then ok = true else e = tostring(e) .. " / " .. tostring(e2) end
     end
     log("teleport vote: popup '" .. msg .. "' " .. tostring(ok) .. (ok and "" or (" (" .. tostring(e):sub(1, 120) .. ")")))
@@ -3792,7 +3792,24 @@ function busyTick()
             pcall(fsToHost, 30, v)
         end
         if busySent ~= mine then log("blood-code sync: our blood-code scene " .. (mine and "runs -> the other player's next cutscene waits for us" or "has ended -> told the other player")) end
+        if mine then busyEndAt, guestWaitLogged = nil, nil elseif busySent == true then busyEndAt = now end
         busySent = mine
+    end
+    -- (11-29 20:12, owner: "guest still doesnt get the waiting for other players when pressing ok on the blood code prompt") only the
+    -- host's game holds (its closing fade, detour_fw_update v2); his stands after his own prompt until the host's next cutscene. While
+    -- the host's reports (CoopBusy:1, every second) say its prompt is still open, the same message shows here, again every 2 s
+    if not isHost and busyEndAt then
+        local hostOpen = hostBusyV == 1 and now - (hostBusyAt or -1000) < 2.5
+        if hostOpen and now - busyEndAt < 180 then
+            if now - (guestWaitShownAt or -1000) >= 2 then
+                guestWaitShownAt = now
+                votePopup("Waiting for the other player to continue", 2.0)
+                if not guestWaitLogged then guestWaitLogged = true; log("blood-code sync: our prompt is closed, the host's is still open -> 'Waiting for the other player' shown here") end
+            end
+        else
+            if guestWaitLogged then log("blood-code sync: the host's prompt is closed too -> our message ends") end
+            busyEndAt, guestWaitLogged = nil, nil
+        end
     end
     local f = io.open(WIN64 .. "\\plugins\\CoopNative.waiting", "r")
     if f then
@@ -4967,11 +4984,36 @@ function introHostPlaceTick()
         end
     end
 end
+-- (11-29 20:35, owner: "still floating in the memory. rotation is off too"; float rec 20:34: during the intro the host's sequence puts
+-- the host's mesh at relative z 0, yaw 0 (its base stays -78/-90); on the guest's PC our lift kept the base turn -90 -> turned 90
+-- degrees) the host sends its mesh's relative place and turn while its intro plays (0.3 / 1 / 2 s in and on a change of 2+, 12 at
+-- most): his PC uses exactly those for the host's character (CoopIntroMesh:x,y,z,pitch,yaw,roll)
+function introHostMeshTick()
+    if not hostIntroMeshAt or hostIntroMeshN >= 12 then return end
+    local now = os.clock()
+    local age = now - hostIntroMeshAt
+    if age < 0.3 or now - hostIntroMeshSentAt < 0.25 then return end
+    local me = try(function() return localPC().Pawn end)
+    local m = valid(me) and try(function() return me.Mesh end) or nil
+    local rl = valid(m) and try(function() return m.RelativeLocation end) or nil
+    local rr = valid(m) and try(function() return m.RelativeRotation end) or nil
+    if not (rl and rr) then return end
+    local cur = { rl.X, rl.Y, rl.Z, rr.Pitch, rr.Yaw, rr.Roll }
+    local due = hostIntroMeshN == 0 or (hostIntroMeshN == 1 and age >= 1) or (hostIntroMeshN == 2 and age >= 2)
+    if not due and hostIntroMeshLast then
+        for i = 1, 6 do if math.abs(cur[i] - hostIntroMeshLast[i]) >= 2 then due = true; break end end
+    end
+    if not due then return end
+    hostIntroMeshN, hostIntroMeshLast, hostIntroMeshSentAt = hostIntroMeshN + 1, cur, now
+    local msg = string.format("CoopIntroMesh:%.1f,%.1f,%.1f,%.1f,%.1f,%.1f", cur[1], cur[2], cur[3], cur[4], cur[5], cur[6])
+    fsToGuests(msg)
+    if hostIntroMeshN <= 4 then log(string.format("memory intro: our mesh in our intro at %.1f s: place %.1f,%.1f,%.1f turn %.1f,%.1f,%.1f -> sent", age, cur[1], cur[2], cur[3], cur[4], cur[5], cur[6])) end
+end
 function introHostTick()
     if not iniHas("memory_intro_guest=1") or grRoleNow() ~= 3 then return end
     pcall(introHostPlaceTick)
     if hostIntroG then
-        if introHostPlaying() then pcall(introOtherTick, hostIntroG)
+        if introHostPlaying() then pcall(introOtherTick, hostIntroG); pcall(introHostMeshTick)
         else pcall(introOtherEnd); hostIntroG = nil end
     end
     local st, kd = arrRead()
@@ -5018,6 +5060,7 @@ function introHostTick()
                 local pstr = hostIntroPlace and string.format("|%.1f,%.1f,%.1f,%.1f", hostIntroPlace.l.X, hostIntroPlace.l.Y, hostIntroPlace.l.Z, hostIntroPlace.r.Yaw) or ""
                 fsToGuests(string.format("CoopIntro:%s:%.2f:%s%s", n, pos, bstr, pstr))
                 pcall(floatRecArm)
+                hostIntroMeshAt, hostIntroMeshN, hostIntroMeshLast, hostIntroMeshSentAt = os.clock(), 0, nil, -100
                 local A1, B1, C1, D1 = bstr:match("^(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+)")
                 hostIntroG = A1 and { sp = sp, bind = { Guid = { A = tonumber(A1), B = tonumber(B1), C = tonumber(C1), D = tonumber(D1) } } } or nil
                 pcall(function() introLogSlots("our intro", introSlots(sp)) end)
@@ -5194,6 +5237,7 @@ function introOtherTick(g)
                 -- every frame by the network smoothing from the character's base offset) the base offset itself is lifted
                 -- (Character:CacheInitialMeshOffset), checked every tick, and set back when the intro ends
                 if grRoleNow() ~= 3 and valid(m) then
+                    pcall(introIkOff, e, q)
                     local bt = try(function() return q.BaseTranslationOffset end)
                     -- (11-29 14:30, owner: "the host is floating for the guest ... not in the correct rotation axis") the rotation from the
                     -- character's own base (BaseRotationOffset), not from the mesh's smoothed live rotation
@@ -5204,8 +5248,9 @@ function introOtherTick(g)
                         e.rel = { X = bt.X, Y = bt.Y, Z = bt.Z }
                         e.relRot = { Pitch = rr.Pitch, Yaw = rr.Yaw, Roll = rr.Roll }
                         e.lift = { X = bt.X, Y = bt.Y, Z = bt.Z + hh }
-                        local okc = pcall(function() q:CacheInitialMeshOffset(e.lift, e.relRot) end)
-                        local okl = pcall(function() m:K2_SetRelativeLocation(e.lift, false, {}, true) end)
+                        if introHostMesh then e.lift, e.liftRot = introHostMesh.l, introHostMesh.r end
+                        local okc = pcall(function() q:CacheInitialMeshOffset(e.lift, e.liftRot or e.relRot) end)
+                        local okl = pcall(function() m:K2_SetRelativeLocationAndRotation(e.lift, e.liftRot or e.relRot, false, {}, true) end)
                         log(string.format("memory intro: the host's %s mesh base lifted by %.0f for the intro (base %s, mesh %s)", name(q), hh, okc and "ok" or "ERROR", okl and "ok" or "ERROR"))
                     end
                 end
@@ -5215,8 +5260,8 @@ function introOtherTick(g)
                 if e.lift then
                     local rl = try(function() return m.RelativeLocation end)
                     if rl and rl.Z < e.lift.Z - 5 then
-                        pcall(function() q:CacheInitialMeshOffset(e.lift, e.relRot) end)
-                        pcall(function() m:K2_SetRelativeLocation(e.lift, false, {}, true) end)
+                        pcall(function() q:CacheInitialMeshOffset(e.lift, e.liftRot or e.relRot) end)
+                        pcall(function() m:K2_SetRelativeLocationAndRotation(e.lift, e.liftRot or e.relRot, false, {}, true) end)
                         e.relift = (e.relift or 0) + 1
                         if e.relift <= 3 then log(string.format("memory intro: the host's mesh was down again (z %.0f) -> lifted again", rl.Z)) end
                     end
@@ -5231,6 +5276,108 @@ function introOtherTick(g)
             end
         end
     end
+end
+function introMeshFromHost(v)
+    local x, y, z, p, yw, r = v:match("^(%-?[%d%.]+),(%-?[%d%.]+),(%-?[%d%.]+),(%-?[%d%.]+),(%-?[%d%.]+),(%-?[%d%.]+)$")
+    if not x then return end
+    local L = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) }
+    local R = { Pitch = tonumber(p), Yaw = tonumber(yw), Roll = tonumber(r) }
+    introHostMesh = { l = L, r = R }
+    local n = 0
+    for _, e in pairs(introOtherDone) do
+        if e.lift and valid(e.q) then
+            e.lift, e.liftRot = L, R
+            local okc = pcall(function() e.q:CacheInitialMeshOffset(L, R) end)
+            local okl = pcall(function() e.q.Mesh:K2_SetRelativeLocationAndRotation(L, R, false, {}, true) end)
+            n = n + 1
+            introMeshLines = (introMeshLines or 0) + 1
+            if introMeshLines <= 6 then log(string.format("memory intro: the host's mesh in its intro: place %.1f,%.1f,%.1f turn %.1f,%.1f,%.1f -> set on %s (base %s, mesh %s)",
+                L.X, L.Y, L.Z, R.Pitch, R.Yaw, R.Roll, name(e.q), okc and "ok" or "ERROR", okl and "ok" or "ERROR")) end
+        end
+    end
+    if n == 0 then log("memory intro: the host's mesh values came, no lifted host character here (yet)") end
+end
+-- (11-29 21:15, owner: "he did the float thing again"; study hook 21:10:32: base -78 -> 2.0 by the game's copy with the mesh already
+-- at +2.0, our FIRST lift (the host's values had replaced it 0.4 s later), then 1.8, 1.5 while the host walks) the writer chain:
+-- 0x14689139B.. (IkHelperComponent capsule shrink: offset +0x138 clamped by CapsuleShrinkSetting.LimitLength +0x180, InterpThreshold
+-- +0x194; bIsEffectiveShrink +0x1A4) -> 0x140653BC0 (body 0x1467C4AA0): every registered component (+0x118) gets relative Z =
+-- its stored ORIGINAL Z (+0x128) - offset -> 0x14046E8F0 copies the mesh's Z into the base. The IK helper stored the lifted mesh as
+-- its original; our restore set mesh and base, not its own copy, so it put the lift back whenever the host moved.
+-- memory_intro_ik_off=1: the game's own switch (IkHelperComponent:SetAllIkHelperEffective) turns the host's IK helper off before our
+-- lift and back on with its own settings after the restore.
+function introIkOff(e, q)
+    if not iniHas("memory_intro_ik_off=1") then return end
+    local d = StaticFindObject("/Script/Extensions.Default__IkHelperComponent")
+    if not valid(d) then log("memory intro: no IkHelperComponent default object -> IK left alone"); return end
+    local ik = try(function() return d:GetIkHelperComponent(q.Mesh) end)
+    if not valid(ik) then log("memory intro: the host's " .. name(q) .. " has no foot IK helper -> left alone"); return end
+    e.ikShrink = try(function() return ik.bIsEffectiveShrink end)
+    e.ikChain = try(function() return ik.bIsEffectiveChain end)
+    if type(e.ikShrink) ~= "boolean" or type(e.ikChain) ~= "boolean" then log("memory intro: the host's foot IK helper state unreadable -> left alone"); return end
+    local ok, err = pcall(function() d:SetAllIkHelperEffective(q, false, false) end)
+    e.ikOff = ok
+    log(string.format("memory intro: the host's %s foot IK helper %s (shrink %s, chain %s) -> off for the intro (%s)", name(q), name(ik),
+        tostring(e.ikShrink), tostring(e.ikChain), ok and "ok" or tostring(err):sub(1, 80)))
+end
+function introIkBack(e)
+    if not e.ikOff then return end
+    e.ikOff = nil
+    local d = StaticFindObject("/Script/Extensions.Default__IkHelperComponent")
+    local ok, err = pcall(function() d:SetAllIkHelperEffective(e.q, e.ikShrink, e.ikChain) end)
+    local bt = try(function() return e.q.BaseTranslationOffset end)
+    log(string.format("memory intro: the host's foot IK helper back on (shrink %s, chain %s) %s; base z %s", tostring(e.ikShrink), tostring(e.ikChain),
+        ok and "ok" or tostring(err):sub(1, 80), bt and string.format("%.1f", bt.Z) or "?"))
+end
+-- (11-29 21:15, owner: "it would be kind of cool if for the guest, the camera at that part is hosted at their character instead of the
+-- host. just do an experimental version of that") memory_intro_own_camera=1 (guest): the intro's camera is keyed in world space
+-- around the lead place (the host's spot). A transform track sets its object's RELATIVE transform, so each camera the intro shows here is
+-- attached (keep relative) to the level sequence actor, and that actor is moved to (our character - the host's character) in X/Y with no
+-- turn: the whole camera path is shifted to frame our character. A later camera cut is attached on the next tick (200 ms). Undone at the end.
+function introOwnCamTick(g)
+    if not iniHas("memory_intro_own_camera=1") or g.camOff == false then return end
+    if os.clock() - g.at < 0.3 then return end
+    local pc = localPC()
+    local cam = valid(pc) and try(function() return pc:GetViewTarget() end) or nil
+    if not valid(cam) or not valid(g.a) then return end
+    local me = try(function() return pc.Pawn end)
+    local ca = try(function() return cam:GetAddress() end)
+    if ca == try(function() return me:GetAddress() end) then return end   -- no intro camera (yet)
+    g.cams = g.cams or {}
+    if g.cams[ca] then return end
+    if not g.camOff then
+        local host = introOthers()[1]
+        local ml = valid(me) and try(function() return me:K2_GetActorLocation() end) or nil
+        local hl = valid(host) and try(function() return host:K2_GetActorLocation() end) or nil
+        if not (ml and hl) then g.camOff = false; log("memory intro: own camera: no characters to measure -> off"); return end
+        local dx, dy = ml.X - hl.X, ml.Y - hl.Y
+        if dx * dx + dy * dy < 30 * 30 then g.camOff = false; log(string.format("memory intro: own camera: we stand on the host's spot (%.0f, %.0f) -> nothing to shift", dx, dy)); return end
+        g.camLsaL = try(function() return g.a:K2_GetActorLocation() end)
+        g.camLsaR = try(function() return g.a:K2_GetActorRotation() end)
+        local okm = pcall(function() g.a:K2_SetActorLocationAndRotation({ X = dx, Y = dy, Z = 0 }, { Pitch = 0, Yaw = 0, Roll = 0 }, false, {}, true) end)
+        g.camOff = { X = dx, Y = dy }
+        log(string.format("memory intro: own camera: the intro's camera path shifted by %.0f, %.0f to our character (sequence actor moved %s, was at %s)",
+            dx, dy, okm and "ok" or "ERROR", g.camLsaL and miLoc(g.camLsaL) or "?"))
+    end
+    local parent = try(function() return cam.RootComponent:GetAttachParent() end)
+    if valid(parent) then g.cams[ca] = cam; log("memory intro: own camera: " .. name(cam) .. " is attached to " .. name(parent) .. " already -> left alone"); return end
+    local before = try(function() return cam:K2_GetActorLocation() end)
+    local oka, ea = pcall(function() cam:K2_AttachToActor(g.a, FName("None"), 0, 0, 0, false) end)
+    g.cams[ca] = cam
+    local after = try(function() return cam:K2_GetActorLocation() end)
+    log(string.format("memory intro: own camera: %s attached to the sequence actor (%s): %s -> %s", name(cam), oka and "ok" or tostring(ea):sub(1, 80),
+        before and miLoc(before) or "?", after and miLoc(after) or "?"))
+end
+function introOwnCamEnd(g)
+    if not g.cams then return end
+    local n = 0
+    for _, cam in pairs(g.cams) do
+        if valid(cam) and try(function() return cam.RootComponent:GetAttachParent() end) and valid(g.a) then
+            pcall(function() cam:K2_DetachFromActor(1, 1, 1) end); n = n + 1
+        end
+    end
+    if g.camLsaL and valid(g.a) then pcall(function() g.a:K2_SetActorLocationAndRotation(g.camLsaL, g.camLsaR or { Pitch = 0, Yaw = 0, Roll = 0 }, false, {}, true) end) end
+    log("memory intro: own camera: " .. n .. " camera(s) let go, the sequence actor back in its place")
+    g.cams, g.camLsaL = nil, nil
 end
 function quatToRot(q)
     local x, y, z, w = q.X, q.Y, q.Z, q.W
@@ -5273,12 +5420,17 @@ function introOtherEnd()
     local n = 0
     for k, e in pairs(introOtherDone) do
         if valid(e.q) then
+            -- (11-29 20:35, float rec: after "set back" the base was +1.5..+2.0 again within 0.2 s, the lifted height: the game copies
+            -- the mesh's relative height into the base every frame (0x14046E8F0), and the anim blueprint, set back BEFORE our restore,
+            -- started from the lifted mesh) base and mesh first, then the animation; checked again at +0/+1/+3 s as before
+            if e.rel then introBaseRestore(e, "set back after the intro (before its animation)") end
             pcall(function() e.q.Mesh:Stop() end)
             pcall(function() e.q.Mesh:SetAnimationMode(e.mode or 0) end)
             if e.rel then
-                introBaseRestore(e, "set back after the intro")
+                introBaseRestore(e, "set back after the intro (after its animation)")
                 introBaseCheck[k] = { e = e, step = 0, next = os.clock() + 0.1 }
             end
+            pcall(introIkBack, e)
             n = n + 1
         end
         introOtherDone[k] = nil
@@ -5334,7 +5486,7 @@ function floatRecTick()
             local wl = valid(m) and try(function() return m:K2_GetComponentLocation() end) or nil
             local bo = try(function() return q.BaseTranslationOffset end)
             local line = string.format("cap z %s yaw %s mode %s | floor %s z %s | base off %s | mesh rel z %s yaw %s, world z %s",
-                tostring(r5(l and l.Z)), tostring(r5(rt and rt.Yaw)), tostring(mode), bn, tostring(r5(bl and bl.Z)), tostring(r5(bo and bo.Z)),
+                tostring(r5(l and l.Z)), tostring(r5(rt and rt.Yaw)), tostring(mode), bn, tostring(r5(bl and bl.Z)), bo and string.format("%.1f", bo.Z) or "nil",
                 tostring(r5(rl and rl.Z)), tostring(r5(rr and rr.Yaw)), tostring(r5(wl and wl.Z)))
             local k = name(q)
             if floatRecLast[k] ~= line then
@@ -5345,6 +5497,7 @@ function floatRecTick()
     end
 end
 function introGuestStart(n, pos, bind)
+    introHostMesh, introMeshLines = nil, 0
     pcall(floatRecArm)
     local got
     for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do if valid(a) and name(a) == n then got = a; break end end
@@ -5400,6 +5553,7 @@ function introGuestTick()
         -- (step 2) the host's character stays hidden here (its hidden flag comes from the host's PC and is set back there);
         -- with memory_intro_together it is shown and plays the intro's animation instead
         if iniHas("memory_intro_together=1") then pcall(introOtherTick, g) end
+        pcall(introOwnCamTick, g)
         for _, q in ipairs(iniHas("memory_intro_together=1") and {} or introOthers()) do
             if not try(function() return q.bHidden end) then
                 pcall(function() q:SetActorHiddenInGame(true) end)
@@ -5554,6 +5708,7 @@ function introGuestTick()
         return
     end
     for _, q in ipairs(g.hidden) do if valid(q) then pcall(function() q:SetActorHiddenInGame(false) end) end end
+    pcall(introOwnCamEnd, g)
     pcall(introOtherEnd)
     if valid(g.boundObj) then
         if g.direct then pcall(function() g.boundObj.Mesh:Stop() end) end
@@ -6905,6 +7060,8 @@ pcall(function()
         local inm, inp, inb = nil, nil, nil
         if text then inm, inp, inb = text:match("^CoopIntro:([^:]+):([%d%.]+):?(.*)$") end
         if inm and iniHas("memory_intro_guest=1") then pcall(introGuestStart, inm, tonumber(inp), inb) end
+        local imv = text and text:match("^CoopIntroMesh:(.+)$")
+        if imv and iniHas("memory_intro_guest=1") then pcall(introMeshFromHost, imv) end
         local flowPath = text and text:match("^CoopFlow:(.+)$")
         if flowPath and iniHas("story_scene_share=1") then
             flowQueue[#flowQueue + 1] = { path = flowPath, at = os.clock() }
@@ -6912,7 +7069,7 @@ pcall(function()
             log("story scene: the host started " .. (flowPath:match("%.([^%.]+)$") or flowPath))
         end
         local busy = text and text:match("^CoopBusy:(%d)$")
-        if busy then vmCmd("otherbusy " .. busy) end
+        if busy then vmCmd("otherbusy " .. busy); hostBusyV, hostBusyAt = tonumber(busy), os.clock() end
     end)
 end)
 local function tpfadeSend(ctx, on)
@@ -11405,9 +11562,35 @@ local function coopEngineReady()
     if f then f:close(); coopReady = true elseif os.time() - coopReadyStart > 120 then coopReady = true end
     return coopReady
 end
-LoopAsync(200, function()
-    if not coopEngineReady() then return false end
-    ExecuteInGameThread(function()
+-- (11-29 20:55) UE4SS v3.0.1-1181 runs a LoopAsync callback on its own thread WITHOUT its Lua lock (LuaMod::process_delayed_actions:
+-- the lock only guards the queue, then async_lua()->call_function), in a lua_newthread of the same Lua state the game-thread hooks use
+-- (lua_unreal_script_function_hook_pre takes no lock either): two OS threads in one Lua state, same heap and GC. Guest crashes with the
+-- matching UE4SS.pdb: 20:06 +0xC77370 getgeneric <- luaH_next <- luaL_traceback on a table node holding our string "grDone"; 20:41
+-- +0xC692ED lua_getiuservalue <- FString:ToString in our ClientMessage hook; the 11-07 piano crash came with a 50 ms LoopAsync too.
+-- lua_game_thread_loop=1 (CoopNative.ini): the loop runs on the game thread only (LoopInGameThreadWithDelay, re-armed by UE4SS);
+-- no Lua runs on the async thread at all. Without it: the old LoopAsync + ExecuteInGameThread.
+function coopLoopGT(ms, body)
+    local f = io.open(WIN64 .. "\\plugins\\CoopNative.ini", "r")
+    local s = f and f:read("*a") or ""
+    if f then f:close() end
+    if s:find("lua_game_thread_loop=1", 1, true) and LoopInGameThreadWithDelay then
+        local errs = 0
+        LoopInGameThreadWithDelay(ms, function()
+            if not coopEngineReady() then return end
+            local ok, e = pcall(body)
+            if not ok then errs = errs + 1; if errs <= 5 then print("[coop loop] error: " .. tostring(e):sub(1, 200) .. "\n") end end
+        end)
+        print("[coop loop] " .. ms .. " ms loop on the game thread (lua_game_thread_loop=1)\n")
+        return true
+    end
+    LoopAsync(ms, function()
+        if not coopEngineReady() then return false end
+        ExecuteInGameThread(body)
+        return false
+    end)
+    return false
+end
+coopLoopGT(200, function()
         -- (11-29 stability pass) our world still loading = only what must run now (see the skipped ticks below)
         coopLoading = not (try(worldSettled) or false)
         if coopLoading ~= coopLoadingLogged then
@@ -11482,19 +11665,12 @@ LoopAsync(200, function()
         if not okt and not teleportErr then teleportErr = true; log("group teleport ERROR " .. tostring(et):sub(1, 160)) end
         if not okk and not keepErr then keepErr = true; log("keep dying ERROR " .. tostring(ek):sub(1, 160)) end
         if not okr and not respawnErr then respawnErr = true; log("group respawn ERROR " .. tostring(er):sub(1, 160)) end
-    end)
-    return false
 end)
 
 -- key presses at the piano are short: 50 ms, only while sitting there
 -- (off by default: the only crash at the piano, UE4SS.dll +0x2AE933 on standing up, 17:38, came with this poll; two stand-ups without it were fine)
 if FLAVOR then
-    LoopAsync(50, function()
-        if not coopEngineReady() then return false end
-        if not flavorPianoOn then return false end
-        ExecuteInGameThread(function() pcall(flavorPianoPoll) end)
-        return false
-    end)
+    coopLoopGT(50, function() if flavorPianoOn then pcall(flavorPianoPoll) end end)
 end
 
 -- (piano presses go out from probeCommands, on the game thread; a 50 ms LoopAsync for them crashed the guest on 11-07 21:23)
