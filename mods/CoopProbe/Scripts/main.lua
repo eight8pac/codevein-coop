@@ -5381,6 +5381,25 @@ function introGuestTick()
         valid(g.boundObj) and (", our " .. name(g.boundObj) .. " walks again") or ""))
     giIntro = nil
 end
+-- (11-29 11:30, owner: "'sending a distress signal' is a string in the game ... i don't see why you can't make the message appear from
+-- there") study, hud_trace=1: the multiplayer indicator (WDT_NetworkIndicator > WDT_MultiplayIndicator: MultiplayIcon, NetworkStateText,
+-- WDT_CommonNetworkWaiting): its text and visibility, logged on change once a second
+hudLast, hudAt = nil, 0
+function hudTraceTick()
+    if not iniHas("hud_trace=1") or os.clock() - hudAt < 1 then return end
+    hudAt = os.clock()
+    local parts = {}
+    for _, w in ipairs(FindAllOf("WDT_MultiplayIndicator_C") or {}) do
+        if valid(w) and not name(w):find("Default__", 1, true) then
+            local tb = try(function() return w.NetworkStateText end)
+            local txt = valid(tb) and try(function() return tb:GetText():ToString() end) or "?"
+            parts[#parts + 1] = string.format("%s vis %s shown %s | text '%s' vis %s", name(w), tostring(try(function() return w:GetVisibility() end)),
+                tostring(try(function() return w:IsVisible() end)), tostring(txt), tostring(valid(tb) and try(function() return tb:GetVisibility() end)))
+        end
+    end
+    local line = table.concat(parts, " || ")
+    if line ~= hudLast then hudLast = line; log("hud: " .. (line ~= "" and line or "no multiplayer indicator")) end
+end
 function arrGateTick()
     if not iniHas("arrival_sync=1") then return end
     local role = grRoleNow()
@@ -10988,6 +11007,7 @@ LoopAsync(200, function()
         pcall(busyTick)
         pcall(myDeathTick)
         if not coopLoading then pcall(storyTimelineTick) end
+        if not coopLoading then pcall(hudTraceTick) end
         if not coopLoading then pcall(namesTick) end
         if not coopLoading then pcall(enemyStateTick) end
         if not coopLoading then pcall(difficultyTick) end
