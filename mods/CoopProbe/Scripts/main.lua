@@ -3776,16 +3776,28 @@ stTalkDone = {}
 -- is gone), as the game's active-user message (WDT_NetworkIndicator's WDT_ActiveUserMessage, the top-left line); ShowNetworkMessage
 -- (WDT_Message) drew the box in the middle
 stTalkOpen = {}
+function stFlag(sym)
+    local sa = StaticFindObject("/Script/Extensions.Default__ScenarioActor")
+    local pc = localPC()
+    if not (valid(sa) and valid(pc)) then return nil end
+    return try(function() return sa:GetProgressFlag(pc, sym) end)
+end
 function stTalkEndTick()
     for a, t in pairs(stTalkOpen) do
         if not valid(t.sa) then
             stTalkOpen[a] = nil
+            local after = t.sym and stFlag(t.sym)
+            if not (t.before == false and after == true) then
+                log("story talk: " .. t.cls .. " is over; story flag " .. tostring(t.sym) .. " before " .. tostring(t.before) .. ", after " .. tostring(after) .. " -> not new, no notice")
+                goto stnext
+            end
             local uih = StaticFindObject("/Script/Extensions.Default__UIHelper")
             local wc = localPC()
             local okm, em = false, "no UIHelper / world context"
             if valid(uih) and valid(wc) then okm, em = pcall(function() uih:ShowActiveUserMessage(wc, FText("The host continues the story from here"), 6.0) end) end
-            log("story talk: " .. t.cls .. " is over -> top-left notice " .. tostring(okm) .. (okm and "" or (" (" .. tostring(em):sub(1, 100) .. ")")))
+            log("story talk: " .. t.cls .. " is over; story flag " .. t.sym .. " is new on our PC -> top-left notice " .. tostring(okm) .. (okm and "" or (" (" .. tostring(em):sub(1, 100) .. ")")))
         end
+        ::stnext::
     end
 end
 function partnerTalkScenes(now)
@@ -3820,8 +3832,13 @@ function partnerTalkScenes(now)
                     -- distress signal) that says that the host will have to continue from there") the conversation runs; the game's network
                     -- message (top left, like the distress signal's) says that the host continues the story
                     -- (11-29 10:30) the notice comes when the conversation is over (stTalkEndTick)
-                    stTalkOpen[a] = { sa = sa, cls = cls }
-                    log("story talk: " .. cls .. " is a story conversation -> it runs; the notice follows when it is over")
+                    -- (11-29 10:35, owner: "what is your indicator ... this has to be reproducible") the story flag in the scene's name
+                    -- (io_talk_e02150 -> e02150, which its end sets with SetProgressFlag): read before and after the conversation; the notice
+                    -- comes only when the conversation set it new on our PC (our story moved on without the host); a repeat talk does not
+                    local sym = lc:match("_talk_(e%d+)")
+                    local before = sym and stFlag(sym)
+                    stTalkOpen[a] = { sa = sa, cls = cls, sym = sym, before = before }
+                    log("story talk: " .. cls .. " is a story conversation -> it runs; story flag " .. tostring(sym) .. " before: " .. tostring(before))
                 end
             end
         end
