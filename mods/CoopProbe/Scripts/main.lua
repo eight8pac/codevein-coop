@@ -95,7 +95,11 @@ do
     end
 end
 local function valid(o) return o ~= nil and try(function() return o:IsValid() end) end
-local function name(o) return try(function() return o:GetFName():ToString() end) or "?" end
+-- (11-29 22:20, three guest crashes 22:00 / 22:04 / 22:17, all UE4SS.dll+0x2AED17 with identical registers; CoopNative's Lua lines:
+-- GetFName <- name() <- unlockInput's "waiting for our new character (controller holds <name>)" while his controller had NO character
+-- during the memory's character swap) GetFName on an empty object reads address 0x18 inside UE4SS, an access violation that pcall
+-- cannot catch. name() checks the object first.
+local function name(o) if not valid(o) then return "?" end return try(function() return o:GetFName():ToString() end) or "?" end
 
 local function stateLine()
     local sm = FindFirstOf("AppSessionManager")
