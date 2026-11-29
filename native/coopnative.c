@@ -3869,9 +3869,32 @@ static void detour_mready(void *iface) {
     if (InterlockedIncrement(&g_ready_logs) <= 400) logf_("HANDSHAKE models ready on %s 0x%llX", nm, (unsigned long long)a);
     g_orig_mready(iface);
 }
+static volatile ULONGLONG g_seen_ready_at[2];   // [1] the host's ready (+0x20C), [0] the guest's ready (+0x20D)
+static volatile LONG g_ready_restoring;
+static uintptr_t g_ready_done_for;   // the wait the restore was done for (once per wait; forgotten with the timestamps)
+static void ready_seen_forget(void) { g_seen_ready_at[0] = g_seen_ready_at[1] = 0; g_ready_done_for = 0; }
 static void detour_setready(void *ctx, uint8_t own) {
-    if (InterlockedIncrement(&g_ready_logs) <= 400) logf_("HANDSHAKE ready flag set here directly: %s", own ? "own (+0x20C)" : "partner (+0x20D)");
+    if (InterlockedIncrement(&g_ready_logs) <= 400) logf_("HANDSHAKE ready flag set here: %s", own ? "the host is ready (+0x20C)" : "the guest is ready (+0x20D)");
+    if (!g_ready_restoring) g_seen_ready_at[own ? 1 : 0] = GetTickCount64();
     g_orig_setready(ctx, own);
+}
+// (11-29 16:10, self-run test 1: the host's ready reached the guest 0.2 s before his copy of the scene started; his preparation's
+// start cleared both flags (25.622 "own 0 partner 0"), only his own ready came back, so his wait never finished and he sat on the
+// loading screen) the other side's ready that arrived before our preparation cleared it is set again, through the game's own setter,
+// once per wait and within 30 s: the state the two PCs would have with the messages in order. Forgotten once a scene of ours plays.
+static void arr_ready_restore(uintptr_t self, ULONGLONG now, int host) {
+    uintptr_t m = g_scen_mgr;
+    if (!m || !readable(m + 0x20C, 2) || !readable(self + 0x20, 8)) return;
+    uintptr_t actor = *(uintptr_t *)(self + 0x20);
+    if (!actor) return;
+    int k = host ? 0 : 1;   // the OTHER side's ready: on the host the guest's (+0x20D), on the guest the host's (+0x20C)
+    ULONGLONG at = g_seen_ready_at[k];
+    if (*(volatile uint8_t *)(m + (k ? 0x20C : 0x20D)) || !at || now - at > 30000 || g_ready_done_for == self) return;
+    g_ready_done_for = self;
+    logf_("arrival gate: the %s's ready came %.1f s ago, before our preparation cleared it -> set again", k ? "host" : "guest", (now - at) / 1000.0);
+    InterlockedExchange(&g_ready_restoring, 1);
+    ((void (*)(void *, uint8_t))0x140914130ULL)((void *)actor, (uint8_t)k);
+    InterlockedExchange(&g_ready_restoring, 0);
 }
 static void detour_rnotify(void *comp, uint8_t own) {
     if (InterlockedIncrement(&g_ready_logs) <= 400) logf_("HANDSHAKE ready sent through the scenario player component 0x%llX: %s", (unsigned long long)(uintptr_t)comp, own ? "own" : "partner");
@@ -3889,9 +3912,11 @@ static void arr_wait_update(int kind, void *self, void *resp, dtupd_fn orig) {
             arr_publish();
         }
         g_arr_last_upd = now;
+        if (g_orig_setready) arr_ready_restore((uintptr_t)self, now, 0);
         uint8_t rm0 = *(volatile uint8_t *)(r + 0x70);
         orig(self, resp);
         if (!rm0 && *(volatile uint8_t *)(r + 0x70)) {
+            ready_seen_forget();
             logf_("arrival gate: our cutscene plays (%.1f s after its wait started)", (now - g_arr_start_at) / 1000.0);
             g_arr_cur = 0; g_arr_state = 0;
             arr_publish();
@@ -3917,6 +3942,7 @@ static void arr_wait_update(int kind, void *self, void *resp, dtupd_fn orig) {
     }
     g_arr_last_upd = now;
     if (kind == 1 && arr_flow_hold(now, (uintptr_t)self)) return;   // shared story scene: not finished before the guest's copy prepares
+    if (kind == 1 && g_orig_setready) arr_ready_restore((uintptr_t)self, now, 1);
     int n0 = *(volatile int *)(r + 0x68);
     uint8_t rm0 = *(volatile uint8_t *)(r + 0x70);
     orig(self, resp);
@@ -3934,6 +3960,7 @@ static void arr_wait_update(int kind, void *self, void *resp, dtupd_fn orig) {
         return;
     }
     logf_("arrival gate: PLAY after %.1f s held (%s)", (now - g_arr_ready_at) / 1000.0, go ? "go" : "15 s without a go");
+    ready_seen_forget();
     g_arr_cur = 0; g_arr_state = 0; g_arr_go_due = 0;
     arr_publish();
 }
