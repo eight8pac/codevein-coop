@@ -3892,9 +3892,15 @@ function hudNotice(msg, secs)
     end
     if not hudDiagDone then hudDiagDone = true; log("story notice: multiplayer indicators: " .. table.concat(diag, " || ")) end
     local rtb = valid(real) and try(function() return real.NetworkStateText end) or nil
+    -- (11-30 00:20, owner: "the notice shouldnt be persistent. it should only show up for like 2-3 seconds") 3 s at most; a notice that
+    -- comes while one is showing keeps the line's real original text and parents (the second one had taken our first text as the
+    -- original and put it back for good)
+    secs = math.min(secs or 3, 3)
     if valid(rtb) then
-        local st = { w = real, tb = rtb, until_ = os.clock() + (secs or 6), msg = msg, chain = {},
+        local prev = hudNoticeState
+        local st = { w = real, tb = rtb, until_ = os.clock() + secs, msg = msg, chain = {},
             text = try(function() return rtb:GetText():ToString() end) or "", tvis = try(function() return rtb:GetVisibility() end) }
+        if prev and prev.chain and prev.w == real then st.text, st.tvis, st.chain = prev.text, prev.tvis, prev.chain end
         local ok1 = pcall(function() rtb:SetText(FText(msg)) end)
         if st.tvis == 1 or st.tvis == 2 then pcall(function() rtb:SetVisibility(4) end) end
         local x, steps, shown = real, 0, {}
@@ -3905,7 +3911,12 @@ function hudNotice(msg, secs)
             local e = { x = x, v = v, op = op }
             if v == 1 or v == 2 then pcall(function() x:SetVisibility(4) end); e.changed = true end
             if type(op) == "number" and op < 0.1 then pcall(function() x:SetRenderOpacity(1.0) end); e.opChanged = true end
-            if e.changed or e.opChanged then st.chain[#st.chain + 1] = e; shown[#shown + 1] = name(x) .. "(" .. tostring(v) .. "/" .. tostring(op) .. ")" end
+            if e.changed or e.opChanged then
+                local known = false
+                for _, k in ipairs(st.chain) do if k.x == x then known = true end end
+                if not known then st.chain[#st.chain + 1] = e end
+                shown[#shown + 1] = name(x) .. "(" .. tostring(v) .. "/" .. tostring(op) .. ")"
+            end
             x = try(function() return x:GetParent() end)
         end
         hudNoticeState = st
@@ -4078,8 +4089,10 @@ function sgGuestHold(sym, npc, talk)
     talk = (talk and talk ~= "") and talk or nil
     for _, h in ipairs(sgHolds) do if h.sym == sym then return end end
     if idx then
-        local pos = stJournalPos()
-        if pos and pos >= idx then log(string.format("story gate: the host's conversation point %s (%d) arrived after we already had it (position %d) -> nothing held", sym, idx, pos)); return end
+        -- (11-30 00:20, deadlock: his Io offered io_normal03, e02150 could never be heard, the host's scene waited for good) the talk a
+        -- main-story NPC offers follows the host's world; until his PC can elect that talk's starter itself, main points are not held
+        log(string.format("story gate: the host's main story point %s (%d) from its conversation with %s -> not held (that NPC offers the host's next talk here)", sym, idx, sgNpc(npc)))
+        return
     else
         local have = sgHaveFlag(sym)
         if have then log("story gate: the host's conversation flag " .. sym .. " is already set here -> nothing held"); return end
