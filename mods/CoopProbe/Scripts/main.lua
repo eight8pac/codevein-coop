@@ -3865,35 +3865,40 @@ end
 -- the multiplayer indicator's line (where "Sending a distress signal..." shows): our text for a few seconds, then what was there before
 hudNoticeState = nil
 function hudNotice(msg, secs)
-    -- (11-29 23:35, owner: "the message on the top left still doesnt appear and never did"; 23:40: "It should appear on the top left where
-    -- the message 'A distress signal will be sent to other revenants' appears", not where "... has come to your aid" shows: that is the
-    -- middle) the indicator line below was set and "shown" but held "Sending a distress signal..." while he was joined: the game hides
-    -- the whole indicator during a session (HideMultiplayIcon). The game's own way to put a text in that line, icon included:
-    -- BP_NetworkIndicatorUIComponent_C:ShowMultiplayIcon(Message); afterwards the line goes back as it was (its text again if its icon
-    -- was showing, else HideMultiplayIcon)
-    local comp
-    for _, c in ipairs(FindAllOf("BP_NetworkIndicatorUIComponent_C") or {}) do
-        if valid(c) and not name(c):find("Default__", 1, true) then comp = c; break end
+    -- (11-29 23:35-23:55, owner: "the message on the top left still doesnt appear and never did"; "It should appear on the top left where the
+    -- message 'A distress signal will be sent to other revenants' appears") three WDT_MultiplayIndicator exist; the one on screen is the one
+    -- inside WDT_NetworkIndicator (it held "Sending a distress signal..." and a parent of it was hidden during the session: "shown false"),
+    -- while the earlier code wrote into another one. The game's ShowMultiplayIcon cannot be called from here (UE4SS: "Tried storing
+    -- reference to a Lua table"). So: that indicator's text, and for the notice its hidden parents (and a transparent one) shown; afterwards
+    -- text, visibilities and opacities go back exactly as they were.
+    local real
+    for _, w in ipairs(FindAllOf("WDT_MultiplayIndicator_C") or {}) do
+        if valid(w) and not name(w):find("Default__", 1, true) then
+            local fn = try(function() return w:GetFullName() end) or ""
+            if fn:find("WDT_NetworkIndicator_C", 1, true) then real = w; break end
+        end
     end
-    if comp then
-        local ind
-        for _, w in ipairs(FindAllOf("WDT_MultiplayIndicator_C") or {}) do
-            if valid(w) and not name(w):find("Default__", 1, true) then
-                if try(function() return w:IsVisible() end) then ind = w; break end
-                ind = ind or w
-            end
+    local rtb = valid(real) and try(function() return real.NetworkStateText end) or nil
+    if valid(rtb) then
+        local st = { w = real, tb = rtb, until_ = os.clock() + (secs or 6), msg = msg, chain = {},
+            text = try(function() return rtb:GetText():ToString() end) or "", tvis = try(function() return rtb:GetVisibility() end) }
+        local ok1 = pcall(function() rtb:SetText(FText(msg)) end)
+        if st.tvis == 1 or st.tvis == 2 then pcall(function() rtb:SetVisibility(4) end) end
+        local x, steps, shown = real, 0, {}
+        while valid(x) and steps < 12 do
+            steps = steps + 1
+            local v = try(function() return x:GetVisibility() end)
+            local op = try(function() return x:GetRenderOpacity() end)
+            local e = { x = x, v = v, op = op }
+            if v == 1 or v == 2 then pcall(function() x:SetVisibility(4) end); e.changed = true end
+            if type(op) == "number" and op < 0.1 then pcall(function() x:SetRenderOpacity(1.0) end); e.opChanged = true end
+            if e.changed or e.opChanged then st.chain[#st.chain + 1] = e; shown[#shown + 1] = name(x) .. "(" .. tostring(v) .. "/" .. tostring(op) .. ")" end
+            x = try(function() return x:GetParent() end)
         end
-        local icon = valid(ind) and try(function() return ind.MultiplayIcon end) or nil
-        local iconVis = valid(icon) and try(function() return icon:GetVisibility() end) or nil
-        local oldText = valid(ind) and try(function() return ind.NetworkStateText:GetText():ToString() end) or ""
-        local wasShown = iconVis ~= nil and iconVis ~= 1 and iconVis ~= 2   -- 1 Collapsed, 2 Hidden
-        local ok, e = pcall(function() comp:ShowMultiplayIcon(FText(msg)) end)
-        log(string.format("story notice: '%s' via the game's ShowMultiplayIcon on %s %s (before: icon visibility %s, text '%s')", msg, name(comp),
-            ok and "ok" or ("ERROR " .. tostring(e):sub(1, 100)), tostring(iconVis), oldText))
-        if ok then
-            hudNoticeState = { comp = comp, until_ = os.clock() + (secs or 6), msg = msg, wasShown = wasShown, text = oldText }
-            return true
-        end
+        hudNoticeState = st
+        log(string.format("story notice: '%s' in the on-screen multiplayer line %s (set %s; shown for it: %s; was '%s')", msg, name(real), tostring(ok1),
+            #shown > 0 and table.concat(shown, ", ") or "nothing hidden", st.text))
+        return ok1
     end
     local pick
     for _, w in ipairs(FindAllOf("WDT_MultiplayIndicator_C") or {}) do
@@ -3918,11 +3923,18 @@ function hudNoticeTick()
     local st = hudNoticeState
     if not st or os.clock() < st.until_ then return end
     hudNoticeState = nil
-    if st.comp then
-        local ok
-        if valid(st.comp) and st.wasShown and st.text ~= "" then ok = pcall(function() st.comp:ShowMultiplayIcon(FText(st.text)) end)
-        elseif valid(st.comp) then ok = pcall(function() st.comp:HideMultiplayIcon() end) end
-        log("story notice: the multiplayer line back as it was (" .. (st.wasShown and ("'" .. st.text .. "'") or "hidden") .. ") " .. tostring(ok))
+    if st.chain then
+        if valid(st.tb) and try(function() return st.tb:GetText():ToString() end) == st.msg then
+            pcall(function() st.tb:SetText(FText(st.text)) end)
+            if st.tvis then pcall(function() st.tb:SetVisibility(st.tvis) end) end
+        end
+        for _, e in ipairs(st.chain) do
+            if valid(e.x) then
+                if e.changed and e.v then pcall(function() e.x:SetVisibility(e.v) end) end
+                if e.opChanged and e.op then pcall(function() e.x:SetRenderOpacity(e.op) end) end
+            end
+        end
+        log("story notice: the on-screen multiplayer line back as it was ('" .. tostring(st.text) .. "', " .. #st.chain .. " parent(s) put back)")
         return
     end
     if valid(st.tb) and try(function() return st.tb:GetText():ToString() end) == st.msg then
@@ -3952,7 +3964,7 @@ end
 -- Yes/No box asks: hear it yourself (yes: his NPCs keep their lines; a reminder top left every 90 s) or catch up now (no). Released when
 -- his own game sets the same point and his conversation is over, when he says no, or when a shared story scene is over (what he has
 -- seen then is past that point). All held points go together (the story line is ordered). Everyday talks (non-main flags) are not held.
-sgHolds, sgTalkSeen, sgHostSent, sgSceneRel, sgRemindAt, sgSkip = {}, nil, {}, nil, -1000, false
+sgHolds, sgTalkSeen, sgHostSent, sgSceneRel, sgRemindAt, sgSkip, sgWasInHb = {}, nil, {}, nil, -1000, false, nil
 os.remove(WIN64 .. "\\plugins\\CoopProgress.hold")
 function sgNpc(npc) return (npc and npc ~= "?" and (npc:sub(1, 1):upper() .. npc:sub(2))) or "a story character" end
 function sgWriteHold()
@@ -4046,23 +4058,18 @@ function sgGuestHold(sym, npc, talk)
     end
     local sameTalk = false
     for _, h in ipairs(sgHolds) do if talk and h.talk == talk then sameTalk = true end end
+    sgWasInHb = sgWasInHb or sgInHomeBase()
     sgHolds[#sgHolds + 1] = { sym = sym, npc = npc, idx = idx, talk = talk, at = os.clock() }
     sgWriteHold()
     log(string.format("story gate: the host's conversation with %s (%s) set %s (%s) -> held", sgNpc(npc), tostring(talk), sym, idx and ("main story point " .. idx) or "story flag"))
-    if sameTalk then return end   -- the same conversation's other flags: one question per conversation
-    if sgSkip then sgRelease("we chose to catch up"); return end
-    if voteDialog then log("story gate: another question is open -> held without asking (the reminder follows)"); return end
-    local group = talk or sym
-    pcall(voteOpenDialog, "The host had a story conversation you haven't heard yet (" .. sgNpc(npc) .. "). Hear it yourself?", function(yes)
-        if yes == false then
-            log("story gate: we chose to catch up now with " .. group)
-            sgReleaseGroup(group, "we chose to catch up (" .. sgNpc(npc) .. ")")
-        else
-            log("story gate: we hear it ourselves" .. (yes == nil and " (no answer)" or ""))
-            sgRemindAt = os.clock()
-            pcall(hudNotice, "Behind the host's story: talk to " .. sgNpc(npc), 8)
-        end
-    end)
+    if sameTalk then return end   -- the same conversation's other flags: one line per conversation
+    -- (11-29 23:55, owner: "its kind of annoying how it comes up everytime i speak to someone", chose "silent hold") no box: his NPCs keep
+    -- their lines until he talks to them; one line in the top-left multiplayer line per conversation
+    pcall(hudNotice, "New conversation: " .. sgNpc(npc), 6)
+end
+function sgInHomeBase()
+    local fm = FindFirstOf("AppFieldManager")
+    return valid(fm) and try(function() return fm:IsInHideout(fm) end) == true
 end
 function sgTick()
     if #sgHolds == 0 or grRoleNow() == 3 then return end
@@ -4091,9 +4098,10 @@ function sgTick()
             if now - r.goneAt > 1.5 then sgRelease("the shared story scene " .. r.cls .. " is over"); return end
         elseif now - r.at > 60 then sgSceneRel = nil end
     end
-    if now - sgRemindAt > 90 then
+    -- leaving Home Base: the story moves on there, so he catches up
+    if sgWasInHb and now - sgRemindAt > 2 then
         sgRemindAt = now
-        pcall(hudNotice, "Behind the host's story: talk to " .. sgNpc(sgHolds[1].npc), 8)
+        if not sgInHomeBase() then sgWasInHb = nil; sgRelease("we left Home Base") end
     end
 end
 function stTalkEndTick()
