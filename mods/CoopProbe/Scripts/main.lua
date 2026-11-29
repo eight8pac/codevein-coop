@@ -5290,6 +5290,14 @@ function cutsceneHideTick()
     for _, sp in ipairs(FindAllOf("LevelSequencePlayer") or {}) do
         if valid(sp) and try(function() return sp:IsPlaying() end) then playing = true; break end
     end
+    -- (11-29 08:31, owner: "he turns invisible to the host as soon as the dialogue of the memory starts ... he becomes visible later")
+    -- the memory's dialogue scenes are level sequences that leave us the camera: a cutscene is only one that has taken our camera
+    if playing then
+        local pc = localPC()
+        local vt = valid(pc) and try(function() return pc:GetViewTarget() end) or nil
+        local pw = valid(pc) and try(function() return pc.Pawn end) or nil
+        if valid(vt) and valid(pw) and try(function() return vt:GetAddress() end) == try(function() return pw:GetAddress() end) then playing = false end
+    end
     local now = os.clock()
     if playing then
         chOffAt = nil
@@ -5382,6 +5390,7 @@ local function groupTeleport()
     pcall(memIntroTick)
     pcall(introHostTick)
     pcall(introGuestTick)
+    pcall(autoBossTick)
     pcall(cutsceneHideTick)
     pcall(progressMirrorTick)
     pcall(fallVoiceTick)
@@ -8231,6 +8240,23 @@ local function bossesInFight()
         end
     end
     return found, helper
+end
+-- (11-29, owner: "try and create a script that auto sets the boss to 1 hp (only for debugging purposes)") test switch auto_boss_hp1=1
+-- (host, test copies only): once a boss fight runs, each boss in it is set to 1 health once (the same as the "bosshp1" command)
+autoBossDone, autoBossAt = {}, 0
+function autoBossTick()
+    if not iniHas("auto_boss_hp1=1") or os.clock() - autoBossAt < 1 then return end
+    autoBossAt = os.clock()
+    if grRoleNow() ~= 3 then return end
+    local list, helper = bossesInFight()
+    for _, x in ipairs(list) do
+        local xa = try(function() return x:GetAddress() end)
+        if xa and not autoBossDone[xa] then
+            autoBossDone[xa] = true
+            local ok, e = pcall(function() helper:SetHealth(x, 1) end)
+            log("auto boss: " .. name(x) .. " -> 1 health " .. (ok and "ok" or ("ERROR " .. tostring(e):sub(1, 120))) .. " (test switch auto_boss_hp1)")
+        end
+    end
 end
 -- Guest in the post-boss cutscene (guest_outro=1, guest; session 10): the boss intro reaches the guest through the boss area's
 -- MulticastExecuteFlowDiagramWithCallback(PrePhase1Event); the post-boss cutscene (FinishEvent, type 3) never started on his side.
