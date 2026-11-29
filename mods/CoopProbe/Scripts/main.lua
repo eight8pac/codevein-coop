@@ -3871,13 +3871,26 @@ function hudNotice(msg, secs)
     -- while the earlier code wrote into another one. The game's ShowMultiplayIcon cannot be called from here (UE4SS: "Tried storing
     -- reference to a Lua table"). So: that indicator's text, and for the notice its hidden parents (and a transparent one) shown; afterwards
     -- text, visibilities and opacities go back exactly as they were.
+    -- (11-30 00:05: no indicator's full name held WDT_NetworkIndicator_C) the one on screen: its widget chain (GetParent up to the top)
+    -- ends in a user widget (outer of the tree's outer) that is in the viewport; every candidate is logged once
     local real
+    local diag = {}
     for _, w in ipairs(FindAllOf("WDT_MultiplayIndicator_C") or {}) do
         if valid(w) and not name(w):find("Default__", 1, true) then
-            local fn = try(function() return w:GetFullName() end) or ""
-            if fn:find("WDT_NetworkIndicator_C", 1, true) then real = w; break end
+            local top, steps = w, 0
+            while steps < 16 do
+                local p = try(function() return top:GetParent() end)
+                if not valid(p) then break end
+                top, steps = p, steps + 1
+            end
+            local owner = try(function() return top:GetOuter():GetOuter() end)
+            local inVp = (valid(owner) and try(function() return owner:IsInViewport() end) == true) or try(function() return w:IsInViewport() end) == true
+            diag[#diag + 1] = string.format("%s [top %s, owner %s, in viewport %s]", tostring(try(function() return w:GetFullName() end)):sub(1, 140),
+                name(top), valid(owner) and name(owner) or "-", tostring(inVp))
+            if inVp and not real then real = w end
         end
     end
+    if not hudDiagDone then hudDiagDone = true; log("story notice: multiplayer indicators: " .. table.concat(diag, " || ")) end
     local rtb = valid(real) and try(function() return real.NetworkStateText end) or nil
     if valid(rtb) then
         local st = { w = real, tb = rtb, until_ = os.clock() + (secs or 6), msg = msg, chain = {},
@@ -4022,10 +4035,22 @@ function sgFlagLines(txt)
             local group
             for _, h in ipairs(sgHolds) do if h.sym == sym and not h.heard then group = h.talk or h.sym end end
             if group then
+                local applied = {}
                 for _, h in ipairs(sgHolds) do
-                    if (h.talk or h.sym) == group and not h.heard then h.heard = now end
+                    if (h.talk or h.sym) == group and not h.heard then
+                        h.heard = now
+                        -- (11-30 00:05, owner: "talking to Louis straight up would just repeat his lines") his own SetProgressFlag does not
+                        -- stick in co-op; the release went through CoopProgress 1-4 s later. A heard story FLAG is set here at once, with the
+                        -- same call CoopProgress uses (AppSaveManager:SetGameProgress), at the moment his game sets it in single player
+                        if not h.idx then
+                            local sm = StaticFindObject("/Script/Extensions.Default__AppSaveManager")
+                            local ctx = try(function() return localPC().Pawn end) or FindFirstOf("BP_AppGameState_C")
+                            local ok = valid(sm) and pcall(function() sm:SetGameProgress(h.sym, ctx, true) end)
+                            applied[#applied + 1] = h.sym .. (ok and "" or " (FAILED)")
+                        end
+                    end
                 end
-                log("story gate: our own game set " .. sym .. " -> the conversation " .. group .. " is heard, released once our conversation is over")
+                log("story gate: our own game set " .. sym .. " -> the conversation " .. group .. " is heard" .. (#applied > 0 and (", set here at once: " .. table.concat(applied, ", ")) or "") .. "; released once our conversation is over")
             end
         end
     end
