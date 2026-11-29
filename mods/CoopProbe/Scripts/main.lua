@@ -5302,7 +5302,7 @@ end
 -- has it (host: its own, guest: his copy of it): capsule height, facing, movement mode, the floor piece it stands on (name, height),
 -- the character's base mesh offset and the mesh's offset / facing / height, logged on change (heights in steps of 5, angles of 5)
 floatRecAt, floatRecLast, floatRecList, floatRecListAt = nil, {}, {}, -100
-function floatRecArm() if iniHas("story_scene_share=1") then floatRecAt, floatRecLast, floatRecListAt = os.clock(), {}, -100; log("float rec: recording 45 s") end end
+function floatRecArm() if iniHas("float_rec=1") then floatRecAt, floatRecLast, floatRecListAt = os.clock(), {}, -100; log("float rec: recording 45 s") end end
 function floatRecTick()
     if not floatRecAt then return end
     local now = os.clock()
@@ -5693,7 +5693,8 @@ function flowShareTick()
         elseif not host then
             log("story scene: our game started " .. e.cls .. " itself (" .. (e.ok and "ok" or "refused") .. ")")
             local fromShare = (flowOursAt[e.cls] and now - flowOursAt[e.cls] < 5) or (flowHostSeenAt[e.cls] and now - flowHostSeenAt[e.cls] < 5)
-            if e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") and not fromShare and not coopLoading then
+            -- (11-29 15:28: the first channel, ServerSetSyncedSymbols with our marker, crashed the host) off until it has a safe channel
+            if iniHas("story_scene_share_guest=1") and e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") and not fromShare and not coopLoading then
                 local pawn = try(function() return localPC().Pawn end)
                 local comp = valid(pawn) and try(function() return pawn.ScenarioPlayer end) or nil
                 local sent = valid(comp) and pcall(function() comp:ServerSetSyncedSymbols({ "CoopFlowGuest", e.path }) end)
@@ -6933,7 +6934,7 @@ pcall(function()
         if iniHas("story_scene_share=1") then log("handshake: MulticastSetReadyToPlay(" .. tostring(v) .. ") on " .. tostring(try(function() return name(ctx:get()) end))) end
     end)
     RegisterHook("/Script/Extensions.ScenarioPlayerComponent:ServerSetSyncedSymbols", function(ctx, arr)
-        if not iniHas("story_scene_share=1") then return end
+        if not iniHas("story_scene_share_guest=1") then return end
         local list = {}
         local v = try(function() return arr:get() end)
         if v then pcall(function() v:ForEach(function(_, e) list[#list + 1] = try(function() return e:get():ToString() end) or "" end) end) end
@@ -11131,6 +11132,33 @@ local function probeCommands()
                 end
             end
         end
+    elseif c:find("^flow ") then
+        -- (11-29 15:45 study) start a story scene on THIS PC with the game's own call
+        local path = c:match("^flow%s+(%S+)")
+        local cls = path and path:match("%.([^%.]+)$")
+        local clsObj = path and StaticFindObject(path)
+        if path and not valid(clsObj) then local pkg = path:match("^(.-)%.[^%.]+$"); if pkg then pcall(function() LoadAsset(pkg) end) end; clsObj = StaticFindObject(path) end
+        local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+        local pc = localPC()
+        if cls then flowOursAt[cls] = os.clock() end
+        local ok, r = false, nil
+        if valid(clsObj) and valid(sm) and valid(pc) then ok, r = pcall(function() return sm:ExecuteFlowDiagram(pc, clsObj) end) end
+        log("flow (command): " .. tostring(cls) .. " -> " .. (valid(clsObj) and (ok and tostring(r) or ("ERROR " .. tostring(r):sub(1, 100))) or "class not found"))
+    elseif c:find("^scenready ") then
+        local own = c:match("^scenready%s+(%d)")
+        local ctx = try(function() return localPC().Pawn:GetAddress() end)
+        local f = ctx and own and io.open(WIN64 .. "\\plugins\\CoopNative.cmd", "a")
+        if f then f:write(string.format("scenready %X %s\n", ctx, own)); f:close() end
+        log("scenready (command): " .. tostring(own) .. " -> " .. tostring(f ~= nil))
+    elseif c == "scenstate" then
+        local st, kd = arrRead()
+        local pc = localPC()
+        local vt = valid(pc) and try(function() return name(pc:GetViewTarget()) end) or "?"
+        local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+        local pw = valid(pc) and try(function() return pc.Pawn end) or nil
+        log(string.format("scenstate: arrival %s kind %s | view %s | pawn %s | scenario playing %s | move input ignored %s", tostring(st), tostring(kd), tostring(vt),
+            valid(pw) and name(pw) or "none", tostring(valid(pw) and try(function() return sm:IsScenarioPlaying(pw) end)),
+            tostring(valid(pc) and try(function() return pc:IsMoveInputIgnored() end))))
     elseif c == "bringspawn" then
         phaseArm = os.clock()
         -- (11-27 test aid) bring each guest next to us with the game's own move (RequestPlayerSpawn, no appear effect): a host-side

@@ -360,6 +360,10 @@ static uintptr_t first_protected(void) {
 typedef void (*unfade_fn)(void *iface, void *caller, uint8_t usage, uint8_t down_count, float time);
 static volatile uintptr_t g_unfade_obj, g_unfade_caller;   // caller 0 = the component itself
 static volatile LONG g_unfade_pending, g_unfade_usage = 102;
+// (11-29 15:45 study, test command "scenready <ctx> <own>") the scene handshake's ready flags set on this PC the way a game without the
+// scenario player component does (0x140914130(ctx, own): scenario manager +0x20C own / +0x20D partner)
+static volatile LONG g_scenready_pending, g_scenready_own;
+static volatile uintptr_t g_scenready_ctx;
 static volatile float g_unfade_time = 0.3f;
 // UIHelper::RequestUnfade's native implementation (thunk 0x140B6F290): (WorldContext, Caller, Usage, DownCount, Time); it finds the
 // fade component from the world context itself. memunfade calls it with the memory's scenario actor as context and caller.
@@ -929,6 +933,13 @@ static void game_thread_work(void) {
     scene_flags_sample();
     if (g_arr_state) arr_tick();
     if (g_unfade_pending && InterlockedExchange(&g_unfade_pending, 0)) run_unfade();
+    if (g_scenready_pending && InterlockedExchange(&g_scenready_pending, 0)) {
+        uintptr_t c = g_scenready_ctx;
+        if (c && readable(c, 0x30)) {
+            logf_("scenready: setting the scene %s ready flag here (context 0x%llX)", g_scenready_own ? "own" : "partner", (unsigned long long)c);
+            ((void (*)(void *, uint8_t))0x140914130ULL)((void *)c, (uint8_t)(g_scenready_own ? 1 : 0));
+        } else logf_("scenready: no context");
+    }
     if (g_memunfade_pending && InterlockedExchange(&g_memunfade_pending, 0)) {
         uintptr_t actor = g_memory_actor;
         if (actor && readable(actor, 8)) {
@@ -2787,6 +2798,9 @@ static void run_command(char *buf) {
         tp_tokens(1);
     } else if (strncmp(buf, "tpunlock", 8) == 0) {
         tp_tokens(2);
+    } else if (strncmp(buf, "scenready ", 10) == 0) {
+        unsigned long long ctx = 0; int own = 0;
+        if (sscanf(buf + 10, "%llx %d", &ctx, &own) == 2) { g_scenready_ctx = (uintptr_t)ctx; g_scenready_own = own; InterlockedExchange(&g_scenready_pending, 1); }
     } else if (strncmp(buf, "tpfade ", 7) == 0) {
         unsigned long long ctx = 0; int on = 0, usage = 0;
         int n = sscanf(buf + 7, "%llx %d %d", &ctx, &on, &usage);
