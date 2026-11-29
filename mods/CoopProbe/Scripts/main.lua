@@ -8658,7 +8658,8 @@ function fsKitNumber()
     if not f then return 0 end
     local s = f:read("*a") or ""
     f:close()
-    return tonumber(s:match("update%-(%d+)")) or 0
+    -- (11-29) the kit number: "update-<n>" (old kits) or "v0.<n>" (from v0.258 on: 0.<kits so far>; the first number is for releases)
+    return tonumber(s:match("update%-(%d+)") or s:match("v%d+%.(%d+)")) or 0
 end
 function fsClassOf(i)
     local p = FS_ANIMS[i]
