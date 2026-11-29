@@ -3813,9 +3813,27 @@ static void detour_dcheck(void *c) {
 #define ADDR_FLOW_EXEC 0x1408F2EF0ULL
 typedef uint8_t (*flowexec_fn)(void *ctx, void *cls);
 static flowexec_fn g_orig_flow_exec;
+// (11-30 00:15, owner: "when the guest is about to reach a point where he would start a cutscene, it tells him that the host has to
+// initiate it" + "the host should also get a message saying that the guests haven't caught up to that point yet if he tries to enter a
+// conversation that would cause a cutscene" + "Block until he's caught up but this should be an option in the .ini file")
+// story_scene_gate=block|warn|off (with story_mode=host): a story scene that this PC's own press on a story character starts (<= 4 s):
+// guest (block or warn): never started here; host (block): not started while plugins\CoopNative.scenegate says "1" (the guest still has
+// held conversations; CoopProbe keeps it from his reports). A blocked start returns false to the game's caller and writes
+// plugins\CoopNative.sceneblocked "<guest|host> <path>" for CoopProbe's message.
+static int g_scene_gate = -1;   // 0 off, 1 warn, 2 block
+static int scene_gate_mode(void) {
+    if (g_scene_gate < 0) {
+        char ini[8192];
+        g_scene_gate = 0;
+        if (read_small_file("CoopNative.ini", ini, sizeof ini) && strstr(ini, "story_mode=host")) {
+            if (strstr(ini, "story_scene_gate=block")) g_scene_gate = 2;
+            else if (strstr(ini, "story_scene_gate=warn")) g_scene_gate = 1;
+        }
+    }
+    return g_scene_gate;
+}
 static uint8_t detour_flow_exec(void *ctx, void *cls) {
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
-    uint8_t r = g_orig_flow_exec(ctx, cls);
     uintptr_t c = (uintptr_t)cls;
     char cn[160] = "?", pn[256] = "?";
     if (c && ac_is_obj(c)) {
@@ -3825,6 +3843,22 @@ static uint8_t detour_flow_exec(void *ctx, void *cls) {
     }
     ULONGLONG now = GetTickCount64(), tp = g_talk_press_at;
     long long talk_ms = tp ? (long long)(now - tp) : -1;
+    if (talk_ms >= 0 && talk_ms <= 4000 && strncmp(cn, "BP_ScenarioFlowDiagram_e", 24) == 0) {
+        int mode = scene_gate_mode();
+        const char *who = NULL;
+        if (mode >= 1 && !g_host_pc) who = "guest";
+        else if (mode == 2 && g_host_pc) {
+            char g[16];
+            if (read_small_file("CoopNative.scenegate", g, sizeof g) && g[0] == '1') who = "host";
+        }
+        if (who) {
+            logf_("FLOW ExecuteFlowDiagram %s.%s NOT started (story_scene_gate, %s; our press %lld ms before)", pn, cn, who, talk_ms);
+            char bp[MAX_PATH + 32]; snprintf(bp, sizeof bp, "%sCoopNative.sceneblocked", g_dir);
+            FILE *bf = fopen(bp, "a"); if (bf) { fprintf(bf, "%s %s.%s\n", who, pn, cn); fclose(bf); }
+            return 0;
+        }
+    }
+    uint8_t r = g_orig_flow_exec(ctx, cls);
     logf_("FLOW ExecuteFlowDiagram %s.%s -> %u (from 0x%llX; our last press on a story character %lld ms before)", pn, cn, r, (unsigned long long)ret, talk_ms);
     char fp[MAX_PATH + 32];
     snprintf(fp, sizeof fp, "%sCoopNative.flowexec", g_dir);

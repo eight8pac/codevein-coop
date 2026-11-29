@@ -3979,8 +3979,11 @@ end
 -- seen then is past that point). All held points go together (the story line is ordered). Everyday talks (non-main flags) are not held.
 sgHolds, sgTalkSeen, sgHostSent, sgSceneRel, sgRemindAt, sgSkip, sgWasInHb = {}, nil, {}, nil, -1000, false, nil
 os.remove(WIN64 .. "\\plugins\\CoopProgress.hold")
+os.remove(WIN64 .. "\\plugins\\CoopNative.scenegate")
+os.remove(WIN64 .. "\\plugins\\CoopNative.sceneblocked")
 function sgNpc(npc) return (npc and npc ~= "?" and (npc:sub(1, 1):upper() .. npc:sub(2))) or "a story character" end
 function sgWriteHold()
+    if grRoleNow() ~= 3 then pcall(fsToHost, 43, #sgHolds); sgReportAt = os.clock() end
     local p = WIN64 .. "\\plugins\\CoopProgress.hold"
     if #sgHolds == 0 then os.remove(p); return end
     local f = io.open(p, "w")
@@ -4092,6 +4095,38 @@ function sgGuestHold(sym, npc, talk)
     -- their lines until he talks to them; one line in the top-left multiplayer line per conversation
     pcall(hudNotice, "New conversation: " .. sgNpc(npc), 6)
 end
+-- (11-30 00:15) story_scene_gate: the host keeps plugins\CoopNative.scenegate "1" while the guest reports held conversations (block mode;
+-- a report older than 20 s counts as none), and both show the message for a scene start CoopNative refused
+sgGuestHoldN, sgGuestHoldAt = 0, -1000
+function sgSceneGateTick()
+    local now = os.clock()
+    if grRoleNow() == 3 then
+        local want = iniHas("story_scene_gate=block") and sgGuestHoldN > 0 and now - sgGuestHoldAt < 20
+        local p = WIN64 .. "\\plugins\\CoopNative.scenegate"
+        if want ~= sgGateOn then
+            sgGateOn = want
+            if want then local f = io.open(p, "w"); if f then f:write("1"); f:close() end else os.remove(p) end
+            log("story gate: the guest has " .. sgGuestHoldN .. " conversation(s) still to hear -> our story scenes " .. (want and "wait (story_scene_gate=block)" or "start again"))
+        end
+    end
+    local bp = WIN64 .. "\\plugins\\CoopNative.sceneblocked"
+    local f = io.open(bp, "r")
+    if not f then return end
+    local txt = f:read("*a") or ""; f:close(); os.remove(bp)
+    for line in txt:gmatch("[^\r\n]+") do
+        local who, path = line:match("^(%a+) (.+)$")
+        local cls = path and (path:match("%.([^%.]+)$") or path) or "?"
+        local pc = localPC()
+        if valid(pc) then pcall(function() pc:ClearAllTemporaryInputMask() end) end
+        if who == "guest" then
+            log("story gate: our conversation would start " .. cls .. " -> not started here, the host has to start it")
+            pcall(hudNotice, "The host has to start this scene", 6)
+        else
+            log("story gate: our conversation would start " .. cls .. " -> not started, the guest has " .. sgGuestHoldN .. " conversation(s) still to hear")
+            pcall(hudNotice, "Your partner hasn't caught up to this point yet", 6)
+        end
+    end
+end
 function sgInHomeBase()
     local fm = FindFirstOf("AppFieldManager")
     return valid(fm) and try(function() return fm:IsInHideout(fm) end) == true
@@ -4099,6 +4134,7 @@ end
 function sgTick()
     if #sgHolds == 0 or grRoleNow() == 3 then return end
     local now = os.clock()
+    if now - (sgReportAt or -100) > 5 then sgReportAt = now; pcall(fsToHost, 43, #sgHolds) end
     -- his own conversation set a held point: released once no conversation of his has been seen for 1 s
     local talking = sgTalkSeen and now - sgTalkSeen.at < 1
     if not talking then
@@ -4164,7 +4200,7 @@ function partnerTalkScenes(now)
     if now - ptsAt < 0.5 then return end
     ptsAt = now
     pcall(stTalkEndTick)
-    if iniHas("story_mode=host") then pcall(sgTick) end
+    if iniHas("story_mode=host") then pcall(sgTick); pcall(sgSceneGateTick) end
     local parts = {}
     for _, sa in ipairs(FindAllOf("ScenarioActor") or {}) do
         local cls = valid(sa) and try(function() return sa:GetClass():GetFName():ToString() end) or ""
@@ -6120,6 +6156,11 @@ function flowShareTick()
     local host = grRoleNow() == 3
     for _, e in ipairs(own) do
         flowOwn[e.cls], flowLastAt = now, now
+        if host and e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") and iniHas("story_scene_gate=warn") and e.talk and e.talk >= 0 and e.talk <= 4000
+            and sgGuestHoldN > 0 and now - sgGuestHoldAt < 20 then
+            log("story gate: our conversation started " .. e.cls .. " while the guest has " .. sgGuestHoldN .. " conversation(s) still to hear (warn)")
+            pcall(hudNotice, "Your partner hasn't caught up to this point yet", 6)
+        end
         if host and e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") then
             pcall(fsToGuests, "CoopFlow:" .. e.path)
             if #(fsGuests() or {}) > 0 then flowHoldSet(true) end
@@ -8973,6 +9014,9 @@ function fsHostIn()
                     arrGuest = { s = gst, k = gk, at = os.clock(), readyAt = gst == 2 and os.clock() or nil }
                     if prev ~= gst then log("arrival gate: the guest's PC is " .. arrStateText(gst) .. (gk == 2 and " (memory)" or "")) end
                 end
+            elseif kind == 43 then
+                if data ~= sgGuestHoldN then log("story gate: the guest reports " .. data .. " conversation(s) still to hear") end
+                sgGuestHoldN, sgGuestHoldAt = data, os.clock()
             elseif kind == 40 or kind == 41 or kind == 42 then
                 pcall(fsStrInMsg, kind, data)
             elseif kind == 31 then
