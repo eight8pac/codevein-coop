@@ -3771,9 +3771,27 @@ function busyTick()
 end
 ptsAt, ptsLast = -1000, nil
 stTalkDone = {}
+-- (11-29 10:30, owner: the notice "appears at the very start and is still in the middle instead of on the top left ... it really
+-- should just be like how 'sending distress signal' is placed") the notice comes when the story conversation is over (its scene actor
+-- is gone), as the game's active-user message (WDT_NetworkIndicator's WDT_ActiveUserMessage, the top-left line); ShowNetworkMessage
+-- (WDT_Message) drew the box in the middle
+stTalkOpen = {}
+function stTalkEndTick()
+    for a, t in pairs(stTalkOpen) do
+        if not valid(t.sa) then
+            stTalkOpen[a] = nil
+            local uih = StaticFindObject("/Script/Extensions.Default__UIHelper")
+            local wc = localPC()
+            local okm, em = false, "no UIHelper / world context"
+            if valid(uih) and valid(wc) then okm, em = pcall(function() uih:ShowActiveUserMessage(wc, FText("The host continues the story from here"), 6.0) end) end
+            log("story talk: " .. t.cls .. " is over -> top-left notice " .. tostring(okm) .. (okm and "" or (" (" .. tostring(em):sub(1, 100) .. ")")))
+        end
+    end
+end
 function partnerTalkScenes(now)
     if now - ptsAt < 0.5 then return end
     ptsAt = now
+    pcall(stTalkEndTick)
     local parts = {}
     for _, sa in ipairs(FindAllOf("ScenarioActor") or {}) do
         local cls = valid(sa) and try(function() return sa:GetClass():GetFName():ToString() end) or ""
@@ -3801,11 +3819,9 @@ function partnerTalkScenes(now)
                     -- do whatever they want but make a message appear on the top left of the screen (same place/text/font as the sending
                     -- distress signal) that says that the host will have to continue from there") the conversation runs; the game's network
                     -- message (top left, like the distress signal's) says that the host continues the story
-                    local uih = StaticFindObject("/Script/Extensions.Default__UIHelper")
-                    local wc = localPC()
-                    local okm, em = false, "no UIHelper / world context"
-                    if valid(uih) and valid(wc) then okm, em = pcall(function() uih:ShowNetworkMessage(wc, FText("The host will continue the story from here"), 6.0) end) end
-                    log("story talk: " .. cls .. " is a story conversation -> it runs, notice shown " .. tostring(okm) .. (okm and "" or (" (" .. tostring(em):sub(1, 100) .. ")")))
+                    -- (11-29 10:30) the notice comes when the conversation is over (stTalkEndTick)
+                    stTalkOpen[a] = { sa = sa, cls = cls }
+                    log("story talk: " .. cls .. " is a story conversation -> it runs; the notice follows when it is over")
                 end
             end
         end

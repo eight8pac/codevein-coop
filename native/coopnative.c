@@ -2157,6 +2157,10 @@ static int seat_in(const uintptr_t *list, LONG n, uintptr_t a) {
     return 0;
 }
 static int seat_log(void) { return InterlockedIncrement(&g_seat_logs) <= 40; }
+// (11-29 10:30) the 40 lines were used up by "button ... turned on" within seconds at Home Base, so the guest's sit attempt left no
+// line: the steps that matter (possess for sitting down / standing up, acknowledges) have their own budget
+static volatile LONG g_seat_logs2;
+static int seat_log2(void) { return InterlockedIncrement(&g_seat_logs2) <= 200; }
 static void btn_dyn_check(void);
 static void seats_read(void) {
     static char sb[8192];
@@ -2257,7 +2261,13 @@ static char btn_answer(char r, void *self) {
     }
     if (!r && g_seats_on && seat_in(g_seat_btns, g_seat_nbtn, (uintptr_t)self)) {
         static uintptr_t last;
-        if (last != (uintptr_t)self) { last = (uintptr_t)self; if (seat_log()) logf_("seats: button of 0x%llX turned on for the guest", (unsigned long long)(uintptr_t)self); }
+        if (last != (uintptr_t)self) {
+            last = (uintptr_t)self;
+            static uintptr_t logged[16]; static int nlogged;
+            int seen = 0;
+            for (int k = 0; k < nlogged; k++) if (logged[k] == (uintptr_t)self) seen = 1;
+            if (!seen && nlogged < 16) { logged[nlogged++] = (uintptr_t)self; logf_("seats: button of 0x%llX turned on for the guest", (unsigned long long)(uintptr_t)self); }
+        }
         return 1;
     }
     return r;
@@ -2436,7 +2446,7 @@ static void detour_exec_possess(void *ctx, void *stack, void *result) {
     int to_cam = pawn && seat_in(g_seat_cams, g_seat_ncam, pawn);
     if (to_cam || (pawn && g_seat_cam)) {
         uintptr_t target = to_cam ? pawn : (g_seat_me ? g_seat_me : pawn);
-        if (seat_log()) logf_("seats: Possess 0x%llX on the guest -> local restart with 0x%llX (%s)", (unsigned long long)pawn, (unsigned long long)target, to_cam ? "sitting down" : "standing up");
+        if (seat_log2()) logf_("seats: Possess 0x%llX on the guest -> local restart with 0x%llX (%s)", (unsigned long long)pawn, (unsigned long long)target, to_cam ? "sitting down" : "standing up");
         g_seat_cam = to_cam ? pawn : 0;
         ((pawn_fn)vt[VT_CLIENT_RESTART / 8])(ctx, (void *)target);
         return;
@@ -2451,7 +2461,7 @@ static void detour_exec_ack(void *ctx, void *stack, void *result) {
             uintptr_t p = *(uintptr_t *)locals;
             // Controller::Pawn +0x388: 11-06 22:30 this also dropped the host's own seat cameras, which are real on the server
             if (!p || (seat_in(g_seat_cams, g_seat_ncam, p) && *(uintptr_t *)((uintptr_t)ctx + 0x388) != p)) {
-                if (seat_log()) logf_("seats: the guest's acknowledge of 0x%llX dropped (his seat camera)", (unsigned long long)p);
+                if (seat_log2()) logf_("seats: the guest's acknowledge of 0x%llX dropped (his seat camera)", (unsigned long long)p);
                 return;
             }
         }
