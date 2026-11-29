@@ -4784,12 +4784,52 @@ function introHostTick()
                     end) end)
                 end
                 fsToGuests(string.format("CoopIntro:%s:%.2f:%s", n, pos, bstr))
+                pcall(function() introLogSlots("our intro", introSlots(sp)) end)
                 log(string.format("memory intro: ours %s plays (at %.2f s of %.1f) -> his PC plays it too", n, pos, try(function() return sp:GetLength() end) or -1))
             end
         end
     end
 end
 giIntro = nil
+-- (11-29 08:46 round 6) his mesh ran on the intro's AnimSequencerInstance for the whole intro, like the host's, and still did not move:
+-- the host's character is male (ABP_PlayerMale), his is female (ABP_PlayerFemale), and an animation made for one skeleton does not play
+-- on the other. A female player can do this memory alone, so the intro most likely holds a slot per gender and the level script picks
+-- one. The sequence's slots (possessables) with their tracks are logged on both PCs, and his PC takes the other player slot when his
+-- character's gender is not the host's.
+function introSlots(sp)
+    local out = {}
+    local seq = try(function() return sp.Sequence end)
+    local ms = valid(seq) and try(function() return seq.MovieScene end) or nil
+    if not valid(ms) then return out end
+    pcall(function() ms.Possessables:ForEach(function(_, e)
+        local q = e:get()
+        local g, pg = q.Guid, q.ParentGuid
+        local cls = try(function() return name(q.PossessedObjectClass) end) or "?"
+        out[#out + 1] = { A = g.A, B = g.B, C = g.C, D = g.D, name = try(function() return q.Name:ToString() end) or "?", cls = cls,
+            top = (pg.A == 0 and pg.B == 0 and pg.C == 0 and pg.D == 0) }
+    end) end)
+    local tracks = {}
+    pcall(function() ms.ObjectBindings:ForEach(function(_, e)
+        local b = e:get()
+        local g = b.ObjectGuid
+        local names = {}
+        pcall(function() b.Tracks:ForEach(function(_, t) local tt = t:get(); names[#names + 1] = valid(tt) and name(tt) or "?" end) end)
+        tracks[string.format("%d,%d,%d,%d", g.A, g.B, g.C, g.D)] = table.concat(names, " ")
+    end) end)
+    for _, o in ipairs(out) do o.tracks = tracks[string.format("%d,%d,%d,%d", o.A, o.B, o.C, o.D)] or "" end
+    return out
+end
+function introLogSlots(who, slots)
+    for i, o in ipairs(slots) do
+        log(string.format("memory intro: %s slot %d %s (%s)%s id %d,%d,%d,%d tracks: %s", who, i, o.name, o.cls, o.top and "" or " (part)", o.A, o.B, o.C, o.D, o.tracks):sub(1, 420))
+    end
+    if #slots == 0 then log("memory intro: " .. who .. " no slots readable") end
+end
+function introGender(q)
+    local an = valid(q) and try(function() return name(q.Mesh:GetAnimInstance()) end) or ""
+    if an:find("Female", 1, true) then return "F" elseif an:find("Male", 1, true) then return "M" end
+    return "?"
+end
 function introOthers()
     local out = {}
     local mine = try(function() return localPC().Pawn:GetAddress() end)
@@ -4812,6 +4852,28 @@ function introGuestStart(n, pos, bind)
     local A, B, C, D, sid, spc = (bind or ""):match("^(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+)$")
     giIntro = { a = got, sp = sp, at = os.clock(), hidden = hidden, n = n,
         bind = A and { SequenceID = tonumber(sid), Space = tonumber(spc), Guid = { A = tonumber(A), B = tonumber(B), C = tonumber(C), D = tonumber(D) } } or nil }
+    local slots = {}
+    pcall(function() slots = introSlots(sp) end)
+    pcall(introLogSlots, "our copy's", slots)
+    local myG, hostG = introGender(try(function() return localPC().Pawn end)), "?"
+    for _, q in ipairs(introOthers()) do local hg = introGender(q); if hg ~= "?" then hostG = hg end end
+    if giIntro.bind and myG ~= "?" and hostG ~= "?" and myG ~= hostG then
+        local hb, pick = giIntro.bind.Guid, nil
+        for _, o in ipairs(slots) do
+            local same = o.A == hb.A and o.B == hb.B and o.C == hb.C and o.D == hb.D
+            if o.top and not same and (o.cls:find("Player", 1, true) or o.cls:find("Character", 1, true) or o.name:find("Player", 1, true) or o.name:find("PC", 1, true)) then
+                pick = o; break
+            end
+        end
+        if pick then
+            giIntro.bind = { SequenceID = giIntro.bind.SequenceID, Space = giIntro.bind.Space, Guid = { A = pick.A, B = pick.B, C = pick.C, D = pick.D } }
+            log("memory intro: our character is " .. myG .. ", the host's " .. hostG .. " -> we take the slot " .. pick.name .. " (" .. pick.cls .. ")")
+        else
+            log("memory intro: our character is " .. myG .. ", the host's " .. hostG .. " -> no other player slot found, the host's slot stays")
+        end
+    else
+        log("memory intro: our character is " .. myG .. ", the host's " .. hostG .. " -> the host's slot")
+    end
     log(string.format("memory intro: the host's intro %s -> ours plays from %.2f s (Play %s, position %s, length %.1f), %d other character(s) hidden here, binding %s",
         n, (pos or 0) + 0.15, ok and "ok" or tostring(e):sub(1, 80), ok2 and "ok" or "failed", try(function() return sp:GetLength() end) or -1, #hidden,
         A and bind or "none"))
