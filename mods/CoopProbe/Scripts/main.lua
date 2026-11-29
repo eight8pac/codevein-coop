@@ -5193,7 +5193,9 @@ function introGuestTick()
                     -- (round 13) with the host placing us too, we take its exact place (the host's character here was still at its height
                     -- before the intro, 108 instead of 0)
                     if iniHas("memory_intro_hostplace=1") and g.hostSpot then g.spot = g.hostSpot end
-                    if g.spot then introPlace(g, me, "start") else log("memory intro: no intro place known here") end
+                    -- (round 14) early mode: the host's move puts us next to it before the screens lift; no place of our own
+                    if iniHas("memory_intro_early=1") then g.spot = nil end
+                    if g.spot then introPlace(g, me, "start") else log("memory intro: our character stays where the game put it (" .. miLoc(try(function() return me:K2_GetActorLocation() end)) .. ")") end
                     g.direct = true
                     okb = introDirectApply(g, me, "start")
                 else
@@ -5257,7 +5259,8 @@ function arrGateTick()
             local lifted = lf ~= nil
             if lf then lf:close() end
             if not iniHas("memory_intro_direct=1") then why = arrRestoreBusy()
-            elseif not lifted and now - (arrMineAt or now) < 4 then why = "our loading screen has not lifted yet" end
+            elseif not lifted and now - (arrMineAt or now) < 4 then why = "our loading screen has not lifted yet"
+            elseif iniHas("memory_intro_early=1") and now - (arrMineAt or now) < 8 then why = arrRestoreBusy() end
             goOwn, goHis = not why, not why
         elseif gs == 1 then why = "his PC is still loading its memory"
         elseif now - (arrMineAt or now) > 5 then goOwn = true
@@ -5537,11 +5540,17 @@ function guestRestoreTick()
                 log("guest restore: our new character " .. name(our) .. " is here -> his PC reports once it has loaded and sees it")
             end
             local rep = e.askedAt and grReadyAt and grReadyAt >= e.askedAt
+            -- (11-29 09:48 round 14: his own character could not be moved onto the intro place, by his PC or by ours, while our restore held
+            -- it at its old spot) memory_intro_early=1: at the memory start his move next to us comes at once, before the screens lift: his
+            -- memory loaded (his memory gate ready, kind 2) counts as his report
+            local memReady = iniHas("memory_intro_early=1") and arrGuest and arrGuest.k == 2 and (arrGuest.s == 2 or arrGuest.s == 3)
+                and os.clock() - (arrGuest.readyAt or arrGuest.at or 0) < 20
+            if memReady and not rep then rep = true; if not e.memLogged then e.memLogged = true; log("guest restore: his memory is loaded -> his move now, before the screens lift") end end
             -- (11-27 22:23) not while our blood code scene runs: his new character arrived on his PC in the middle of it, his view lost the
             -- scene's overlay and he saw both of us standing in the air (the scene's invisible floor); his move comes when ours ends
             local bcBusy = busySent == true
             -- (11-29) while our memory intro plays (memory_intro_direct) his move waits too: his PC plays the intro on his character
-            if iniHas("memory_intro_direct=1") and introHostPlaying() then
+            if iniHas("memory_intro_direct=1") and not iniHas("memory_intro_early=1") and introHostPlaying() then
                 if not e.introLogged then e.introLogged = true; log("guest restore: our memory intro plays -> his move waits until it is over") end
                 bcBusy = true
             end
@@ -5588,6 +5597,8 @@ function guestRestoreTick()
         end
         local done = false
         local due = e.held and ((grReadyAt and grReadyAt >= e.heldAt) or os.clock() - e.heldAt > 20)
+        if e.held and not due and iniHas("memory_intro_early=1") and arrGuest and arrGuest.k == 2 and os.clock() - e.heldAt > 0.5
+            and os.clock() - (arrGuest.readyAt or arrGuest.at or 0) < 25 then due = true end
         if due and valid(e.held) and not grFloorGate(e) then due = false end
         if due then
             if valid(e.held) then
