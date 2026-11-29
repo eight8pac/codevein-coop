@@ -4842,7 +4842,10 @@ function introHostTick()
                         if bstr == "" then bstr = line end
                     end) end)
                 end
-                fsToGuests(string.format("CoopIntro:%s:%.2f:%s", n, pos, bstr))
+                -- (11-29 09:42 round 13) and our intro place: his PC sets the same place (ours alone did not reach his PC: his character's
+                -- place gets there only as a correction to his moves, and he does not move during the intro)
+                local pstr = hostIntroPlace and string.format("|%.1f,%.1f,%.1f,%.1f", hostIntroPlace.l.X, hostIntroPlace.l.Y, hostIntroPlace.l.Z, hostIntroPlace.r.Yaw) or ""
+                fsToGuests(string.format("CoopIntro:%s:%.2f:%s%s", n, pos, bstr, pstr))
                 pcall(function() introLogSlots("our intro", introSlots(sp)) end)
                 -- the recorder (memory_intro_trace=1) follows our own intro too, also without co-op
                 if iniHas("memory_intro_trace=1") and not miAt then miAt, miLast = os.clock(), {}; log("memory intro: recording 25 s (our intro started)") end
@@ -5016,8 +5019,12 @@ function introGuestStart(n, pos, bind)
     for _, q in ipairs(introOthers()) do
         if pcall(function() q:SetActorHiddenInGame(true) end) then hidden[#hidden + 1] = q end
     end
+    local placeStr
+    bind, placeStr = (bind or ""):match("^([^|]*)|?(.*)$")
     local A, B, C, D, sid, spc = (bind or ""):match("^(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+)$")
+    local px, py, pz, pyaw = (placeStr or ""):match("^(%-?[%d%.]+),(%-?[%d%.]+),(%-?[%d%.]+),(%-?[%d%.]+)$")
     giIntro = { a = got, sp = sp, at = os.clock(), hidden = hidden, n = n,
+        hostSpot = px and { l = { X = tonumber(px), Y = tonumber(py), Z = tonumber(pz) }, r = { Pitch = 0, Yaw = tonumber(pyaw), Roll = 0 } } or nil,
         bind = A and { SequenceID = tonumber(sid), Space = tonumber(spc), Guid = { A = tonumber(A), B = tonumber(B), C = tonumber(C), D = tonumber(D) } } or nil }
     local slots = {}
     pcall(function() slots = introSlots(sp) end)
@@ -5183,8 +5190,10 @@ function introGuestTick()
                     local hl = valid(host) and try(function() return host:K2_GetActorLocation() end) or nil
                     local hr = valid(host) and try(function() return host:K2_GetActorRotation() end) or nil
                     g.spot = hl and hr and { l = { X = hl.X, Y = hl.Y, Z = hl.Z }, r = { Pitch = hr.Pitch, Yaw = hr.Yaw, Roll = hr.Roll } } or nil
-                    if iniHas("memory_intro_hostplace=1") then g.spot = nil; log("memory intro: the host puts our character on its intro place")
-                    elseif g.spot then introPlace(g, me, "start") else log("memory intro: no host character here to take the intro place from") end
+                    -- (round 13) with the host placing us too, we take its exact place (the host's character here was still at its height
+                    -- before the intro, 108 instead of 0)
+                    if iniHas("memory_intro_hostplace=1") and g.hostSpot then g.spot = g.hostSpot end
+                    if g.spot then introPlace(g, me, "start") else log("memory intro: no intro place known here") end
                     g.direct = true
                     okb = introDirectApply(g, me, "start")
                 else
