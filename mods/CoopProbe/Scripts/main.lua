@@ -3788,12 +3788,25 @@ function partnerTalkScenes(now)
             local a = try(function() return sa:GetAddress() end)
             if a and not stTalkDone[a] then
                 stTalkDone[a] = true
-                local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
-                local ok, e = pcall(function() sm:FinishScenario(sa) end)
-                local pc = localPC()
-                if valid(pc) then pcall(function() pc:ClearAllTemporaryInputMask() end) end
-                pcall(votePopup, "The host continues the story here")
-                log("story talk: " .. cls .. " is a story conversation -> left to the host (FinishScenario " .. (ok and "ok" or tostring(e):sub(1, 80)) .. ")")
+                if iniHas("guest_story_talk_end=1") then
+                    -- (the 11-28 first version, now only with guest_story_talk_end=1) the conversation is ended at once
+                    local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+                    local ok, e = pcall(function() sm:FinishScenario(sa) end)
+                    local pc = localPC()
+                    if valid(pc) then pcall(function() pc:ClearAllTemporaryInputMask() end) end
+                    pcall(votePopup, "The host continues the story here")
+                    log("story talk: " .. cls .. " is a story conversation -> left to the host (FinishScenario " .. (ok and "ok" or tostring(e):sub(1, 80)) .. ")")
+                else
+                    -- (11-29, owner: "just one line of dialogue ... causes the pop up to appear ... i think its better if you just let the guest
+                    -- do whatever they want but make a message appear on the top left of the screen (same place/text/font as the sending
+                    -- distress signal) that says that the host will have to continue from there") the conversation runs; the game's network
+                    -- message (top left, like the distress signal's) says that the host continues the story
+                    local uih = StaticFindObject("/Script/Extensions.Default__UIHelper")
+                    local wc = localPC()
+                    local okm, em = false, "no UIHelper / world context"
+                    if valid(uih) and valid(wc) then okm, em = pcall(function() uih:ShowNetworkMessage(wc, FText("The host will continue the story from here"), 6.0) end) end
+                    log("story talk: " .. cls .. " is a story conversation -> it runs, notice shown " .. tostring(okm) .. (okm and "" or (" (" .. tostring(em):sub(1, 100) .. ")")))
+                end
             end
         end
     end
