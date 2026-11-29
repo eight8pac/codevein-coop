@@ -4510,6 +4510,10 @@ end
 -- (11-26 20:36) the guest's rotten Mistle: his animation played on the host's copy of him, but the host was far away and the engine
 -- does not tick a character nobody sees, so the animation's cue (which releases the map) never fired until the host came near. On the
 -- host the guests' character meshes therefore always tick their pose (MeshComponentUpdateFlag AlwaysTickPose 1; the cues fire).
+-- (11-29 15:00, owner: "he was phasing in the home base as well, but walking out of the host's line of sight fixed it") the guests' meshes
+-- start at 0 (AlwaysTickPoseAndRefreshBones); setting 1 LOWERED that to "refresh the bones only while rendered", on the host only (where
+-- the phasing shows), so his pose and bounds depended on the host's view after every new character / move. Now the flag is only ever
+-- raised to 0 (always tick and always refresh the bones), which still fires the cues.
 hgmAt, hgmDone = -1000, {}
 function hostGuestMeshTick()
     local now = os.clock()
@@ -4520,11 +4524,12 @@ function hostGuestMeshTick()
     for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
         local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
         local m = valid(g) and try(function() return g.Mesh end)
-        if valid(m) and try(function() return m.MeshComponentUpdateFlag end) ~= 1 then
-            local before = try(function() return m.MeshComponentUpdateFlag end)
-            local ok = pcall(function() m.MeshComponentUpdateFlag = 1 end)
+        local uf = valid(m) and try(function() return m.MeshComponentUpdateFlag end)
+        if type(uf) == "number" and uf ~= 0 then
+            local before = uf
+            local ok = pcall(function() m.MeshComponentUpdateFlag = 0 end)
             local n = name(g)
-            if not hgmDone[n] then hgmDone[n] = true; log("guest animation: " .. n .. "'s mesh ticks its pose also when we do not see it (update flag " .. tostring(before) .. " -> 1) " .. tostring(ok)) end
+            if not hgmDone[n] then hgmDone[n] = true; log("guest animation: " .. n .. "'s mesh always ticks and refreshes its bones, seen or not (update flag " .. tostring(before) .. " -> 0) " .. tostring(ok)) end
         end
     end
 end
@@ -5544,6 +5549,66 @@ end
 -- Conversations stay personal; when the host's story moves on outside a scene, the guest's indicator line says so ("The host continued
 -- the story"), at most once a minute.
 flowQueue, flowOwn, flowLastAt, flowAt = {}, {}, -1000, 0
+-- (11-29 15:10, hb7: the shared e02175 left the guest on its loading screen: he started preparing after the host had finished, and the
+-- game's handshake never counted his models as ready) host: while CoopNative.flowhold exists our cutscene preparation does not finish
+-- (CoopNative); written when we share a scene, removed on the guest's "preparing" report or after 12 s.
+-- guest: if his copy has not played when the host skips, or 25 s after it started, his copy is ended the way the game ends a scene
+-- (DeleteFlowDiagram, DestoryLargePoly, ForceQuitScenario, ClearAllTemporaryInputMask) and his screen comes back.
+flowHoldAt, flowShared, flowSkipAt = nil, nil, nil
+os.remove(WIN64 .. "\\plugins\\CoopNative.flowhold")
+function flowHoldSet(on)
+    local fp = WIN64 .. "\\plugins\\CoopNative.flowhold"
+    if on then
+        local f = io.open(fp, "w")
+        if f then f:write("1"); f:close() end
+        flowHoldAt = os.clock()
+    else
+        os.remove(fp)
+        flowHoldAt = nil
+    end
+end
+function flowHoldTick(now)
+    if not flowHoldAt then return end
+    local g = arrGuest
+    if g and g.at >= flowHoldAt and (g.s or 0) >= 1 then
+        log(string.format("story scene: the guest's copy prepares (%.1f s) -> our preparation goes on", now - flowHoldAt))
+        flowHoldSet(false)
+    elseif now - flowHoldAt > 12 then
+        log("story scene: no report from the guest's copy in 12 s -> our preparation goes on")
+        flowHoldSet(false)
+    end
+end
+function flowGuestEnd(why)
+    local sh = flowShared
+    sh.done = true
+    local pc = localPC()
+    local pawn = valid(pc) and try(function() return pc.Pawn end) or nil
+    local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+    local del = 0
+    for _, o in ipairs(FindAllOf(sh.cls) or {}) do
+        if valid(o) and not name(o):find("Default__", 1, true) and pcall(function() sm:DeleteFlowDiagram(pc, o) end) then del = del + 1 end
+    end
+    local okd = pcall(function() sm:DestoryLargePoly(pc) end)
+    local okq = valid(pawn) and pcall(function() sm:ForceQuitScenario(pawn, 0) end)
+    if valid(pc) then pcall(function() pc:ClearAllTemporaryInputMask() end) end
+    local ctx = valid(pawn) and try(function() return pawn:GetAddress() end) or (valid(pc) and try(function() return pc:GetAddress() end))
+    local lifted = ctx and tpfadeSendG and tpfadeSendG(ctx, false)
+    log(string.format("story scene: our copy of %s did not play (%s) -> ended: %d flow(s) deleted, large poly %s, quit %s, screen lift %s", sh.cls, why, del,
+        tostring(okd), tostring(okq), tostring(lifted)))
+end
+function flowGuestNetTick(now)
+    local sh = flowShared
+    if not sh or sh.done then return end
+    local st = arrRead()
+    if st == 1 or st == 2 then sh.prep = true end
+    if sh.prep and st == 0 then
+        sh.done = true
+        log(string.format("story scene: our copy of %s plays (%.1f s after its start)", sh.cls, now - sh.at))
+        return
+    end
+    if flowSkipAt and flowSkipAt > sh.at then pcall(flowGuestEnd, "the host skipped")
+    elseif now - sh.at > 25 then pcall(flowGuestEnd, "25 s after its start") end
+end
 flowPosLast, flowPosAt, flowLineAt = nil, 0, -1000
 function flowReadOwn()
     local fp = WIN64 .. "\\plugins\\CoopNative.flowexec"
@@ -5569,12 +5634,14 @@ function flowShareTick()
         flowOwn[e.cls], flowLastAt = now, now
         if host and e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") then
             pcall(fsToGuests, "CoopFlow:" .. e.path)
-            log("story scene: our game started " .. e.cls .. " -> shared with the guests")
+            if #(fsGuests() or {}) > 0 then flowHoldSet(true) end
+            log("story scene: our game started " .. e.cls .. " -> shared with the guests" .. (flowHoldAt and " (our preparation waits for their copy)" or ""))
         elseif not host then
             log("story scene: our game started " .. e.cls .. " itself (" .. (e.ok and "ok" or "refused") .. ")")
         end
     end
-    if host then return end
+    if host then pcall(flowHoldTick, now); return end
+    pcall(flowGuestNetTick, now)
     -- the guest: the host's scenes
     local keep = {}
     for _, q in ipairs(flowQueue) do
@@ -5623,6 +5690,7 @@ function flowGuestStart(path, cls)
     if not valid(clsObj) then log("story scene: " .. cls .. " -> class not found here (" .. path .. "), not started") return end
     local okx, rx = pcall(function() return sm:ExecuteFlowDiagram(pc, clsObj) end)
     flowLastAt = os.clock()
+    if okx and rx then flowShared = { cls = cls, at = os.clock(), prep = false, done = false } end
     log(string.format("story scene: the host's %s -> started here (our conversation open %s, quit %s; ExecuteFlowDiagram %s)", cls, tostring(playing), quit,
         okx and tostring(rx) or ("ERROR " .. tostring(rx):sub(1, 80))))
 end
@@ -6761,6 +6829,9 @@ pcall(function()
     end)
 end)
 local function tpfadeSend(ctx, on)
+    return tpfadeSendG(ctx, on)
+end
+function tpfadeSendG(ctx, on)
     local c = io.open(WIN64 .. "\\plugins\\CoopNative.cmd", "a")
     if not c then return false end
     c:write(string.format("tpfade %X %d%s\n", ctx, on and 1 or 0, tpUsageArg())); c:close()
@@ -6773,6 +6844,12 @@ pcall(function()
     RegisterHook("/Script/Extensions.ScenarioPlayerComponent:MulticastSetReadyToPlay", function(ctx, b)
         local v = try(function() return b:get() end)
         if v ~= nil then tpfReady[v and "host" or "guest"] = true end
+        if iniHas("story_scene_share=1") then log("handshake: MulticastSetReadyToPlay(" .. tostring(v) .. ") on " .. tostring(try(function() return name(ctx:get()) end))) end
+    end)
+    RegisterHook("/Script/Extensions.ScenarioPlayerComponent:ServerSetReadyToPlay", function(ctx, b)
+        if iniHas("story_scene_share=1") then
+            log("handshake: ServerSetReadyToPlay(" .. tostring(try(function() return b:get() end)) .. ") on " .. tostring(try(function() return name(ctx:get()) end)))
+        end
     end)
 end)
 local function arrivalTick(helper)
@@ -7279,6 +7356,7 @@ local function sceneRelay()
             if text == "CoopMemoryEnd" then memEndHoldUntil = os.clock() + 180; memEndRelayAt = os.clock() end
             if text == "CoopMemoryStart" then pcall(guestWalkRelease) end
         elseif text == "CoopSkip" then
+            flowSkipAt = os.clock()
             local comp = FindFirstOf("SkipEventUIComponent")
             -- (11-29, the 11-28 08:28 round: the host's skip came 0.9 s late, after his cutscene had ended, and skipped his blood code
             -- screen; he went straight into the Home Base cutscene) skip_only_in_cutscene=1: the host's skip counts only while a cutscene

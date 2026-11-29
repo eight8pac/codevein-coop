@@ -3812,6 +3812,57 @@ static uint8_t detour_flow_exec(void *ctx, void *cls) {
     if (f) { fprintf(f, "%llu %u %s.%s\n", (unsigned long long)GetTickCount64(), r, pn, cn); fclose(f); }
     return r;
 }
+// (11-29 15:10, hb7: the shared e02175 left the guest on its loading screen) the game's own scene-start handshake: a PC whose models are
+// ready reports it (models-ready callback 0x14706C6A0 -> ScenarioPlayerComponent 0x140B50130 = ServerSetReadyToPlay; without the
+// component the flag is set locally, 0x140914130 -> 0x147087C80: scenario manager +0x20C own / +0x20D partner). The Home Base scene that
+// worked had the guest preparing 2.6 s BEFORE the host, and his "own ready" came 15 ms after the host's preparation finished; with
+// e02175 he started preparing after the host had finished, and his "own ready" never came. So for a shared story scene the host's
+// preparation does not finish until the guest's copy prepares too: while CoopNative.flowhold exists (CoopProbe writes it when it
+// shares a scene and removes it on the guest's "preparing" report, 12 s at most) the host's cutscene wait is not updated; 15 s at
+// most here as well.
+static int arr_flow_hold(ULONGLONG now, uintptr_t self) {
+    static ULONGLONG checked, since; static int on; static uintptr_t cur;
+    if (now - checked >= 100) {
+        checked = now;
+        char fp[MAX_PATH + 32];
+        snprintf(fp, sizeof fp, "%sCoopNative.flowhold", g_dir);
+        on = GetFileAttributesA(fp) != INVALID_FILE_ATTRIBUTES;
+    }
+    if (!on) { cur = 0; return 0; }
+    if (self != cur) { cur = self; since = now; logf_("arrival gate: shared story scene -> our cutscene preparation waits until the guest's copy prepares too"); }
+    if (now - since > 15000) {
+        static uintptr_t capped;
+        if (capped != self) { capped = self; logf_("arrival gate: shared story scene: 15 s without the guest's copy -> our preparation goes on"); }
+        return 0;
+    }
+    return 1;
+}
+// study (story_scene_share=1, both PCs): the handshake's steps
+#define ADDR_MODELS_READY 0x14706C6A0ULL
+#define ADDR_SET_READY 0x140914130ULL
+#define ADDR_READY_NOTIFY 0x140B50130ULL
+typedef void (*mready_fn)(void *iface);
+typedef void (*setready_fn)(void *ctx, uint8_t own);
+typedef void (*rnotify_fn)(void *comp, uint8_t own);
+static mready_fn g_orig_mready;
+static setready_fn g_orig_setready;
+static rnotify_fn g_orig_rnotify;
+static volatile LONG g_ready_logs;
+static void detour_mready(void *iface) {
+    uintptr_t a = iface ? (uintptr_t)iface - 0x428 : 0;
+    char nm[96] = "?";
+    if (a && ac_is_obj(a)) ac_name(a, nm, sizeof nm);
+    if (InterlockedIncrement(&g_ready_logs) <= 400) logf_("HANDSHAKE models ready on %s 0x%llX", nm, (unsigned long long)a);
+    g_orig_mready(iface);
+}
+static void detour_setready(void *ctx, uint8_t own) {
+    if (InterlockedIncrement(&g_ready_logs) <= 400) logf_("HANDSHAKE ready flag set here directly: %s", own ? "own (+0x20C)" : "partner (+0x20D)");
+    g_orig_setready(ctx, own);
+}
+static void detour_rnotify(void *comp, uint8_t own) {
+    if (InterlockedIncrement(&g_ready_logs) <= 400) logf_("HANDSHAKE ready sent through the scenario player component 0x%llX: %s", (unsigned long long)(uintptr_t)comp, own ? "own" : "partner");
+    g_orig_rnotify(comp, own);
+}
 static void arr_wait_update(int kind, void *self, void *resp, dtupd_fn orig) {
     uintptr_t r = (uintptr_t)resp;
     if (!g_arr_on || !g_coop_on || !r || !readable(r + 0x68, 0x10)) { orig(self, resp); return; }
@@ -3851,6 +3902,7 @@ static void arr_wait_update(int kind, void *self, void *resp, dtupd_fn orig) {
         arr_publish();
     }
     g_arr_last_upd = now;
+    if (kind == 1 && arr_flow_hold(now, (uintptr_t)self)) return;   // shared story scene: not finished before the guest's copy prepares
     int n0 = *(volatile int *)(r + 0x68);
     uint8_t rm0 = *(volatile uint8_t *)(r + 0x70);
     orig(self, resp);
@@ -5957,7 +6009,10 @@ static DWORD WINAPI worker(LPVOID unused) {
       install("DitherApply", ADDR_DITHER_APPLY, "\xE9\xCB\x32\x96\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_dapply, (void **)&g_orig_dapply);
       install("DitherFrameCheck", ADDR_DITHER_CHECK, "\x40\x57\x48\x83\xEC\x20\x80\xB9\x14\x0A\x00\x00\x00\x48\x89\xCF", detour_dcheck, (void **)&g_orig_dcheck); } }
     { char fini[8192]; if (read_small_file("CoopNative.ini", fini, sizeof fini) && strstr(fini, "story_scene_share=1"))
-        install("FlowExecute", ADDR_FLOW_EXEC, "\xE9\x3B\x27\x74\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_flow_exec, (void **)&g_orig_flow_exec); }
+    { install("FlowExecute", ADDR_FLOW_EXEC, "\xE9\x3B\x27\x74\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_flow_exec, (void **)&g_orig_flow_exec);
+      install("ModelsReady", ADDR_MODELS_READY, "\x48\x89\x5C\x24\x08\x48\x89\x6C\x24\x10\x48\x89\x74\x24\x18\x57", detour_mready, (void **)&g_orig_mready);
+      install("ReadyFlagSet", ADDR_SET_READY, "\xE9\x4B\x3B\x77\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_setready, (void **)&g_orig_setready);
+      install("ReadyNotify", ADDR_READY_NOTIFY, "\xE9\x3B\x04\x3B\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_rnotify, (void **)&g_orig_rnotify); } }
     install("PolyPrepareWait", ADDR_POLY_WAIT_UPDATE, "\xE9\xCB\x32\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_pw_update, (void **)&g_orig_pw_update);
     install("MemoryResidueWait", ADDR_MEM_WAIT_UPDATE, "\xE9\x4B\x2F\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_mw_update, (void **)&g_orig_mw_update);
     install("InterfaceLookup", ADDR_IFACE_LOOKUP, "\xE9\x1B\xD5\x45\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_ifl, (void **)&g_orig_ifl);
