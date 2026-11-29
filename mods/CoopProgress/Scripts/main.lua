@@ -357,6 +357,17 @@ local function reloadWorldProgress()
     if not reloadAt or os.time() < reloadAt then return end
     reloadAt = nil
     if iniHas("progress_reload=0") then journal("GUEST", "world progress reload skipped (progress_reload=0)"); return end
+    -- (11-29 15:20, codevein-coop hb8) at Home Base the reload rebuilt the guest's NPC layout with the host's newest story state in the
+    -- middle of the visit (5 times; after e02300 the later layout: other NPCs, Louis and Yakumo moved, 18 -> 11 seats open), while the
+    -- host's Home Base keeps the layout it loaded with, as in single player. hb_keep_layout=1: no reload at Home Base; the next load
+    -- of a level reads the flags anyway.
+    if iniHas("hb_keep_layout=1") then
+        local fm = FindFirstOf("AppFieldManager")
+        if valid(fm) and try(function() return fm:IsInHideout(fm) end) == true then
+            journal("GUEST", "world progress reload skipped at Home Base (hb_keep_layout=1: it keeps the layout it loaded with, like the host's)")
+            return
+        end
+    end
     local loaders = FindAllOf("ScenarioProgressLoader") or {}
     local done = 0
     for _, l in ipairs(loaders) do

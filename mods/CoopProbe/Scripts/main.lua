@@ -5017,6 +5017,7 @@ function introHostTick()
                 -- place gets there only as a correction to his moves, and he does not move during the intro)
                 local pstr = hostIntroPlace and string.format("|%.1f,%.1f,%.1f,%.1f", hostIntroPlace.l.X, hostIntroPlace.l.Y, hostIntroPlace.l.Z, hostIntroPlace.r.Yaw) or ""
                 fsToGuests(string.format("CoopIntro:%s:%.2f:%s%s", n, pos, bstr, pstr))
+                pcall(floatRecArm)
                 local A1, B1, C1, D1 = bstr:match("^(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+)")
                 hostIntroG = A1 and { sp = sp, bind = { Guid = { A = tonumber(A1), B = tonumber(B1), C = tonumber(C1), D = tonumber(D1) } } } or nil
                 pcall(function() introLogSlots("our intro", introSlots(sp)) end)
@@ -5297,7 +5298,54 @@ function introOthers()
     end
     return out
 end
+-- (11-29 15:25) float recorder, story_scene_share=1 (test copies): for 45 s from the memory intro, the host's character as each PC
+-- has it (host: its own, guest: his copy of it): capsule height, facing, movement mode, the floor piece it stands on (name, height),
+-- the character's base mesh offset and the mesh's offset / facing / height, logged on change (heights in steps of 5, angles of 5)
+floatRecAt, floatRecLast, floatRecList, floatRecListAt = nil, {}, {}, -100
+function floatRecArm() if iniHas("story_scene_share=1") then floatRecAt, floatRecLast, floatRecListAt = os.clock(), {}, -100; log("float rec: recording 45 s") end end
+function floatRecTick()
+    if not floatRecAt then return end
+    local now = os.clock()
+    if now - floatRecAt > 45 then floatRecAt = nil; log("float rec: over"); return end
+    local host = grRoleNow() == 3
+    if now - floatRecListAt > 2 then
+        floatRecListAt = now
+        floatRecList = {}
+        local ma = try(function() return localPC().Pawn:GetAddress() end)
+        for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
+            if valid(q) and not name(q):find("Default__", 1, true) then
+                local isMine = try(function() return q:GetAddress() end) == ma
+                if (host and isMine) or (not host and not isMine) then floatRecList[#floatRecList + 1] = q end
+            end
+        end
+    end
+    local function r5(x) return x and math.floor(x / 5 + 0.5) * 5 or nil end
+    for _, q in ipairs(floatRecList) do
+        if valid(q) then
+            local l = try(function() return q:K2_GetActorLocation() end)
+            local rt = try(function() return q:K2_GetActorRotation() end)
+            local mode = try(function() return q.CharacterMovement.MovementMode end)
+            local b = try(function() return q:GetMovementBase() end)
+            local bl = valid(b) and try(function() return b:K2_GetComponentLocation() end) or nil
+            local bn = valid(b) and (name(b) .. "@" .. tostring(try(function() return name(b:GetOwner()) end))) or "none"
+            local m = try(function() return q.Mesh end)
+            local rl = valid(m) and try(function() return m.RelativeLocation end) or nil
+            local rr = valid(m) and try(function() return m.RelativeRotation end) or nil
+            local wl = valid(m) and try(function() return m:K2_GetComponentLocation() end) or nil
+            local bo = try(function() return q.BaseTranslationOffset end)
+            local line = string.format("cap z %s yaw %s mode %s | floor %s z %s | base off %s | mesh rel z %s yaw %s, world z %s",
+                tostring(r5(l and l.Z)), tostring(r5(rt and rt.Yaw)), tostring(mode), bn, tostring(r5(bl and bl.Z)), tostring(r5(bo and bo.Z)),
+                tostring(r5(rl and rl.Z)), tostring(r5(rr and rr.Yaw)), tostring(r5(wl and wl.Z)))
+            local k = name(q)
+            if floatRecLast[k] ~= line then
+                floatRecLast[k] = line
+                log(string.format("float rec +%.1f s: %s %s %s", now - floatRecAt, host and "our" or "the host's", k, line))
+            end
+        end
+    end
+end
 function introGuestStart(n, pos, bind)
+    pcall(floatRecArm)
     local got
     for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do if valid(a) and name(a) == n then got = a; break end end
     local sp = valid(got) and try(function() return got.SequencePlayer end) or nil
@@ -5555,6 +5603,12 @@ flowQueue, flowOwn, flowLastAt, flowAt = {}, {}, -1000, 0
 -- guest: if his copy has not played when the host skips, or 25 s after it started, his copy is ended the way the game ends a scene
 -- (DeleteFlowDiagram, DestoryLargePoly, ForceQuitScenario, ClearAllTemporaryInputMask) and his screen comes back.
 flowHoldAt, flowShared, flowSkipAt = nil, nil, nil
+-- (11-29 15:25, owner chose "host is pulled in") a story scene the GUEST's own conversation starts (hb8: his Louis press -> his
+-- e02175, stuck on his loading screen until the host started it too) goes to the host with the game's own guest-to-host symbol call
+-- (ScenarioPlayerComponent:ServerSetSyncedSymbols {"CoopFlowGuest", <package>.<class>}); the host starts the same scene the same way
+-- the guest starts the host's (1.2 s, unless its own game started it, one runs or it loads; its open conversation or menu closed first),
+-- and shares its start back as usual (his game sees its own copy and does nothing more).
+flowHostQueue, flowOursAt, flowHostSeenAt = {}, {}, {}
 os.remove(WIN64 .. "\\plugins\\CoopNative.flowhold")
 function flowHoldSet(on)
     local fp = WIN64 .. "\\plugins\\CoopNative.flowhold"
@@ -5638,9 +5692,39 @@ function flowShareTick()
             log("story scene: our game started " .. e.cls .. " -> shared with the guests" .. (flowHoldAt and " (our preparation waits for their copy)" or ""))
         elseif not host then
             log("story scene: our game started " .. e.cls .. " itself (" .. (e.ok and "ok" or "refused") .. ")")
+            local fromShare = (flowOursAt[e.cls] and now - flowOursAt[e.cls] < 5) or (flowHostSeenAt[e.cls] and now - flowHostSeenAt[e.cls] < 5)
+            if e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") and not fromShare and not coopLoading then
+                local pawn = try(function() return localPC().Pawn end)
+                local comp = valid(pawn) and try(function() return pawn.ScenarioPlayer end) or nil
+                local sent = valid(comp) and pcall(function() comp:ServerSetSyncedSymbols({ "CoopFlowGuest", e.path }) end)
+                flowShared = { cls = e.cls, at = now, prep = false, done = false }
+                log("story scene: " .. e.cls .. " started by our own conversation -> sent to the host (" .. tostring(sent) .. ")")
+            end
         end
     end
-    if host then pcall(flowHoldTick, now); return end
+    if host then
+        pcall(flowHoldTick, now)
+        local keepH = {}
+        for _, q in ipairs(flowHostQueue) do
+            local cls = q.path:match("%.([^%.]+)$") or q.path
+            local age = now - q.at
+            if flowOwn[cls] and math.abs(flowOwn[cls] - q.at) < 4 then
+                log("story scene: the guest's " .. cls .. " -> our game started it itself, nothing to do")
+            elseif age < 1.2 then
+                keepH[#keepH + 1] = q
+            elseif age > 8 then
+                log(string.format("story scene: the guest's %s is %.1f s old -> dropped", cls, age))
+            elseif coopLoading then
+                log("story scene: the guest's " .. cls .. " while we load -> left to our level")
+            elseif flowRunning(cls) then
+                log("story scene: the guest's " .. cls .. " is already running here -> nothing to do")
+            else
+                pcall(flowGuestStart, q.path, cls, "the guest's")
+            end
+        end
+        flowHostQueue = keepH
+        return
+    end
     pcall(flowGuestNetTick, now)
     -- the guest: the host's scenes
     local keep = {}
@@ -5669,7 +5753,8 @@ function flowRunning(cls)
     end
     return false
 end
-function flowGuestStart(path, cls)
+function flowGuestStart(path, cls, whose)
+    flowOursAt[cls] = os.clock()
     local pc = localPC()
     local pawn = valid(pc) and try(function() return pc.Pawn end) or nil
     local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
@@ -5690,8 +5775,8 @@ function flowGuestStart(path, cls)
     if not valid(clsObj) then log("story scene: " .. cls .. " -> class not found here (" .. path .. "), not started") return end
     local okx, rx = pcall(function() return sm:ExecuteFlowDiagram(pc, clsObj) end)
     flowLastAt = os.clock()
-    if okx and rx then flowShared = { cls = cls, at = os.clock(), prep = false, done = false } end
-    log(string.format("story scene: the host's %s -> started here (our conversation open %s, quit %s; ExecuteFlowDiagram %s)", cls, tostring(playing), quit,
+    if okx and rx and grRoleNow() ~= 3 then flowShared = { cls = cls, at = os.clock(), prep = false, done = false } end
+    log(string.format("story scene: %s %s -> started here (our conversation open %s, quit %s; ExecuteFlowDiagram %s)", whose or "the host's", cls, tostring(playing), quit,
         okx and tostring(rx) or ("ERROR " .. tostring(rx):sub(1, 80))))
 end
 function flowHostLineTick()
@@ -6822,6 +6907,7 @@ pcall(function()
         local flowPath = text and text:match("^CoopFlow:(.+)$")
         if flowPath and iniHas("story_scene_share=1") then
             flowQueue[#flowQueue + 1] = { path = flowPath, at = os.clock() }
+            flowHostSeenAt[flowPath:match("%.([^%.]+)$") or flowPath] = os.clock()
             log("story scene: the host started " .. (flowPath:match("%.([^%.]+)$") or flowPath))
         end
         local busy = text and text:match("^CoopBusy:(%d)$")
@@ -6845,6 +6931,16 @@ pcall(function()
         local v = try(function() return b:get() end)
         if v ~= nil then tpfReady[v and "host" or "guest"] = true end
         if iniHas("story_scene_share=1") then log("handshake: MulticastSetReadyToPlay(" .. tostring(v) .. ") on " .. tostring(try(function() return name(ctx:get()) end))) end
+    end)
+    RegisterHook("/Script/Extensions.ScenarioPlayerComponent:ServerSetSyncedSymbols", function(ctx, arr)
+        if not iniHas("story_scene_share=1") then return end
+        local list = {}
+        local v = try(function() return arr:get() end)
+        if v then pcall(function() v:ForEach(function(_, e) list[#list + 1] = try(function() return e:get():ToString() end) or "" end) end) end
+        if list[1] == "CoopFlowGuest" and list[2] and list[2] ~= "" then
+            flowHostQueue[#flowHostQueue + 1] = { path = list[2], at = os.clock() }
+            log("story scene: the guest's conversation started " .. (list[2]:match("%.([^%.]+)$") or list[2]))
+        end
     end)
     RegisterHook("/Script/Extensions.ScenarioPlayerComponent:ServerSetReadyToPlay", function(ctx, b)
         if iniHas("story_scene_share=1") then
@@ -11334,6 +11430,7 @@ LoopAsync(200, function()
         if not coopLoading then pcall(storyTimelineTick) end
         if not coopLoading then pcall(hudTraceTick) end
         pcall(flowShareTick)
+        if floatRecAt then pcall(floatRecTick) end
         if not coopLoading then pcall(flowHostLineTick) end
         if next(introBaseCheck) then pcall(introBaseCheckTick) end
         if not coopLoading then pcall(namesTick) end
