@@ -5035,18 +5035,34 @@ function introOtherTick(g)
                 -- (11-29 10:02 round 16: on the guest's screen the host stood half in the floor) the host's intro puts the host's actor at
                 -- the intro's root (z 0), the sequencer makes up for that by itself; played directly, the pose sits a capsule half-height
                 -- too low (bones z 50 instead of 135). On the guest's PC the host's mesh is lifted by that height while the intro plays.
+                -- (11-29 10:26 round 19: lifted, and on his screen the host was on the floor again: a remote character's mesh offset is set
+                -- every frame by the network smoothing from the character's base offset) the base offset itself is lifted
+                -- (Character:CacheInitialMeshOffset), checked every tick, and set back when the intro ends
                 if grRoleNow() ~= 3 and valid(m) then
-                    local rl = try(function() return m.RelativeLocation end)
+                    local bt = try(function() return q.BaseTranslationOffset end)
+                    local rr = try(function() return m.RelativeRotation end)
                     local hh = try(function() return q.CapsuleComponent:GetScaledCapsuleHalfHeight() end) or 0
-                    if rl and hh > 0 then
-                        e.rel = { X = rl.X, Y = rl.Y, Z = rl.Z }
-                        local okl = pcall(function() m:K2_SetRelativeLocation({ X = rl.X, Y = rl.Y, Z = rl.Z + hh }, false, {}, true) end)
-                        log(string.format("memory intro: the host's %s mesh lifted by %.0f for the intro (%s)", name(q), hh, okl and "ok" or "ERROR"))
+                    if bt and rr and hh > 0 then
+                        e.rel = { X = bt.X, Y = bt.Y, Z = bt.Z }
+                        e.relRot = { Pitch = rr.Pitch, Yaw = rr.Yaw, Roll = rr.Roll }
+                        e.lift = { X = bt.X, Y = bt.Y, Z = bt.Z + hh }
+                        local okc = pcall(function() q:CacheInitialMeshOffset(e.lift, e.relRot) end)
+                        local okl = pcall(function() m:K2_SetRelativeLocation(e.lift, false, {}, true) end)
+                        log(string.format("memory intro: the host's %s mesh base lifted by %.0f for the intro (base %s, mesh %s)", name(q), hh, okc and "ok" or "ERROR", okl and "ok" or "ERROR"))
                     end
                 end
             elseif valid(m) then
                 local am = try(function() return m.AnimationMode end)
                 local pl = try(function() return m:IsPlaying() end)
+                if e.lift then
+                    local rl = try(function() return m.RelativeLocation end)
+                    if rl and rl.Z < e.lift.Z - 5 then
+                        pcall(function() q:CacheInitialMeshOffset(e.lift, e.relRot) end)
+                        pcall(function() m:K2_SetRelativeLocation(e.lift, false, {}, true) end)
+                        e.relift = (e.relift or 0) + 1
+                        if e.relift <= 3 then log(string.format("memory intro: the host's mesh was down again (z %.0f) -> lifted again", rl.Z)) end
+                    end
+                end
                 if (am ~= 1 or pl == false) and e.redo < 8 then
                     e.redo = e.redo + 1
                     introDirectApply(g, q, "the other player again (" .. e.redo .. ")")
@@ -5064,7 +5080,10 @@ function introOtherEnd()
         if valid(e.q) then
             pcall(function() e.q.Mesh:Stop() end)
             pcall(function() e.q.Mesh:SetAnimationMode(e.mode or 0) end)
-            if e.rel then pcall(function() e.q.Mesh:K2_SetRelativeLocation(e.rel, false, {}, true) end) end
+            if e.rel then
+                pcall(function() e.q:CacheInitialMeshOffset(e.rel, e.relRot) end)
+                pcall(function() e.q.Mesh:K2_SetRelativeLocation(e.rel, false, {}, true) end)
+            end
             n = n + 1
         end
         introOtherDone[k] = nil
