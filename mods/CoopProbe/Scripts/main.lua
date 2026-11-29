@@ -3814,6 +3814,8 @@ function stFlag(sym)
     return try(function() return sa:GetProgressFlag(pc, sym) end)
 end
 stFlagsSet, stNoticed = {}, {}
+-- (11-29 14:30) the story points of story conversations HE started (io_talk_e02150 -> e02150); only these can bring the notice
+stTalkSyms = {}
 -- (11-29 13:40, after the solo study) the story notice, v3. The game keeps its main story as 195 ordered symbols (DT_ProgressSymbol,
 -- CoopProgress's main_progress.txt); each story conversation sets its own symbol at its end (solo: io_talk_e02150 -> SetProgressFlag
 -- "e02150" 13:36:17, Louis's next talk unlocked 4 s later). In co-op the story is the host's: on the guest that call changes nothing
@@ -3889,6 +3891,10 @@ function stTalkEndTick()
     for fl in txt:gmatch("[^\r\n]+") do
         stFlagsSet[fl] = os.clock()
         local idx = stMain and stMain[fl]
+        if idx and not stNoticed[fl] and not stTalkSyms[fl] then
+            log(string.format("story notice: main story point %d/%d (%s) set by the game here, not by a conversation of ours -> no notice", idx, stMainN, fl))
+            stNoticed[fl] = true
+        end
         if idx and not stNoticed[fl] then
             local have = stFlag(fl)
             local pos = stJournalPos()
@@ -3941,7 +3947,10 @@ function partnerTalkScenes(now)
                     -- (11-29 11:05) GetProgressFlag gave false before and after on his PC; the game's own SetProgressFlag calls (CoopNative.flagset)
                     -- tell whether this conversation set its flag; once per flag per session
                     local sym = lc:match("_talk_(e%d+)")
-                    log("story talk: " .. cls .. " is a story conversation -> it runs (story point " .. tostring(sym) .. " at its end)")
+                    if sym and not stTalkSyms[sym] then
+                        stTalkSyms[sym] = true
+                        log("story talk: " .. cls .. " is a story conversation -> it runs (story point " .. tostring(sym) .. " at its end)")
+                    end
                 end
             end
         end
@@ -5180,7 +5189,10 @@ function introOtherTick(g)
                 -- (Character:CacheInitialMeshOffset), checked every tick, and set back when the intro ends
                 if grRoleNow() ~= 3 and valid(m) then
                     local bt = try(function() return q.BaseTranslationOffset end)
-                    local rr = try(function() return m.RelativeRotation end)
+                    -- (11-29 14:30, owner: "the host is floating for the guest ... not in the correct rotation axis") the rotation from the
+                    -- character's own base (BaseRotationOffset), not from the mesh's smoothed live rotation
+                    local bq = try(function() return q.BaseRotationOffset end)
+                    local rr = bq and quatToRot(bq) or try(function() return m.RelativeRotation end)
                     local hh = try(function() return q.CapsuleComponent:GetScaledCapsuleHalfHeight() end) or 0
                     if bt and rr and hh > 0 then
                         e.rel = { X = bt.X, Y = bt.Y, Z = bt.Z }
@@ -5214,6 +5226,43 @@ function introOtherTick(g)
         end
     end
 end
+function quatToRot(q)
+    local x, y, z, w = q.X, q.Y, q.Z, q.W
+    if not (x and y and z and w) then return nil end
+    local sp = 2 * (w * y - z * x)
+    local pitch = (math.abs(sp) >= 1) and (sp > 0 and 90 or -90) or math.deg(math.asin(sp))
+    local yaw = math.deg(math.atan(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
+    local roll = math.deg(math.atan(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)))
+    return { Pitch = pitch, Yaw = yaw, Roll = roll }
+end
+-- after the intro: the base back, checked again at +1 s and +3 s (the network smoothing places the mesh from the base every frame)
+introBaseCheck = {}
+function introBaseRestore(e, why)
+    local okc = pcall(function() e.q:CacheInitialMeshOffset(e.rel, e.relRot) end)
+    local okl = pcall(function() e.q.Mesh:K2_SetRelativeLocation(e.rel, false, {}, true) end)
+    local bt = try(function() return e.q.BaseTranslationOffset end)
+    local rl = try(function() return e.q.Mesh.RelativeLocation end)
+    log(string.format("memory intro: %s's mesh base %s: wanted z %.1f yaw %.1f -> base z %s, mesh z %s (calls %s/%s)", name(e.q), why, e.rel.Z, e.relRot.Yaw,
+        bt and string.format("%.1f", bt.Z) or "?", rl and string.format("%.1f", rl.Z) or "?", okc and "ok" or "ERROR", okl and "ok" or "ERROR"))
+    return bt and math.abs(bt.Z - e.rel.Z) < 1
+end
+function introBaseCheckTick()
+    local now = os.clock()
+    for k, c in pairs(introBaseCheck) do
+        if not valid(c.e.q) then introBaseCheck[k] = nil
+        elseif now >= c.next then
+            local bt = try(function() return c.e.q.BaseTranslationOffset end)
+            local rl = try(function() return c.e.q.Mesh.RelativeLocation end)
+            local up = (bt and bt.Z > c.e.rel.Z + 5) or (rl and rl.Z > c.e.rel.Z + 40)
+            if up then introBaseRestore(c.e, "still lifted at +" .. c.step .. " s -> set back again")
+            else log(string.format("memory intro: %s's mesh base at +%d s: base z %s, mesh z %s (wanted %.1f) ok", name(c.e.q), c.step,
+                bt and string.format("%.1f", bt.Z) or "?", rl and string.format("%.1f", rl.Z) or "?", c.e.rel.Z)) end
+            if c.step == 0 then c.step, c.next = 1, now + 1
+            elseif c.step == 1 then c.step, c.next = 3, now + 2
+            else introBaseCheck[k] = nil end
+        end
+    end
+end
 function introOtherEnd()
     local n = 0
     for k, e in pairs(introOtherDone) do
@@ -5221,8 +5270,8 @@ function introOtherEnd()
             pcall(function() e.q.Mesh:Stop() end)
             pcall(function() e.q.Mesh:SetAnimationMode(e.mode or 0) end)
             if e.rel then
-                pcall(function() e.q:CacheInitialMeshOffset(e.rel, e.relRot) end)
-                pcall(function() e.q.Mesh:K2_SetRelativeLocation(e.rel, false, {}, true) end)
+                introBaseRestore(e, "set back after the intro")
+                introBaseCheck[k] = { e = e, step = 0, next = os.clock() + 0.1 }
             end
             n = n + 1
         end
@@ -11093,6 +11142,7 @@ LoopAsync(200, function()
         pcall(myDeathTick)
         if not coopLoading then pcall(storyTimelineTick) end
         if not coopLoading then pcall(hudTraceTick) end
+        if next(introBaseCheck) then pcall(introBaseCheckTick) end
         if not coopLoading then pcall(namesTick) end
         if not coopLoading then pcall(enemyStateTick) end
         if not coopLoading then pcall(difficultyTick) end
