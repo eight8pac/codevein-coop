@@ -2628,7 +2628,7 @@ function mapMirrorGuestTick()
             local ck = ioCopies and ioCopies[a]
             if ck then
                 if mmWant[ck] and try(function() return o.bShouldBeVisible end) ~= true and pcall(function() o.bShouldBeVisible = true end) then copiesOn = copiesOn + 1 end
-            elseif itemsOwn and try(function() return o.ItemCount end) ~= nil then
+            elseif itemsOwn and try(function() return o.ItemCount end) ~= nil and isPickup(o) then
                 if try(function() return o.bShouldBeVisible end) == true then pcall(function() o.bShouldBeVisible = false end) end
             else
                 local k = mmKey(o)
@@ -2958,7 +2958,7 @@ function itemGateHostTick()
     for _, c in ipairs(guests) do gk[#gk + 1] = tostring(try(function() return c:GetAddress() end)) end
     gk = table.concat(gk, ",")
     for _, it in ipairs(FindAllOf("FieldTriggerItemBase") or {}) do
-        if valid(it) and not name(it):find("LostExp", 1, true) then
+        if valid(it) and isPickup(it) then
             local k = mmKey(it)
             local hs = try(function() return it.HoldState end)
             local fname = try(function() return it.HoldStateFlagName:ToString() end) or "State"
@@ -2991,6 +2991,23 @@ function itemGateReceive(text)
     if (first or changed) and igLines < 60 then igLines = igLines + 1; log("item gate: the host holds back " .. n .. " level item(s) for its story" .. (n > 0 and (" (" .. (text:match("^[^;]+") or "") .. (n > 1 and " ..." or "") .. ")") or "")) end
 end
 ioSeenAt = {}
+-- (11-29 14:00) what is a level item for item_own: a field trigger that CARRIES an item (ItemArticle set), the game's own definition.
+-- Seats, message boards and story boards (BP_FieldTriggerMessage_C, BP_NextGoalItem_C) share the item base class
+-- (BP_FieldTriggerItemBase_C) but carry no item: item_own hid the guest's level seats and spawned class-default copies without their
+-- seat camera links (radius 200 / scale 1 instead of the level's 20 / 0.5); his presses bound him to a copy, the sit never ran and every
+-- other action stayed locked (hb5 11:16:05 "own copies: 30 spawned, level items hidden: 19"; seat triggers 21 -> 40; worked on 11-09,
+-- before item_own). Leftover: the dropped haze (LostExp) is never an item copy.
+ioSkipLogged = {}
+function isPickup(it)
+    if name(it):find("LostExp", 1, true) then return false end
+    if valid(try(function() return it.ItemArticle end)) then return true end
+    local cn = try(function() return name(it:GetClass()) end) or "?"
+    if not ioSkipLogged[cn] then
+        ioSkipLogged[cn] = true
+        log("items (own save): " .. cn .. " carries no item (seat, message or story board) -> left to the game, never copied or hidden")
+    end
+    return false
+end
 -- Items per player (item_own=1, guest; owner 2026-11-24: "ideally it works similar to the chests, where if the item has already been
 -- picked up in singleplayer, it doesnt show on his end. if i pick up an item, it should still be visible on his end"; then "can't we use
 -- the same function [as for enemy drops]?" -> "lets take the button override out and build the new approach").
@@ -3020,7 +3037,7 @@ function itemOwnTick()
         local ad = valid(it) and try(function() return it:GetAddress() end)
         if ad then
             objs[ad] = it
-            if not ioCopies[ad] and not name(it):find("LostExp", 1, true) then level[#level + 1] = it end
+            if not ioCopies[ad] and isPickup(it) then level[#level + 1] = it end
         end
     end
     local spawned, hiddenNow, picked, removed, freeN, pickedN, errs = 0, 0, 0, 0, 0, 0, nil
@@ -3797,30 +3814,93 @@ function stFlag(sym)
     return try(function() return sa:GetProgressFlag(pc, sym) end)
 end
 stFlagsSet, stNoticed = {}, {}
-function stTalkEndTick()
-    local ff = io.open(WIN64 .. "\\plugins\\CoopNative.flagset", "r")
-    if ff then
-        local txt = ff:read("*a") or ""
-        ff:close(); os.remove(WIN64 .. "\\plugins\\CoopNative.flagset")
-        for fl in txt:gmatch("[^\r\n]+") do stFlagsSet[fl] = os.clock() end
+-- (11-29 13:40, after the solo study) the story notice, v3. The game keeps its main story as 195 ordered symbols (DT_ProgressSymbol,
+-- CoopProgress's main_progress.txt); each story conversation sets its own symbol at its end (solo: io_talk_e02150 -> SetProgressFlag
+-- "e02150" 13:36:17, Louis's next talk unlocked 4 s later). In co-op the story is the host's: on the guest that call changes nothing
+-- (11:16:28 his set, his flag came only with the host's at 11:17:09) and his flags mirror the host's. So: when his game sets a MAIN story
+-- symbol (CoopNative.flagset, the game's own call) that is not set on his PC (= the host has not reached it), the host continues the story
+-- from here. Shown at that moment, once per symbol, in the multiplayer indicator's line (hudNotice), never as a box.
+stMain, stMainN = nil, 0
+function stMainLoad()
+    if stMain then return end
+    stMain = {}
+    local f = io.open(WIN64 .. "\\ue4ss\\Mods\\CoopProgress\\main_progress.txt", "r")
+    if not f then log("story notice: main_progress.txt not found (CoopProgress) -> no main story list") return end
+    for line in f:lines() do
+        local sym = line:match("^[^#][^\t]*\t([^\t\r\n]+)")
+        if sym then stMainN = stMainN + 1; stMain[sym] = stMainN end
     end
-    for a, t in pairs(stTalkOpen) do
-        if not valid(t.sa) then
-            stTalkOpen[a] = nil
-            local setAt = t.sym and stFlagsSet[t.sym]
-            local setNow = setAt and setAt >= (t.at or 0) - 1
-            if not setNow or stNoticed[t.sym] then
-                log("story talk: " .. t.cls .. " is over; story flag " .. tostring(t.sym) .. (setNow and " set again (notice already shown)" or " not set by it") .. " -> no notice")
-                goto stnext
-            end
-            stNoticed[t.sym] = true
-            local uih = StaticFindObject("/Script/Extensions.Default__UIHelper")
-            local wc = localPC()
-            local okm, em = false, "no UIHelper / world context"
-            if valid(uih) and valid(wc) then okm, em = pcall(function() uih:ShowActiveUserMessage(wc, FText("The host continues the story from here"), 6.0) end) end
-            log("story talk: " .. t.cls .. " is over; it set story flag " .. t.sym .. " on our PC -> top-left notice " .. tostring(okm) .. (okm and "" or (" (" .. tostring(em):sub(1, 100) .. ")")))
+    f:close()
+    log("story notice: " .. stMainN .. " main story symbols known")
+end
+-- the multiplayer indicator's line (where "Sending a distress signal..." shows): our text for a few seconds, then what was there before
+hudNoticeState = nil
+function hudNotice(msg, secs)
+    local pick
+    for _, w in ipairs(FindAllOf("WDT_MultiplayIndicator_C") or {}) do
+        if valid(w) and not name(w):find("Default__", 1, true) and valid(try(function() return w.NetworkStateText end)) then
+            if try(function() return w:IsVisible() end) then pick = w; break end
+            pick = pick or w
         end
-        ::stnext::
+    end
+    if not pick then log("story notice: no multiplayer indicator here -> notice not shown") return false end
+    local tb = pick.NetworkStateText
+    local st = { w = pick, tb = tb, until_ = os.clock() + (secs or 6), msg = msg,
+        text = try(function() return tb:GetText():ToString() end) or "", tvis = try(function() return tb:GetVisibility() end), wvis = try(function() return pick:GetVisibility() end) }
+    local ok1 = pcall(function() tb:SetText(FText(msg)) end)
+    pcall(function() tb:SetVisibility(4) end)
+    if not try(function() return pick:IsVisible() end) then pcall(function() pick:SetVisibility(4) end) end
+    hudNoticeState = st
+    log(string.format("story notice: '%s' in the multiplayer indicator %s (set %s, now shown %s; was '%s')", msg, name(pick), tostring(ok1),
+        tostring(try(function() return pick:IsVisible() end)), st.text))
+    return ok1
+end
+function hudNoticeTick()
+    local st = hudNoticeState
+    if not st or os.clock() < st.until_ then return end
+    hudNoticeState = nil
+    if valid(st.tb) and try(function() return st.tb:GetText():ToString() end) == st.msg then
+        pcall(function() st.tb:SetText(FText(st.text)) end)
+        if st.tvis then pcall(function() st.tb:SetVisibility(st.tvis) end) end
+    end
+    if valid(st.w) and st.wvis then pcall(function() st.w:SetVisibility(st.wvis) end) end
+    log("story notice: the multiplayer indicator has its own text again")
+end
+-- his latest main story position from CoopProgress's journal (on the guest it follows the host's synced symbols)
+function stJournalPos()
+    local f = io.open(WIN64 .. "\\ue4ss\\Mods\\CoopProgress\\journal.txt", "rb")
+    if not f then return nil end
+    local size = f:seek("end") or 0
+    f:seek("set", math.max(0, size - 16384))
+    local tail = f:read("*a") or ""
+    f:close()
+    local pos
+    for n in tail:gmatch("\tPOSITION\t(%d+)/") do pos = tonumber(n) end
+    return pos
+end
+function stTalkEndTick()
+    pcall(hudNoticeTick)
+    local ff = io.open(WIN64 .. "\\plugins\\CoopNative.flagset", "r")
+    if not ff then return end
+    local txt = ff:read("*a") or ""
+    ff:close(); os.remove(WIN64 .. "\\plugins\\CoopNative.flagset")
+    if grRoleNow() == 3 or not iniHas("guest_story_talk_host=1") then return end
+    stMainLoad()
+    for fl in txt:gmatch("[^\r\n]+") do
+        stFlagsSet[fl] = os.clock()
+        local idx = stMain and stMain[fl]
+        if idx and not stNoticed[fl] then
+            local have = stFlag(fl)
+            local pos = stJournalPos()
+            local reached = (pos ~= nil and idx <= pos) or (pos == nil and have == true)
+            if not reached then
+                stNoticed[fl] = true
+                log(string.format("story notice: our game set main story point %d/%d (%s); our position %s, flag read %s -> not reached by the host -> notice", idx, stMainN, fl, tostring(pos), tostring(have)))
+                pcall(hudNotice, "The host continues the story from here", 6)
+            else
+                log(string.format("story notice: main story point %d/%d (%s) set here, the host has it already (position %s, flag read %s) -> no notice", idx, stMainN, fl, tostring(pos), tostring(have)))
+            end
+        end
     end
 end
 function partnerTalkScenes(now)
@@ -3861,8 +3941,7 @@ function partnerTalkScenes(now)
                     -- (11-29 11:05) GetProgressFlag gave false before and after on his PC; the game's own SetProgressFlag calls (CoopNative.flagset)
                     -- tell whether this conversation set its flag; once per flag per session
                     local sym = lc:match("_talk_(e%d+)")
-                    stTalkOpen[a] = { sa = sa, cls = cls, sym = sym, at = os.clock() }
-                    log("story talk: " .. cls .. " is a story conversation -> it runs; it sets story flag " .. tostring(sym) .. " at its end")
+                    log("story talk: " .. cls .. " is a story conversation -> it runs (story point " .. tostring(sym) .. " at its end)")
                 end
             end
         end
@@ -4750,15 +4829,19 @@ end
 -- (11-28 21:35, owner: "she's phasing in and out again in the home base") host, Home Base: for 40 s after Home Base mode went on our
 -- copy of a guest character, log every change of what our screen does with it (hidden, mesh visible, its parts on, movement mode)
 hbPhase = {}
+-- (11-29 14:15) also for 60 s after our tp / bringspawn (owner: "he's phased out after you brought him to the boss area"), not only in
+-- Home Base; the native side logs the game's own dither ("PHASE CharaInvisible", "PHASE SetActorHiddenByDither") with phase_trace=1
+phaseArm = -1000
 function hbPhaseTick()
-    if grRoleNow() ~= 3 or not hbInBase() then return end
+    if grRoleNow() ~= 3 then return end
+    if not hbInBase() and os.clock() - phaseArm > 60 then return end
     for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
         local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
         local ga = valid(g) and name(g):find("BP_Player_C", 1, true) and try(function() return g:GetAddress() end) or nil
-        if ga and grHostBaseFor and grHostBaseFor[ga] and name(try(function() return localPC().Pawn end) or g):find("BP_Player_C", 1, true) then
+        if ga and name(try(function() return localPC().Pawn end) or g):find("BP_Player_C", 1, true) then
             local e = hbPhase[ga]
-            if not e then e = { at = os.clock(), last = nil, n = 0 }; hbPhase[ga] = e end
-            if os.clock() - e.at < 40 and e.n < 120 then
+            if not e or e.arm ~= phaseArm then e = { at = os.clock(), last = nil, n = 0, arm = phaseArm }; hbPhase[ga] = e end
+            if os.clock() - e.at < 60 and e.n < 200 then
                 -- (21:45 the host crashed in UE4SS's object search while v1 of this read his old character's AttachChildren during the
                 -- Home Base load) no part list any more, and only once Home Base mode is on this character
                 local m = try(function() return g.Mesh end)
@@ -10656,6 +10739,7 @@ local function probeCommands()
             recEvent("force")
         end
     elseif c == "tp" then
+        phaseArm = os.clock()
         -- 2026-11-03 (owner): the test start position near the boss, test_mark=X,Y,Z in CoopNative.ini (host test copy)
         local okt, et = pcall(teleportToMark, "command")
         if not okt then log("tp ERROR " .. tostring(et):sub(1, 160)) end
@@ -10712,6 +10796,7 @@ local function probeCommands()
             end
         end
     elseif c == "bringspawn" then
+        phaseArm = os.clock()
         -- (11-27 test aid) bring each guest next to us with the game's own move (RequestPlayerSpawn, no appear effect): a host-side
         -- teleport ("bringto") does not reach his client (it kept its own position, the two fought: "invisible/visible twitching")
         local gsb = appGS()

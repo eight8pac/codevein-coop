@@ -3748,8 +3748,44 @@ static void detour_dither(void *target, uint8_t hidden) {
     ac_name(*(uintptr_t *)(a + 0x10), cl, sizeof cl);
     if (!strstr(nm, "Player") && !strstr(cl, "Player")) return;
     if (InterlockedIncrement(&g_dither_logs) <= 600)
-        logf_("PHASE dither %s %s (%s) role %u from 0x%llX", hidden ? "HIDE" : "show", nm, cl,
-              readable(a + 0x118, 1) ? *(uint8_t *)(a + 0x118) : 255, (unsigned long long)ret);
+        logf_("PHASE SetActorHiddenByDither %s %s 0x%llX (%s) role %u from 0x%llX", hidden ? "HIDE" : "show", nm, (unsigned long long)a, cl,
+              *(uint8_t *)(a + 0x118), (unsigned long long)ret);
+}
+// (11-29 14:10) the game's own character dither, found: AppCharacter +0xA10 = the value of the mesh material parameter "CharaInvisible"
+// (0x142C9CA48): 0 normal, 1.0 hidden by dither (+0xA0C, CharacterHelper:SetActorHiddenByDither -> 0x140467E60(c, hidden, 1)), 2.0 too
+// close to THIS PC's camera (bEnableAvoidCameraByDither +0xA14 / +0xA20, XY +0xA18 / +0xA24, Z +0xA1C / +0xA28 against the mesh socket
+// named at +0xA30; camera = GameplayStatics:GetPlayerCameraManager(world, 0) = 0x141DF4230). Writers: the apply 0x140467EA0(c, on,
+// force) and the per-frame check 0x145D79510(c) (decide 0x1404477A0, apply, reset to 0). phase_trace=1: every change on a player
+// character, both PCs, with the caller (the game passes live characters, so no VirtualQuery per frame here).
+#define ADDR_DITHER_APPLY 0x140467EA0ULL
+#define ADDR_DITHER_CHECK 0x145D79510ULL
+typedef void (*dapply_fn)(void *c, uint8_t on, uint8_t force);
+typedef void (*dcheck_fn)(void *c);
+static dapply_fn g_orig_dapply;
+static dcheck_fn g_orig_dcheck;
+static void phase_note(const char *via, uintptr_t a, float before, uintptr_t ret, int on, int force) {
+    float after = *(float *)(a + 0xA10);
+    if (after == before) return;
+    char nm[96] = "-", cl[96] = "-";
+    ac_name(a, nm, sizeof nm);
+    ac_name(*(uintptr_t *)(a + 0x10), cl, sizeof cl);
+    if (!strstr(nm, "Player") && !strstr(cl, "Player")) return;
+    if (InterlockedIncrement(&g_dither_logs) <= 1500)
+        logf_("PHASE CharaInvisible %s 0x%llX %.0f -> %.0f via %s (on %d force %d) | hidden-by-dither %u forced %u avoid-camera %u/%u role %u | from 0x%llX",
+              nm, (unsigned long long)a, before, after, via, on, force, *(uint8_t *)(a + 0xA0C), *(uint8_t *)(a + 0xA0D),
+              *(uint8_t *)(a + 0xA14), *(uint8_t *)(a + 0xA20), *(uint8_t *)(a + 0x118), (unsigned long long)ret);
+}
+static void detour_dapply(void *c, uint8_t on, uint8_t force) {
+    uintptr_t a = (uintptr_t)c, ret = (uintptr_t)__builtin_return_address(0);
+    float before = a ? *(float *)(a + 0xA10) : 0.0f;
+    g_orig_dapply(c, on, force);
+    if (a) phase_note("apply", a, before, ret, on, force);
+}
+static void detour_dcheck(void *c) {
+    uintptr_t a = (uintptr_t)c, ret = (uintptr_t)__builtin_return_address(0);
+    float before = a ? *(float *)(a + 0xA10) : 0.0f;
+    g_orig_dcheck(c);
+    if (a) phase_note("frame check", a, before, ret, -1, -1);
 }
 static void arr_wait_update(int kind, void *self, void *resp, dtupd_fn orig) {
     uintptr_t r = (uintptr_t)resp;
@@ -5892,7 +5928,9 @@ static DWORD WINAPI worker(LPVOID unused) {
     install("FadeWait", ADDR_FADE_WAIT_UPDATE, "\xE9\x0B\x28\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_fw_update, (void **)&g_orig_fw_update);
     install("DeferredTeleportWait", ADDR_DT_WAIT_UPDATE, "\xE9\x9B\x22\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_dt_update, (void **)&g_orig_dt_update);
     { char pini[8192]; if (read_small_file("CoopNative.ini", pini, sizeof pini) && strstr(pini, "phase_trace=1"))
-        install("DitherHide", ADDR_DITHER_IMPL, "\x48\x85\xC9\x0F\x84\x61\x01\x00\x00\x48\x89\x74\x24\x10\x57\x48", detour_dither, (void **)&g_orig_dither); }
+    { install("DitherHide", ADDR_DITHER_IMPL, "\x48\x85\xC9\x0F\x84\x61\x01\x00\x00\x48\x89\x74\x24\x10\x57\x48", detour_dither, (void **)&g_orig_dither);
+      install("DitherApply", ADDR_DITHER_APPLY, "\xE9\xCB\x32\x96\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_dapply, (void **)&g_orig_dapply);
+      install("DitherFrameCheck", ADDR_DITHER_CHECK, "\x40\x57\x48\x83\xEC\x20\x80\xB9\x14\x0A\x00\x00\x00\x48\x89\xCF", detour_dcheck, (void **)&g_orig_dcheck); } }
     install("PolyPrepareWait", ADDR_POLY_WAIT_UPDATE, "\xE9\xCB\x32\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_pw_update, (void **)&g_orig_pw_update);
     install("MemoryResidueWait", ADDR_MEM_WAIT_UPDATE, "\xE9\x4B\x2F\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_mw_update, (void **)&g_orig_mw_update);
     install("InterfaceLookup", ADDR_IFACE_LOOKUP, "\xE9\x1B\xD5\x45\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_ifl, (void **)&g_orig_ifl);
