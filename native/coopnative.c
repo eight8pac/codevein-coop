@@ -1696,11 +1696,15 @@ static void note_rest_event(void *frame) {
 #define ADDR_EXEC_ONLINE_MULTIPLAY 0x140A056C0ULL
 static exec_fn g_orig_exec_multiplay;
 static volatile LONG g_talk_name = -1, g_talk_answers;
+// (11-29 21:40) the time of this PC's last press on a story character (BP_ScenarioStarter:ProcessInputButtonEvent asks IsOnlineMultiplay
+// there): a story scene that starts right after it was started by our own conversation, not by the level (detour_flow_exec)
+static volatile ULONGLONG g_talk_press_at;
 static void detour_exec_multiplay(void *ctx, void *stack, void *result) {
     g_orig_exec_multiplay(ctx, stack, result);
     LONG want = g_talk_name;
     if (want >= 0 && stack && result) {
         uintptr_t node = *(uintptr_t *)((uintptr_t)stack + 0x10);
+        if (node && *(int *)(node + 0x18) == want) g_talk_press_at = GetTickCount64();
         if (node && *(int *)(node + 0x18) == want && *(uint8_t *)result) {
             *(uint8_t *)result = 0;
             if (InterlockedIncrement(&g_talk_answers) <= 300) logf_("talk: IsOnlineMultiplay answered false for ProcessInputButtonEvent (Node 0x%llX, object 0x%llX)", (unsigned long long)node, (unsigned long long)*(uintptr_t *)((uintptr_t)stack + 0x18));
@@ -3819,11 +3823,13 @@ static uint8_t detour_flow_exec(void *ctx, void *cls) {
         uintptr_t pk = *(uintptr_t *)(c + 0x20);
         if (pk && ac_is_obj(pk)) ac_name(pk, pn, sizeof pn);
     }
-    logf_("FLOW ExecuteFlowDiagram %s.%s -> %u (from 0x%llX)", pn, cn, r, (unsigned long long)ret);
+    ULONGLONG now = GetTickCount64(), tp = g_talk_press_at;
+    long long talk_ms = tp ? (long long)(now - tp) : -1;
+    logf_("FLOW ExecuteFlowDiagram %s.%s -> %u (from 0x%llX; our last press on a story character %lld ms before)", pn, cn, r, (unsigned long long)ret, talk_ms);
     char fp[MAX_PATH + 32];
     snprintf(fp, sizeof fp, "%sCoopNative.flowexec", g_dir);
     FILE *f = fopen(fp, "a");
-    if (f) { fprintf(f, "%llu %u %s.%s\n", (unsigned long long)GetTickCount64(), r, pn, cn); fclose(f); }
+    if (f) { fprintf(f, "%llu %u t%lld %s.%s\n", (unsigned long long)now, r, talk_ms, pn, cn); fclose(f); }
     return r;
 }
 // (11-29 15:10, hb7: the shared e02175 left the guest on its loading screen) the game's own scene-start handshake: a PC whose models are

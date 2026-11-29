@@ -5706,10 +5706,12 @@ flowQueue, flowOwn, flowLastAt, flowAt = {}, {}, -1000, 0
 -- (DeleteFlowDiagram, DestoryLargePoly, ForceQuitScenario, ClearAllTemporaryInputMask) and his screen comes back.
 flowHoldAt, flowShared, flowSkipAt = nil, nil, nil
 -- (11-29 15:25, owner chose "host is pulled in") a story scene the GUEST's own conversation starts (hb8: his Louis press -> his
--- e02175, stuck on his loading screen until the host started it too) goes to the host with the game's own guest-to-host symbol call
--- (ScenarioPlayerComponent:ServerSetSyncedSymbols {"CoopFlowGuest", <package>.<class>}); the host starts the same scene the same way
+-- e02175, stuck on his loading screen until the host started it too) goes to the host; the host starts the same scene the same way
 -- the guest starts the host's (1.2 s, unless its own game started it, one runs or it loads; its open conversation or menu closed first),
 -- and shares its start back as usual (his game sees its own copy and does nothing more).
+-- (11-29 21:40) channel: the first one (ServerSetSyncedSymbols {"CoopFlowGuest", path}) crashed the host at 15:28 (the game's own
+-- server side of that call took our marker); now the path goes as a string over the numbers channel (fsStrSend, kinds 40-42), and
+-- only for a scene that starts within 4 s of his own press on a story character (CoopNative.flowexec "t<ms>"), never a level scene.
 flowHostQueue, flowOursAt, flowHostSeenAt = {}, {}, {}
 os.remove(WIN64 .. "\\plugins\\CoopNative.flowhold")
 function flowHoldSet(on)
@@ -5766,6 +5768,73 @@ function flowGuestNetTick(now)
     elseif now - sh.at > 25 then pcall(flowGuestEnd, "25 s after its start") end
 end
 flowPosLast, flowPosAt, flowLineAt = nil, 0, -1000
+-- (11-29 21:40) guest -> host strings over the numbers channel (fsToHost = Server_AddExp, numbers only): kind 40 head (type * 65536 +
+-- length), kind 41 piece (place * 65536 + 2 bytes), kind 42 tail (checksum). Every piece carries its place, so a lost, doubled or
+-- reordered message cannot spoil a string: the host puts it together only when every piece is there and the checksum matches, and
+-- drops it otherwise (a new head after 6 s starts over). Each string goes twice, 24 messages per tick (200 ms).
+-- Types: 1 = a story scene path under /Game/Cinematics/Scenario/ without its ".<name>_C" end (both put back by the host), 2 = a full path.
+FS_STR_SCEN = "/Game/Cinematics/Scenario/"
+fsStrOut, fsStrIn = {}, nil
+function fsStrChecksum(str) local c = 0; for i = 1, #str do c = (c * 31 + str:byte(i)) % 16777213 end; return c end
+function fsStrSend(typ, str)
+    if #str == 0 or #str > 510 then return 0 end
+    local msgs = { { 40, typ * 65536 + #str } }
+    for i = 1, #str, 2 do msgs[#msgs + 1] = { 41, ((i - 1) // 2) * 65536 + str:byte(i) * 256 + (str:byte(i + 1) or 0) } end
+    msgs[#msgs + 1] = { 42, fsStrChecksum(str) }
+    for _ = 1, 2 do for _, m in ipairs(msgs) do fsStrOut[#fsStrOut + 1] = m end end
+    return #msgs
+end
+function fsStrSendPath(path)
+    local pkg, obj = path:match("^(.-)%.([^%.]+)$")
+    local last = pkg and pkg:match("([^/]+)$")
+    if pkg and pkg:sub(1, #FS_STR_SCEN) == FS_STR_SCEN and obj == last .. "_C" then return fsStrSend(1, pkg:sub(#FS_STR_SCEN + 1)) end
+    return fsStrSend(2, path)
+end
+function fsStrOutTick()
+    local n = 0
+    while #fsStrOut > 0 and n < 24 do
+        local m = table.remove(fsStrOut, 1)
+        pcall(fsToHost, m[1], m[2]); n = n + 1
+    end
+end
+function fsStrInMsg(kind, data)
+    local now = os.clock()
+    if kind == 40 then
+        local typ, len = data // 65536, data % 65536
+        local e = fsStrIn
+        if e and e.typ == typ and e.len == len and now - e.at < 6 then return end   -- the second copy of the same string
+        fsStrIn = { typ = typ, len = len, parts = {}, at = now }
+        return
+    end
+    local e = fsStrIn
+    if not e or e.done then return end
+    if kind == 41 then
+        local b = data % 65536
+        e.parts[data // 65536] = string.char(b // 256) .. (b % 256 > 0 and string.char(b % 256) or "")
+    elseif kind == 42 then e.sum = data end
+    if not e.sum then return end
+    local t = {}
+    for i = 0, (e.len + 1) // 2 - 1 do
+        if not e.parts[i] then return end
+        t[#t + 1] = e.parts[i]
+    end
+    local str = table.concat(t):sub(1, e.len)
+    if fsStrChecksum(str) ~= e.sum then log("string from the guest: checksum differs -> waiting for its second copy"); e.parts, e.sum = {}, nil; return end
+    e.done = true
+    pcall(fsStrReceived, e.typ, str)
+end
+function fsStrReceived(typ, str)
+    local path = str
+    if typ == 1 then
+        local last = str:match("([^/]+)$") or str
+        path = FS_STR_SCEN .. str .. "." .. last .. "_C"
+    end
+    if typ == 1 or typ == 2 then
+        if not iniHas("story_scene_share_guest=1") then log("story scene: the guest sent " .. path .. " (story_scene_share_guest off here)"); return end
+        flowHostQueue[#flowHostQueue + 1] = { path = path, at = os.clock() }
+        log("story scene: the guest's conversation started " .. (path:match("%.([^%.]+)$") or path) .. " (numbers channel)")
+    end
+end
 function flowReadOwn()
     local fp = WIN64 .. "\\plugins\\CoopNative.flowexec"
     local f = io.open(fp, "r")
@@ -5774,8 +5843,9 @@ function flowReadOwn()
     f:close(); os.remove(fp)
     local out = {}
     for line in txt:gmatch("[^\r\n]+") do
-        local r, path = line:match("^%d+ (%d+) (.+)$")
-        if path then out[#out + 1] = { ok = r == "1", path = path, cls = path:match("%.([^%.]+)$") or path } end
+        local r, tk, path = line:match("^%d+ (%d+) t(%-?%d+) (.+)$")
+        if not path then r, path = line:match("^%d+ (%d+) (.+)$") end
+        if path then out[#out + 1] = { ok = r == "1", path = path, cls = path:match("%.([^%.]+)$") or path, talk = tonumber(tk) } end
     end
     return out
 end
@@ -5784,6 +5854,7 @@ function flowShareTick()
     local now = os.clock()
     if now - flowAt < 0.2 then return end
     flowAt = now
+    if #fsStrOut > 0 then pcall(fsStrOutTick) end
     local own = flowReadOwn()
     local host = grRoleNow() == 3
     for _, e in ipairs(own) do
@@ -5795,13 +5866,14 @@ function flowShareTick()
         elseif not host then
             log("story scene: our game started " .. e.cls .. " itself (" .. (e.ok and "ok" or "refused") .. ")")
             local fromShare = (flowOursAt[e.cls] and now - flowOursAt[e.cls] < 5) or (flowHostSeenAt[e.cls] and now - flowHostSeenAt[e.cls] < 5)
-            -- (11-29 15:28: the first channel, ServerSetSyncedSymbols with our marker, crashed the host) off until it has a safe channel
             if iniHas("story_scene_share_guest=1") and e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") and not fromShare and not coopLoading then
-                local pawn = try(function() return localPC().Pawn end)
-                local comp = valid(pawn) and try(function() return pawn.ScenarioPlayer end) or nil
-                local sent = valid(comp) and pcall(function() comp:ServerSetSyncedSymbols({ "CoopFlowGuest", e.path }) end)
-                flowShared = { cls = e.cls, at = now, prep = false, done = false }
-                log("story scene: " .. e.cls .. " started by our own conversation -> sent to the host (" .. tostring(sent) .. ")")
+                if e.talk and e.talk >= 0 and e.talk <= 4000 then
+                    local n = fsStrSendPath(e.path)
+                    flowShared = { cls = e.cls, at = now, prep = false, done = false }
+                    log(string.format("story scene: %s started by our own conversation (our press %.1f s before) -> sent to the host (%d messages, twice)", e.cls, e.talk / 1000, n))
+                else
+                    log("story scene: " .. e.cls .. " not started by our own conversation (" .. (e.talk and e.talk >= 0 and string.format("last press %.1f s before", e.talk / 1000) or "no press") .. ") -> not sent")
+                end
             end
         end
     end
@@ -7036,16 +7108,6 @@ pcall(function()
         local v = try(function() return b:get() end)
         if v ~= nil then tpfReady[v and "host" or "guest"] = true end
         if iniHas("story_scene_share=1") then log("handshake: MulticastSetReadyToPlay(" .. tostring(v) .. ") on " .. tostring(try(function() return name(ctx:get()) end))) end
-    end)
-    RegisterHook("/Script/Extensions.ScenarioPlayerComponent:ServerSetSyncedSymbols", function(ctx, arr)
-        if not iniHas("story_scene_share_guest=1") then return end
-        local list = {}
-        local v = try(function() return arr:get() end)
-        if v then pcall(function() v:ForEach(function(_, e) list[#list + 1] = try(function() return e:get():ToString() end) or "" end) end) end
-        if list[1] == "CoopFlowGuest" and list[2] and list[2] ~= "" then
-            flowHostQueue[#flowHostQueue + 1] = { path = list[2], at = os.clock() }
-            log("story scene: the guest's conversation started " .. (list[2]:match("%.([^%.]+)$") or list[2]))
-        end
     end)
     RegisterHook("/Script/Extensions.ScenarioPlayerComponent:ServerSetReadyToPlay", function(ctx, b)
         if iniHas("story_scene_share=1") then
@@ -8643,6 +8705,8 @@ function fsHostIn()
                     arrGuest = { s = gst, k = gk, at = os.clock(), readyAt = gst == 2 and os.clock() or nil }
                     if prev ~= gst then log("arrival gate: the guest's PC is " .. arrStateText(gst) .. (gk == 2 and " (memory)" or "")) end
                 end
+            elseif kind == 40 or kind == 41 or kind == 42 then
+                pcall(fsStrInMsg, kind, data)
             elseif kind == 31 then
                 grReadyAt = os.clock()
                 log("guest restore: the guest's PC reports its levels loaded")
