@@ -4606,6 +4606,12 @@ static void st_note(int i, void *c, void *st) {
     snprintf(p, sizeof p, "%sCoopNative.names", g_dir);
     FILE *f = fopen(p, "a");
     if (f) { fprintf(f, "STORY:%s %d %d %d %d %d %d %d %s\n", g_st_name[i], oi, on, ci, fi, ui, un, ni, a[0] ? a : "-"); fclose(f); }
+    // (11-29 11:05) every story flag this game sets goes to CoopProbe (the guest's story notice: the game's own call, not a read-back;
+    // ScenarioActor:GetProgressFlag on the guest gave false before and after the conversation had set it)
+    if (a[0] && strstr(g_st_name[i], ":SetProgressFlag")) {
+        char fp[MAX_PATH + 32]; snprintf(fp, sizeof fp, "%sCoopNative.flagset", g_dir);
+        FILE *ff = fopen(fp, "a"); if (ff) { fprintf(ff, "%s\n", a); fclose(ff); }
+    }
 }
 // (11-27 09:12, co-op chain trace) a flow the host starts at run time (ScenarioManager:ExecuteFlowDiagram, e.g. e02000_e02100 at the
 // memory end) is replicated: its copy reached the guest 19 ms later (Role SimulatedProxy, it never starts there: BP_Scenario starts
@@ -5812,7 +5818,10 @@ static DWORD WINAPI worker(LPVOID unused) {
         } else if (strstr(ini, "guest_flow_dedupe=1") || strstr(ini, "guest_skip_bc_scene=1") || !strstr(ini, "guest_wait_host_move=0")) {
             for (int i = 0; i < ST_N; i++)
                 if (strcmp(g_st_name[i], "ScenarioActor:InitAsFlowDiagram") == 0 || strcmp(g_st_name[i], "ScenarioManager:PlaySpecialPoly") == 0 ||
-                    strcmp(g_st_name[i], "ScenarioActor:TakeArticle") == 0 || strcmp(g_st_name[i], "ScenarioActor:LocalFadeInEx") == 0)
+                    strcmp(g_st_name[i], "ScenarioActor:TakeArticle") == 0 || strcmp(g_st_name[i], "ScenarioActor:LocalFadeInEx") == 0 ||
+                    // (11-29 11:05) the guest's story notice: which story flags his game sets (CoopNative.flagset)
+                    (strstr(ini, "guest_story_talk_host=1") && (strcmp(g_st_name[i], "ScenarioActor:SetProgressFlag") == 0 ||
+                                                                 strcmp(g_st_name[i], "ScenarioManager:SetProgressFlag") == 0)))
                     install(g_st_name[i], g_st_addr[i], g_st_expect[i], g_st_det[i], (void **)&g_st_orig[i]);
         }
         if (strstr(ini, "trigger_trace=1")) {

@@ -3796,20 +3796,29 @@ function stFlag(sym)
     if not (valid(sa) and valid(pc)) then return nil end
     return try(function() return sa:GetProgressFlag(pc, sym) end)
 end
+stFlagsSet, stNoticed = {}, {}
 function stTalkEndTick()
+    local ff = io.open(WIN64 .. "\\plugins\\CoopNative.flagset", "r")
+    if ff then
+        local txt = ff:read("*a") or ""
+        ff:close(); os.remove(WIN64 .. "\\plugins\\CoopNative.flagset")
+        for fl in txt:gmatch("[^\r\n]+") do stFlagsSet[fl] = os.clock() end
+    end
     for a, t in pairs(stTalkOpen) do
         if not valid(t.sa) then
             stTalkOpen[a] = nil
-            local after = t.sym and stFlag(t.sym)
-            if not (t.before == false and after == true) then
-                log("story talk: " .. t.cls .. " is over; story flag " .. tostring(t.sym) .. " before " .. tostring(t.before) .. ", after " .. tostring(after) .. " -> not new, no notice")
+            local setAt = t.sym and stFlagsSet[t.sym]
+            local setNow = setAt and setAt >= (t.at or 0) - 1
+            if not setNow or stNoticed[t.sym] then
+                log("story talk: " .. t.cls .. " is over; story flag " .. tostring(t.sym) .. (setNow and " set again (notice already shown)" or " not set by it") .. " -> no notice")
                 goto stnext
             end
+            stNoticed[t.sym] = true
             local uih = StaticFindObject("/Script/Extensions.Default__UIHelper")
             local wc = localPC()
             local okm, em = false, "no UIHelper / world context"
             if valid(uih) and valid(wc) then okm, em = pcall(function() uih:ShowActiveUserMessage(wc, FText("The host continues the story from here"), 6.0) end) end
-            log("story talk: " .. t.cls .. " is over; story flag " .. t.sym .. " is new on our PC -> top-left notice " .. tostring(okm) .. (okm and "" or (" (" .. tostring(em):sub(1, 100) .. ")")))
+            log("story talk: " .. t.cls .. " is over; it set story flag " .. t.sym .. " on our PC -> top-left notice " .. tostring(okm) .. (okm and "" or (" (" .. tostring(em):sub(1, 100) .. ")")))
         end
         ::stnext::
     end
@@ -3849,10 +3858,11 @@ function partnerTalkScenes(now)
                     -- (11-29 10:35, owner: "what is your indicator ... this has to be reproducible") the story flag in the scene's name
                     -- (io_talk_e02150 -> e02150, which its end sets with SetProgressFlag): read before and after the conversation; the notice
                     -- comes only when the conversation set it new on our PC (our story moved on without the host); a repeat talk does not
+                    -- (11-29 11:05) GetProgressFlag gave false before and after on his PC; the game's own SetProgressFlag calls (CoopNative.flagset)
+                    -- tell whether this conversation set its flag; once per flag per session
                     local sym = lc:match("_talk_(e%d+)")
-                    local before = sym and stFlag(sym)
-                    stTalkOpen[a] = { sa = sa, cls = cls, sym = sym, before = before }
-                    log("story talk: " .. cls .. " is a story conversation -> it runs; story flag " .. tostring(sym) .. " before: " .. tostring(before))
+                    stTalkOpen[a] = { sa = sa, cls = cls, sym = sym, at = os.clock() }
+                    log("story talk: " .. cls .. " is a story conversation -> it runs; it sets story flag " .. tostring(sym) .. " at its end")
                 end
             end
         end
@@ -10946,7 +10956,7 @@ LoopAsync(200, function()
         end
         if not coopLoading then pcall(hostDoorTick) end
         if not coopLoading then pcall(hostVestigeTick) end
-        if not coopLoading then pcall(hostGuestMeshTick) end
+        pcall(hostGuestMeshTick)   -- (11-29) not paused while loading: it keeps the guest's animation ticking here (phasing)
         if not coopLoading then pcall(trigCensusTick) end
         local line = worldSettled() and (try(stateLine) or "state error") or last
         -- (11-29 10:38 guest: after a UE4SS "Ref was not function" error even this log failed every tick and took the rest of the loop
