@@ -5328,57 +5328,6 @@ function introIkBack(e)
     log(string.format("memory intro: the host's foot IK helper back on (shrink %s, chain %s) %s; base z %s", tostring(e.ikShrink), tostring(e.ikChain),
         ok and "ok" or tostring(err):sub(1, 80), bt and string.format("%.1f", bt.Z) or "?"))
 end
--- (11-29 21:15, owner: "it would be kind of cool if for the guest, the camera at that part is hosted at their character instead of the
--- host. just do an experimental version of that") memory_intro_own_camera=1 (guest): the intro's camera is keyed in world space
--- around the lead place (the host's spot). A transform track sets its object's RELATIVE transform, so each camera the intro shows here is
--- attached (keep relative) to the level sequence actor, and that actor is moved to (our character - the host's character) in X/Y with no
--- turn: the whole camera path is shifted to frame our character. A later camera cut is attached on the next tick (200 ms). Undone at the end.
-function introOwnCamTick(g)
-    if not iniHas("memory_intro_own_camera=1") or g.camOff == false then return end
-    if os.clock() - g.at < 0.3 then return end
-    local pc = localPC()
-    local cam = valid(pc) and try(function() return pc:GetViewTarget() end) or nil
-    if not valid(cam) or not valid(g.a) then return end
-    local me = try(function() return pc.Pawn end)
-    local ca = try(function() return cam:GetAddress() end)
-    if ca == try(function() return me:GetAddress() end) then return end   -- no intro camera (yet)
-    g.cams = g.cams or {}
-    if g.cams[ca] then return end
-    if not g.camOff then
-        local host = introOthers()[1]
-        local ml = valid(me) and try(function() return me:K2_GetActorLocation() end) or nil
-        local hl = valid(host) and try(function() return host:K2_GetActorLocation() end) or nil
-        if not (ml and hl) then g.camOff = false; log("memory intro: own camera: no characters to measure -> off"); return end
-        local dx, dy = ml.X - hl.X, ml.Y - hl.Y
-        if dx * dx + dy * dy < 30 * 30 then g.camOff = false; log(string.format("memory intro: own camera: we stand on the host's spot (%.0f, %.0f) -> nothing to shift", dx, dy)); return end
-        g.camLsaL = try(function() return g.a:K2_GetActorLocation() end)
-        g.camLsaR = try(function() return g.a:K2_GetActorRotation() end)
-        local okm = pcall(function() g.a:K2_SetActorLocationAndRotation({ X = dx, Y = dy, Z = 0 }, { Pitch = 0, Yaw = 0, Roll = 0 }, false, {}, true) end)
-        g.camOff = { X = dx, Y = dy }
-        log(string.format("memory intro: own camera: the intro's camera path shifted by %.0f, %.0f to our character (sequence actor moved %s, was at %s)",
-            dx, dy, okm and "ok" or "ERROR", g.camLsaL and miLoc(g.camLsaL) or "?"))
-    end
-    local parent = try(function() return cam.RootComponent:GetAttachParent() end)
-    if valid(parent) then g.cams[ca] = cam; log("memory intro: own camera: " .. name(cam) .. " is attached to " .. name(parent) .. " already -> left alone"); return end
-    local before = try(function() return cam:K2_GetActorLocation() end)
-    local oka, ea = pcall(function() cam:K2_AttachToActor(g.a, FName("None"), 0, 0, 0, false) end)
-    g.cams[ca] = cam
-    local after = try(function() return cam:K2_GetActorLocation() end)
-    log(string.format("memory intro: own camera: %s attached to the sequence actor (%s): %s -> %s", name(cam), oka and "ok" or tostring(ea):sub(1, 80),
-        before and miLoc(before) or "?", after and miLoc(after) or "?"))
-end
-function introOwnCamEnd(g)
-    if not g.cams then return end
-    local n = 0
-    for _, cam in pairs(g.cams) do
-        if valid(cam) and try(function() return cam.RootComponent:GetAttachParent() end) and valid(g.a) then
-            pcall(function() cam:K2_DetachFromActor(1, 1, 1) end); n = n + 1
-        end
-    end
-    if g.camLsaL and valid(g.a) then pcall(function() g.a:K2_SetActorLocationAndRotation(g.camLsaL, g.camLsaR or { Pitch = 0, Yaw = 0, Roll = 0 }, false, {}, true) end) end
-    log("memory intro: own camera: " .. n .. " camera(s) let go, the sequence actor back in its place")
-    g.cams, g.camLsaL = nil, nil
-end
 function quatToRot(q)
     local x, y, z, w = q.X, q.Y, q.Z, q.W
     if not (x and y and z and w) then return nil end
@@ -5553,7 +5502,6 @@ function introGuestTick()
         -- (step 2) the host's character stays hidden here (its hidden flag comes from the host's PC and is set back there);
         -- with memory_intro_together it is shown and plays the intro's animation instead
         if iniHas("memory_intro_together=1") then pcall(introOtherTick, g) end
-        pcall(introOwnCamTick, g)
         for _, q in ipairs(iniHas("memory_intro_together=1") and {} or introOthers()) do
             if not try(function() return q.bHidden end) then
                 pcall(function() q:SetActorHiddenInGame(true) end)
@@ -5708,7 +5656,6 @@ function introGuestTick()
         return
     end
     for _, q in ipairs(g.hidden) do if valid(q) then pcall(function() q:SetActorHiddenInGame(false) end) end end
-    pcall(introOwnCamEnd, g)
     pcall(introOtherEnd)
     if valid(g.boundObj) then
         if g.direct then pcall(function() g.boundObj.Mesh:Stop() end) end
