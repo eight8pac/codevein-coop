@@ -4871,6 +4871,64 @@ function introBones(q)
     end
     return table.concat(out, " | ")
 end
+-- (11-29 09:12 round 9: bound, his bones stayed low (z 20-65, a frame near the floor) while the host's stood (z 100-160) and moved a
+-- little; ten rounds of taking his networked character into the running sequence did not get it to play) memory_intro_direct=1: the
+-- slot is left alone; the intro's animation asset is read from the sequence (the lead slot's skeletal animation track) and played on
+-- his mesh directly (single node, kept at the sequence's time), his character placed where the host's stands in the intro
+function introAnim(g)
+    if g.anim ~= nil then return g.anim end
+    g.anim = false
+    local seq = try(function() return g.sp.Sequence end)
+    local ms = valid(seq) and try(function() return seq.MovieScene end) or nil
+    if not valid(ms) or not g.bind then log("memory intro: no sequence data for the direct animation") return false end
+    local G = g.bind.Guid
+    pcall(function() ms.ObjectBindings:ForEach(function(_, e)
+        local b = e:get()
+        local og = b.ObjectGuid
+        if og.A == G.A and og.B == G.B and og.C == G.C and og.D == G.D then
+            b.Tracks:ForEach(function(_, t)
+                local tr = t:get()
+                if valid(tr) and name(tr):find("SkeletalAnimation", 1, true) and not g.anim then
+                    tr.AnimationSections:ForEach(function(_, se)
+                        local sec = se:get()
+                        if valid(sec) and not g.anim then
+                            local a = try(function() return sec.Params.Animation end)
+                            if not valid(a) then a = try(function() return sec.Animation end) end
+                            if not valid(a) then a = try(function() return sec.AnimSequence end) end
+                            if valid(a) then
+                                g.anim = a
+                                g.animStart = try(function() return sec.StartTime end) or 0
+                                g.animOffs = try(function() return sec.Params.StartOffset end) or 0
+                                g.animRate = try(function() return sec.Params.PlayRate end) or 1
+                                if g.animRate == 0 then g.animRate = 1 end
+                            end
+                        end
+                    end)
+                end
+            end)
+        end
+    end) end)
+    log(string.format("memory intro: the intro's animation for the lead slot: %s (section from %.2f s, offset %.2f, rate %.2f)",
+        g.anim and name(g.anim) or "NOT FOUND", g.animStart or 0, g.animOffs or 0, g.animRate or 1))
+    return g.anim
+end
+function introDirectPos(g)
+    local t = try(function() return g.sp:GetPlaybackPosition() end) or 0
+    return math.max(0, (t - (g.animStart or 0)) * (g.animRate or 1) + (g.animOffs or 0))
+end
+function introDirectApply(g, me, why)
+    local a = introAnim(g)
+    if not a then return false end
+    local m = try(function() return me.Mesh end)
+    if not valid(m) then return false end
+    pcall(function() m:SetAnimationMode(1) end)
+    local okp, ep = pcall(function() m:PlayAnimation(a, false) end)
+    local pos = introDirectPos(g)
+    pcall(function() m:SetPosition(pos, false) end)
+    log(string.format("memory intro: %s plays the intro's animation %s directly (%s, at %.2f s) %s", name(me), name(a), why, pos,
+        okp and "ok" or ("ERROR " .. tostring(ep):sub(1, 80))))
+    return okp
+end
 function introGender(q)
     local an = valid(q) and try(function() return name(q.Mesh:GetAnimInstance()) end) or ""
     if an:find("Female", 1, true) then return "F" elseif an:find("Male", 1, true) then return "M" end
@@ -5000,7 +5058,19 @@ function introGuestTick()
             end
             return
         end
-        if g.bind and ma and ma == g.boundTo and valid(g.boundObj) and (g.redo or 0) < 6 then
+        if g.direct and ma and ma == g.boundTo and valid(g.boundObj) then
+            local m = try(function() return g.boundObj.Mesh end)
+            local am = valid(m) and try(function() return m.AnimationMode end)
+            local playing2 = valid(m) and try(function() return m:IsPlaying() end)
+            if (am ~= 1 or playing2 == false) and (g.redo or 0) < 8 and os.clock() - (g.boundAt or 0) > 0.3 then
+                g.redo = (g.redo or 0) + 1
+                introDirectApply(g, g.boundObj, "again after mode " .. tostring(am) .. ", playing " .. tostring(playing2) .. " (" .. g.redo .. ")")
+            elseif valid(m) then
+                local want, have = introDirectPos(g), try(function() return m:GetPosition() end)
+                if have and math.abs(have - want) > 0.2 then pcall(function() m:SetPosition(want, false) end) end
+            end
+        end
+        if not g.direct and g.bind and ma and ma == g.boundTo and valid(g.boundObj) and (g.redo or 0) < 6 then
             local am = try(function() return g.boundObj.Mesh.AnimationMode end)
             if am ~= nil and am ~= 2 and os.clock() - (g.boundAt or 0) > 0.3 then
                 g.redo = (g.redo or 0) + 1
@@ -5039,10 +5109,22 @@ function introGuestTick()
                 pcall(function() me:SetActorTickEnabled(true) end)
                 pcall(function() me.Mesh:SetComponentTickEnabled(true) end)
                 g.boundObj = me
-                -- (round 8) in the solo round the level script binds before Play: pause, bind, play on
-                pcall(function() g.sp:Pause() end)
-                local okb, eb = pcall(function() g.a:SetBinding(g.bind, { me }, false) end)
-                pcall(function() g.sp:Play() end)
+                local okb, eb = true, nil
+                if iniHas("memory_intro_direct=1") then
+                    -- our character goes where the host's stands in the intro (it is hidden here), then plays the animation itself
+                    local host = introOthers()[1]
+                    local hl = valid(host) and try(function() return host:K2_GetActorLocation() end) or nil
+                    local hr = valid(host) and try(function() return host:K2_GetActorRotation() end) or nil
+                    local okt = hl and hr and pcall(function() me:K2_TeleportTo(hl, hr) end)
+                    log(string.format("memory intro: our %s goes to the host's intro place %s (%s)", name(me), hl and miLoc(hl) or "?", tostring(okt)))
+                    g.direct = true
+                    okb = introDirectApply(g, me, "start")
+                else
+                    -- (round 8) in the solo round the level script binds before Play: pause, bind, play on
+                    pcall(function() g.sp:Pause() end)
+                    okb, eb = pcall(function() g.a:SetBinding(g.bind, { me }, false) end)
+                    pcall(function() g.sp:Play() end)
+                end
                 g.boundTo, g.boundAt = ma, os.clock()
                 g.partsAt = os.clock()
                 log(string.format("memory intro: our %s takes the lead role in our intro (SetBinding %s, %.1f s in)", name(me),
@@ -5053,6 +5135,7 @@ function introGuestTick()
     end
     for _, q in ipairs(g.hidden) do if valid(q) then pcall(function() q:SetActorHiddenInGame(false) end) end end
     if valid(g.boundObj) then
+        if g.direct then pcall(function() g.boundObj.Mesh:Stop() end) end
         pcall(function() g.boundObj:SetActorEnableCollision(true) end)
         pcall(function() g.boundObj.CharacterMovement:SetMovementMode(1, 0) end)
         pcall(function() g.boundObj.Mesh:SetAnimationMode(g.meshMode or 0) end)
