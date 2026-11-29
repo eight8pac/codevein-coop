@@ -6,9 +6,11 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <stdio.h>
+#include <time.h>
 #include <stdint.h>
 #include <share.h>
 #include <string.h>
+#include <math.h>
 #include "MinHook.h"
 
 #define ADDR_EXEC_GET_RESCUE_SIGNAL_STATE 0x140A04EC0ULL
@@ -90,6 +92,57 @@ static volatile LONG g_guest_outro;       // guest_outro=1 (guest): play the out
 static volatile ULONGLONG g_restore_seen_at;
 static int g_vest_relay;
 static int g_mem_vote;                        // memory_vote=1
+// (kit 253) the restoration list is open with other players around (CoopProbe: "restui 1 host" / "restui 1 guest" every second,
+// "restui 0" when closed): the confirm's Yes waits for the memory vote, the scenario hooks go in early, and on the host the
+// restoration's session check arms the memory start (before its teleport: 11-25 the arming came after the host's new character)
+static volatile LONG g_restui_on, g_restui_host;
+static volatile ULONGLONG g_restui_at;
+static int restui_fresh(void) { return g_restui_on && GetTickCount64() - g_restui_at < 3000; }
+static volatile LONG g_coop_on;
+static volatile LONG g_coop_host;
+static volatile ULONGLONG g_coop_at, g_vest_menu_at;
+static volatile ULONGLONG g_coop_since;   // (11-27) when co-op came on (g_coop_at is the last "coop" line, refreshed all the time)
+static volatile LONG g_partner_vote;   // partner vote (defined again with its code further down)
+static volatile LONG g_guest_story_partner_skip;   // guest_story_partner_skip=1 (guest only; story audit 11-27)
+static volatile LONG g_guest_flow_dedupe;          // guest_flow_dedupe=1 (guest only; 11-27 co-op chain trace)
+static volatile LONG g_coop_keep;                  // coop_keep=1 (both roles; 11-27 owner: the connection should persist)
+static volatile LONG g_guest_skip_bc;              // guest_skip_bc_scene=1 (guest only; fallback B, 11-27)
+static volatile LONG g_mem_solo;                   // memory_solo_setup=1 (both roles, 11-27): memory characters take the solo setup, v5 off
+static volatile LONG g_guest_restore;              // guest_restore=1 (host, 11-27): the game's own player move for the guests too
+static volatile LONG g_gr_together;                // guest_restore_together=1 (host): his move started in the same call as ours (crashed 11-27 21:08)
+static volatile uintptr_t g_gh_char;               // guest: the host's character on this PC (CoopProbe "hostchar"), 0 while there is none
+static volatile ULONGLONG g_gh_char_at;            // when it last changed
+static volatile LONG g_gw_host = 1;                // guest_wait_host_move (guest, default on; 0 = off)
+static volatile ULONGLONG g_special_poly_at;       // ScenarioManager:PlaySpecialPoly seen here (the blood code scene)
+static volatile ULONGLONG g_hb_npc_at;             // (11-27) Home Base levels coming (CoopProbe "hbnpc"): its NPCs take the solo setup, 5 min
+static volatile uintptr_t g_player_vt;             // vtable of a player character (our own pawn when it is one), for "every character but players"
+static volatile LONG g_bc_order = 1;               // bc_order_wait (both, default on; 0 = off)
+static volatile LONG g_host_guard = 1;             // host_actor_guard (both, default on; 0 = off)
+static volatile LONG g_arr_on;                     // arrival_sync=1 (both, default off): the shared loading-screen release (11-28)
+static volatile uintptr_t g_bc_actor;              // the blood code scene's actor (ScenarioActor:TakeArticle)
+static volatile ULONGLONG g_bc_fadein_at;          // its closing fade began (ScenarioActor:LocalFadeInEx on it)
+static volatile LONG g_iface_guard;                // iface_guard (both, default on; 11-27): interface lookups on freed objects answer "none"
+static volatile LONG g_quiet_arrival;              // quiet_arrival=1 (both, 11-27): "{guestname} has rushed over" / "You have come to the aid" only at the join
+static volatile LONG g_in_spawn_impl;              // inside the Mistle / menu teleport (RequestPlayerSpawnToCheckPoint impl)
+static volatile ULONGLONG g_quiet_until;
+static volatile ULONGLONG g_own_death_at, g_keep_veto_at;
+static volatile ULONGLONG g_window_processed_at, g_buddymenu_at, g_partner_hold_at;
+static volatile uintptr_t g_talk_scenes[16];   // talk/menu scenes for the partner vote (defined again further down)
+static volatile LONG g_talk_scene_n;
+static int coop_fresh(void) { return g_coop_on && GetTickCount64() - g_coop_at < 6000; }
+static char g_dir[MAX_PATH];   // tentative definition (also further down)
+static int memvote_pass_fresh(int consume) {
+    char pp[MAX_PATH + 32];
+    snprintf(pp, sizeof pp, "%sCoopNative.memvotepass", g_dir);
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExA(pp, GetFileExInfoStandard, &fa)) return 0;
+    FILETIME now; GetSystemTimeAsFileTime(&now);
+    ULONGLONG ft = ((ULONGLONG)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+    ULONGLONG nt = ((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime;
+    int fresh = nt >= ft && nt - ft < 120ULL * 10000000ULL;
+    if (consume || !fresh) DeleteFileA(pp);
+    return fresh;
+}
 static char g_dir[MAX_PATH];   // tentative definition (also further down)
 static void note_restore_seen(void) {
     static ULONGLONG last;
@@ -127,7 +180,17 @@ static int class_name_is(uintptr_t cls, LONG idx) { return idx > 0 && cls && rea
 static volatile LONG g_guest_mem_block;   // guest_memory_block=1: block the guest's own memory copy (step a); off = both run it (step 2)
 static volatile LONG g_partner_override = 1;
 static volatile LONG g_scene_wait = 1;   // scene_start_wait=0: scenes in the memory window start without waiting for the other player
+// (11-27, owner: the blood-code prompt goes on only when each player presses continue, so the next cutscene could start on one PC
+// while the other still reads the prompt) CoopProbe sends "otherbusy 1" every second while the OTHER player's game reports that
+// its blood-code scene still runs ("otherbusy 0" when it ends); the scene-start wait then goes on past its 10 s for as long as those
+// reports stay fresh (4 s), 2 minutes at most, and writes plugins\CoopNative.waiting "1 <tick>" so CoopProbe shows a message.
+static volatile ULONGLONG g_other_busy_at;
 static volatile ULONGLONG g_memory_start_at;   // PlayMemoryResidue seen (both PCs): option A answers the partner checks for 15 min
+static volatile LONG g_mem_solo_over;            // (11-27) the memory ended: memory_solo_setup stops (host: FinishMuseum / museum gone; guest: CoopMemoryEnd)
+static void mem_solo_end(const char *why) {
+    if (g_mem_solo && g_memory_start_at && !InterlockedExchange(&g_mem_solo_over, 1))
+        logf_("memory: solo setup over (%s); characters set up the normal way again (setup count %d)", why, *(volatile int *)0x14413C404ULL);
+}
 static volatile LONG g_memstart_tp = 1;   // memory_start_teleport=0: no group teleport of the guest at the memory start (step 2)   // outro_partner_override=0: the four "partner ready" answers off (session 10)
 // Player 0 on the host (session 10): the museum (memory) asks GetPlayerController(ctx, 0) whether "the player" is ready and stayed
 // "not ready" on the host while a guest was connected. If the host's controller list put the guest first, index 0 would be the
@@ -297,12 +360,22 @@ static uintptr_t first_protected(void) {
 typedef void (*unfade_fn)(void *iface, void *caller, uint8_t usage, uint8_t down_count, float time);
 static volatile uintptr_t g_unfade_obj, g_unfade_caller;   // caller 0 = the component itself
 static volatile LONG g_unfade_pending, g_unfade_usage = 102;
+// (11-29 15:45 study, test command "scenready <ctx> <own>") the scene handshake's ready flags set on this PC the way a game without the
+// scenario player component does (0x140914130(ctx, own): scenario manager +0x20C own / +0x20D partner)
+static volatile LONG g_scenready_pending, g_scenready_own;
+static volatile uintptr_t g_scenready_ctx;
 static volatile float g_unfade_time = 0.3f;
 // UIHelper::RequestUnfade's native implementation (thunk 0x140B6F290): (WorldContext, Caller, Usage, DownCount, Time); it finds the
 // fade component from the world context itself. memunfade calls it with the memory's scenario actor as context and caller.
 #define ADDR_UI_REQUEST_UNFADE 0x1409CC650ULL
 typedef void (*uiunfade_fn)(void *ctx, void *caller, uint8_t usage, uint8_t down_count, float time);
 static volatile LONG g_memunfade_pending, g_memunfade_usage = 106;
+// Partner change (11-26 20:22): the chooser's scene raised a loading screen before SetBuddy and lifts it only after the partner has
+// spawned; with the change held (and the scene ended) nobody lifted it, the guest stayed on a black loading screen. "partnerunfade
+// <pawn> <scene>" lifts the loading-screen usages on the game thread with the game's own RequestUnfade: Invalid 0 (the host's unfade
+// after its own Louis spawn, 18:48:18), LongLoading 64, ResetField 32, Application 100; caller = the scene and the pawn.
+static volatile uintptr_t g_punfade_ctx, g_punfade_caller;
+static volatile LONG g_punfade_pending;
 // Item 8 (2026-10-30): on a group teleport the guest saw his world unload around him ("going through nothingness"). CoopProbe on the
 // guest sends "tpfade <pawn> 1" when the host's character is replaced (teleport) and "tpfade <pawn> 0" once his own new character
 // stands next to the host (or after 25 s); the game thread then runs the game's own teleport fade (usage 48, as the vanilla
@@ -514,6 +587,26 @@ static assert_fn g_orig_assert_fatal;
 static volatile LONG g_assert_skips;
 static uint64_t detour_assert_fatal(void *a, void *b, void *c, void *d, void *e, void *f, void *g, void *h) {
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    // (11-27 09:28 guest, after skipping memory e01900: CodeVein.log "Assertion failed: NumInCharacterSetup > 0 [AppCharacter.cpp]
+    // [Line: 823]" = the same check the guard skips, raised from an inlined copy in the obfuscated code (lea of the check's text at
+    // 0x149F040A5 / 0x14808EDE9 / 0x146928FC2; their return addresses cannot be listed). The guard recognises the check by its text
+    // (first argument = the expression string) as well: same treatment as below, the counter it tests is set to 1 first so the
+    // decrement after it ends at 0. Texts: "NumInCharacterSetup > 0" 0x142C96DF8/0x142C96F20/0x142C971C0/0x142C97278 ->
+    // [0x14413C404]; "NumInCharacterSetupBeforeAppBeginPlay > 0" 0x142C97570/0x142C97720 -> [0x14413C40C].
+    if (!(ret >= 0x145D78000ULL && ret < 0x145D86200ULL)) {
+        uintptr_t ex = (uintptr_t)a;
+        int nis = ex == 0x142C96DF8ULL || ex == 0x142C96F20ULL || ex == 0x142C971C0ULL || ex == 0x142C97278ULL;
+        int nib = ex == 0x142C97570ULL || ex == 0x142C97720ULL;
+        if (nis || nib) {
+            volatile int *ctr = (volatile int *)(nis ? 0x14413C404ULL : 0x14413C40CULL);
+            int before = *ctr;
+            if (before <= 0) *ctr = 1;
+            LONG n = InterlockedIncrement(&g_assert_skips);
+            if (n <= 50) logf_("appear lock: engine check \"%s\" skipped by its text (from 0x%llX outside the lock code, counter %d -> %d, %ld so far)",
+                               nis ? "NumInCharacterSetup > 0" : "NumInCharacterSetupBeforeAppBeginPlay > 0", (unsigned long long)ret, before, *ctr, n);
+            return 0;
+        }
+    }
     if (ret >= 0x145D78000ULL && ret < 0x145D86200ULL) {
         // 2026-11-03 (both PCs crashed with "BitArrayIndex" right after a negative counter): the failing check is followed by a
         // plain DEC of the counter it tested. Set exactly that counter to 1 first, so the decrement ends at 0, never below:
@@ -526,6 +619,14 @@ static uint64_t detour_assert_fatal(void *a, void *b, void *c, void *d, void *e,
         if (n <= 50) logf_("appear lock: engine check in the lock code skipped (from 0x%llX, count %d, +0xB84 holders %d, %ld so far)",
                            (unsigned long long)ret, *(volatile int *)0x14413C404ULL, *(volatile int *)0x14413C40CULL, n);
         return 0;
+    }
+    {
+        // (11-27) any check that reaches the original is logged first, with its text and caller, so a new source can be named
+        uintptr_t ex = (uintptr_t)a;
+        char t[100] = "?";
+        if (ex && readable(ex, 1)) { size_t k = 0; while (k < sizeof t - 1 && readable(ex + k, 1) && ((const char *)ex)[k]) { t[k] = ((const char *)ex)[k]; k++; } t[k] = 0; }
+        logf_("engine check failed, not skipped: \"%s\" (text at 0x%llX) from 0x%llX (setup count %d, +0xB84 holders %d)", t, (unsigned long long)ex,
+              (unsigned long long)ret, *(volatile int *)0x14413C404ULL, *(volatile int *)0x14413C40CULL);
     }
     return g_orig_assert_fatal(a, b, c, d, e, f, g, h);
 }
@@ -748,9 +849,97 @@ static void scene_flags_sample(void) {
 static void pn_game_thread(void);
 static void pn_read(void);
 static void pn_in_append(int data);
+// Arrival gate (11-28, owner: "have the loading principles be the same so that it syncs up" and "use game internal/native 'wait'
+// function to make it so that both the host and guest leave the loading screen at the same time"). The merged timeline of the 11-28
+// 08:13 run (tools/timeline.py) showed each PC lifting its loading screen on its own: after the memory the host's cutscene played at
+// 15.6 and his at 18.1 (his move next to the host comes after the host's arrival); at Home Base 42.1 against 45.2, and the host's
+// move of his character then came in the middle of his cutscene (2 s of black). With arrival_sync=1 each PC stops at the game's own
+// "ready" point and waits for the go:
+// - the deferred-teleport wait (the latent action that ends the loading screen and lets the cutscene start): on the frame it would
+//   finish, its finish is undone (FLatentResponse: +0x70 bRemoveAction, +0x68 link count, from FinishAndTriggerIf 0x146E6DB00), so the
+//   game asks again next frame;
+// - at the memory start (the guest's memory flow has no such wait): the game's unfades are kept back and made again at the go.
+// CoopNative.arrive tells CoopProbe this PC's state (1 loading, 2 ready and held; no file = no level change). The guest's CoopProbe
+// sends his to the host; the host's gives the go once both PCs are ready and his move is done (CoopNative.arrgo: "<delay ms>", read
+// every frame while held). 15 s at most, then the screen lifts anyway.
+#define ARR_CAP_MS 15000
+// v3 (11-28 21:30, owner after v2: "the lift ... took place around the same time, but the cutscene itself started at different places.
+// we shouldn't be working on smokescreens and fade principles. we really have to use the game's logic and recognize when things are
+// being told to play and harness that function for the lift"). v2 lifted both screens together, but the host's cutscene had been
+// playing behind its screen for 4.6 s (it plays when the game's own sync passes; his plays after his own move). No fade is touched any
+// more. The gate sits on the game's last wait before "play", on both PCs:
+// - a cutscene: ScenarioActor:WaitForPreparePolyFinished (latent, update 0x1408DC0A0 -> 0x146FEF370: done = 0x140903720(actor));
+//   PlayLargePolySequence follows in the same frame (rec-1128-hb8: host 15.611, guest 18.101 right after his move's appear);
+// - the memory start: ScenarioActor:WaitForMemoryResidueFinished (update 0x1408DBFE0 -> 0x146FEEF30: done = !(actor+0x430 bit 8));
+//   OnMemoryResidueFinished -> JumpToSequence (the memory sequence) follows.
+// On the frame the wait would finish, its finish is undone (FLatentResponse +0x70 bRemoveAction, +0x68 link count) and this PC is
+// "ready to play"; the game asks again every frame. CoopNative.arrive "<state> <tick> <kind>" (1 preparing, 2 ready to play; kind 1
+// cutscene, 2 memory) for CoopProbe; the host's CoopProbe gives the go (CoopNative.arrgo "<delay ms>"), 15 s at most.
+static ULONGLONG g_arr_go_due, g_arr_ready_at, g_arr_last_upd, g_arr_start_at;
+static uintptr_t g_arr_cur;
+static LONG g_arr_state, g_arr_kind, g_arr_pub = -1, g_arr_pub_kind = -1;
+// (11-29 09:18, owner: on the guest "they don't have that one second of loading and you can actually see them phase through stuff")
+// the first unfade within 20 s after PlayMemoryResidue is this PC's memory loading screen lifting: CoopNative.memlift "<tick>" (the
+// host's CoopProbe gives the memory go at its own lift); removed at the next memory start
+static volatile LONG g_mem_lift_done = 1;
+static void mem_lift_note(void) {
+    if (g_mem_lift_done || !g_memory_start_at || GetTickCount64() - g_memory_start_at > 20000) return;
+    if (InterlockedExchange(&g_mem_lift_done, 1)) return;
+    char p[MAX_PATH + 32]; snprintf(p, sizeof p, "%sCoopNative.memlift", g_dir);
+    FILE *f = fopen(p, "w"); if (f) { fprintf(f, "%llu\n", (unsigned long long)GetTickCount64()); fclose(f); }
+    logf_("memory start: our loading screen lifts (%.1f s after the start)", (GetTickCount64() - g_memory_start_at) / 1000.0);
+}
+static void mem_lift_reset(void) {
+    char p[MAX_PATH + 32]; snprintf(p, sizeof p, "%sCoopNative.memlift", g_dir);
+    DeleteFileA(p);
+    InterlockedExchange(&g_mem_lift_done, 0);
+}
+static void arr_go_clear(void) {
+    char p[MAX_PATH + 32]; snprintf(p, sizeof p, "%sCoopNative.arrgo", g_dir);
+    DeleteFileA(p);
+}
+static void arr_publish(void) {
+    LONG s = g_arr_state;
+    if (s == g_arr_pub && g_arr_kind == g_arr_pub_kind) return;
+    g_arr_pub = s; g_arr_pub_kind = g_arr_kind;
+    char p[MAX_PATH + 32]; snprintf(p, sizeof p, "%sCoopNative.arrive", g_dir);
+    if (s == 0) DeleteFileA(p);
+    else { FILE *f = fopen(p, "w"); if (f) { fprintf(f, "%ld %llu %ld\n", s, (unsigned long long)GetTickCount64(), g_arr_kind); fclose(f); } }
+    logf_("arrival gate: this PC is %s", s == 2 ? "READY TO PLAY (held for the go)" : s == 1 ? "preparing" : "out of the scene start");
+}
+static void arr_tick(void) {
+    ULONGLONG now = GetTickCount64();
+    if (g_arr_state && now - g_arr_last_upd > 3000) {
+        logf_("arrival gate: our %s wait is gone (no update for 3 s)", g_arr_kind == 2 ? "memory" : "cutscene");
+        g_arr_state = 0; g_arr_cur = 0; g_arr_go_due = 0;
+        arr_publish();
+        return;
+    }
+    if (g_arr_state == 2 && !g_arr_go_due) {
+        char p[MAX_PATH + 32]; snprintf(p, sizeof p, "%sCoopNative.arrgo", g_dir);
+        if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) {
+            int d = 0;
+            FILE *f = fopen(p, "r"); if (f) { if (fscanf(f, "%d", &d) != 1) d = 0; fclose(f); }
+            DeleteFileA(p);
+            if (d < 0 || d > 500) d = 0;
+            g_arr_go_due = now + (ULONGLONG)d;
+            if (!g_arr_go_due) g_arr_go_due = 1;
+            logf_("arrival gate: GO%s", d ? " (in a moment: half his ping)" : "");
+            if (d) logf_("arrival gate: go delay %d ms", d);
+        }
+    }
+}
 static void game_thread_work(void) {
     scene_flags_sample();
+    if (g_arr_state) arr_tick();
     if (g_unfade_pending && InterlockedExchange(&g_unfade_pending, 0)) run_unfade();
+    if (g_scenready_pending && InterlockedExchange(&g_scenready_pending, 0)) {
+        uintptr_t c = g_scenready_ctx;
+        if (c && readable(c, 0x30)) {
+            logf_("scenready: setting the scene %s ready flag here (context 0x%llX)", g_scenready_own ? "own" : "partner", (unsigned long long)c);
+            ((void (*)(void *, uint8_t))0x140914130ULL)((void *)c, (uint8_t)(g_scenready_own ? 1 : 0));
+        } else logf_("scenready: no context");
+    }
     if (g_memunfade_pending && InterlockedExchange(&g_memunfade_pending, 0)) {
         uintptr_t actor = g_memory_actor;
         if (actor && readable(actor, 8)) {
@@ -784,6 +973,17 @@ static void game_thread_work(void) {
             logf_("tpfade: %s, usage %u (context 0x%llX)", tf ? (u == 64 ? "loading screen requested" : "teleport fade requested") : "unfade requested", u,
                   (unsigned long long)c);
         } else if (tf >= 0) logf_("tpfade: no valid context");
+    }
+    if (g_punfade_pending && InterlockedExchange(&g_punfade_pending, 0)) {
+        uintptr_t c = g_punfade_ctx, sc = g_punfade_caller;
+        static const uint8_t us[4] = {0, 64, 32, 100};
+        if (c && readable(c, 8)) {
+            for (int i = 0; i < 4; i++) {
+                if (sc && readable(sc, 8)) ((uiunfade_fn)ADDR_UI_REQUEST_UNFADE)((void *)c, (void *)sc, us[i], 0, 0.5f);
+                ((uiunfade_fn)ADDR_UI_REQUEST_UNFADE)((void *)c, (void *)c, us[i], 0, 0.5f);
+            }
+            logf_("partner: loading screen lifted (usages 0/64/32/100, caller the scene 0x%llX and the character 0x%llX)", (unsigned long long)sc, (unsigned long long)c);
+        } else logf_("partner: unfade dropped (no valid character)");
     }
     if (g_tpf_step && GetTickCount64() >= g_tpf_step_at) {
         LONG st = InterlockedExchange(&g_tpf_step, 0);
@@ -1074,6 +1274,12 @@ static int window_now(void) {
 
 static void detour_end_coop(void *sm) {
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    // (11-27, coop_keep=1) EndCooperativeMode's only direct caller is the player-death handler: a death no longer ends co-op
+    if (g_coop_keep) {
+        g_keep_veto_at = GetTickCount64();
+        logf_("EndCooperativeMode from 0x%llX  *** VETOED (coop_keep: a death does not end co-op) ***", (unsigned long long)caller);
+        return;
+    }
     if (g_veto_enabled && window_now()) {
         logf_("EndCooperativeMode from 0x%llX  *** VETOED (spectate window) ***", (unsigned long long)caller);
         g_vetoed_sm = sm; InterlockedExchange(&g_vetoed_kind, 2);
@@ -1148,7 +1354,10 @@ static uint64_t detour_spawn_impl(void *self, int64_t field, int64_t point, void
         FILE *hf = fopen(hp, "w");
         if (hf) { fputs("1", hf); fclose(hf); }
     }
-    return g_orig_spawn_impl(self, field, point, d, e, f, g, h, i, j, k, l);
+    InterlockedIncrement(&g_in_spawn_impl);
+    uint64_t rr = g_orig_spawn_impl(self, field, point, d, e, f, g, h, i, j, k, l);
+    InterlockedDecrement(&g_in_spawn_impl);
+    return rr;
 }
 // Second far-teleport test: with that veto the same area-entry code went on to 0x1409F1BA0 (called from 0x146D62972, result
 // unused), which showed "multiplayer is not possible in this area" and ended co-op through a Blueprint path (state 0x1F from
@@ -1196,8 +1405,8 @@ static areanotify_fn g_orig_area_notify;
 static int in_teleport_window(void);
 static uint64_t detour_area_notify(void *a, void *b, void *c, void *d, void *e, void *f, void *g, void *h, void *i, void *j, void *k, void *l) {
     if ((uintptr_t)__builtin_return_address(0) == CALLER_AREA_NOTIFY) {
-        if ((g_group_teleport || g_keep_outro || g_fog_free) && in_teleport_window()) {
-            logf_("teleport: area-entry \"no multiplayer here\" step skipped (group_teleport)");
+        if (((g_group_teleport || g_keep_outro || g_fog_free) && in_teleport_window()) || g_coop_keep) {
+            logf_("teleport: area-entry \"no multiplayer here\" step skipped (%s)", g_coop_keep ? "coop_keep" : "group_teleport");
             return 0;
         }
         logf_("area-entry \"no multiplayer here\" step (allowed)");
@@ -1240,6 +1449,25 @@ static void detour_switch_end_coop(void *sm) {
         }
         return;
     }
+    // (11-27, owner: "the network connection should persist at all times, and the games functions to call them off are disabled unless
+    // the guest specifically leaves the game or the host ceases cooperation") coop_keep=1: the game-logic ends are blocked: entering
+    // another area (0x146D627CF), a Mistle teleport (0x146678D02), the death end (0x14633CFA0, within 60 s of our own death: 11-27
+    // 09:50:32 his death sent him home) and any end within 10 s after a blocked one (its follow-up steps, e.g. 0x14082BEDC). Always
+    // open: the session monitor's "no other player left" (0x146E653C0: the other player is really gone), and every other path (his
+    // own leaving, the title, the join reset 0x14082BEDC about 35 s after every start).
+    if (g_coop_keep && caller != CALLER_NO_PLAYERS_LEFT) {
+        ULONGLONG now = GetTickCount64();
+        const char *why = NULL;
+        if (caller == CALLER_AREA_END_COOP) why = "entering another area";
+        else if (caller == CALLER_TELEPORT_END_COOP) why = "Mistle teleport";
+        else if (caller == 0x14633CFA0ULL && g_own_death_at && now - g_own_death_at < 60000) why = "death";
+        else if (g_keep_veto_at && now - g_keep_veto_at < 10000) why = "follow-up of a blocked end";
+        if (why) {
+            g_keep_veto_at = now;
+            logf_("SwitchToEndCoop from 0x%llX  *** VETOED (coop_keep: %s) ***", (unsigned long long)caller, why);
+            return;
+        }
+    }
     if (g_veto_enabled && caller != CALLER_NO_PLAYERS_LEFT && window_now()) {
         logf_("SwitchToEndCoop from 0x%llX  *** VETOED (spectate window) ***", (unsigned long long)caller);
         g_vetoed_sm = sm; InterlockedExchange(&g_vetoed_kind, 1);
@@ -1265,6 +1493,46 @@ static volatile LONG g_rest_in_coop, g_rest_overrides;
 // "if ((state != Opened || !MultiPlayersCheck()) && pressed) { rest }" (Ghidra 2026-10-26); the call is near the start.
 #define MISTLE_INPUT_BEGIN 0x146A1CB70ULL
 #define MISTLE_INPUT_END   0x146A1CC00ULL
+// Purple Mistles (warp portals, kit 255, warp_coop=1, host; owner 11-25: "i activated the purple mistle, but the teleport prompt is
+// greyed out"). BP_WarpPortal_C (AWarpPortalBase) vtable 0x142D2E7D0: IsActionButtonActive +0x660 -> stub 0x140724420 -> body
+// 0x146B56920 (co-op checks: 0x140828AC0 at +0x10, IsOnlineMultiplay at +0x3D, MultiPlayersCheck at +0xB5), ProcessInputButtonEvent
+// +0x618 -> stub 0x140731460 -> body 0x146B71370. Like the Mistle prompt: the three checks answer "single player" for calls from
+// inside these two functions while we host with guests. A check from the input function = the host pressed the portal: the group
+// teleport starts ("start warp": guests held, brought next to the host once it arrived; dropped if the portal did not teleport).
+#define WARP_PROMPT_BEGIN 0x146B56920ULL
+#define WARP_PROMPT_END   0x146B56A80ULL
+#define WARP_INPUT_BEGIN  0x146B71370ULL
+#define WARP_INPUT_END    0x146B71B70ULL
+// (kit 257) the "move to the corresponding point" dialog's Yes: MultiPlayersCheck from 0x146B72C2C refused it (11-25 17:37:56); the
+// group teleport now starts there, not at the press (the press only opens the dialog)
+#define WARP_DECIDE_BEGIN 0x146B72B00ULL
+#define WARP_DECIDE_END   0x146B72D00ULL
+#define WARP_STEP_BEGIN   0x146B7CC00ULL
+#define WARP_STEP_END     0x146B7CD00ULL
+static int g_warp_coop;   // warp_coop=1
+static int g_guest_vestige;   // guest_vestige=1: a guest may restore vestiges (his memory does not play together yet)
+static volatile LONG g_warp_overrides;
+static int coop_fresh(void);
+static volatile LONG g_coop_host;
+static int from_warp(uintptr_t caller) {
+    if (!g_warp_coop || !g_coop_host || !coop_fresh()) return 0;
+    int prompt = caller >= WARP_PROMPT_BEGIN && caller < WARP_PROMPT_END, input = caller >= WARP_INPUT_BEGIN && caller < WARP_INPUT_END;
+    // (kit 256) the teleport step after the press: MultiPlayersCheck from 0x146B7CC49 refused it (11-25 17:32:23)
+    int step = caller >= WARP_STEP_BEGIN && caller < WARP_STEP_END;
+    int decide = caller >= WARP_DECIDE_BEGIN && caller < WARP_DECIDE_END;
+    if (!prompt && !input && !step && !decide) return 0;
+    if (InterlockedIncrement(&g_warp_overrides) <= 12 || decide) logf_("warp portal: co-op check from 0x%llX (%s) answered \"single player\"", (unsigned long long)caller, prompt ? "prompt" : input ? "input" : decide ? "dialog Yes" : "teleport step");
+    if (decide) {
+        static ULONGLONG last;
+        if (GetTickCount64() - last > 15000) {
+            last = GetTickCount64();
+            write_teleport_marker("start warp");
+            InterlockedExchange(&g_tp_pending, 1);
+            logf_("warp portal: the host uses a purple Mistle -> guests follow like a group teleport");
+        }
+    }
+    return 1;
+}
 static int from_mistle_prompt(uintptr_t caller) {
     return (caller >= MISTLE_PROMPT_BEGIN && caller < MISTLE_PROMPT_END) ||
            (caller >= MISTLE_INPUT_BEGIN && caller < MISTLE_INPUT_END);
@@ -1337,7 +1605,22 @@ static uint64_t detour_close_session(void *ctx, uint8_t bits) {
 static char g_dir[MAX_PATH];   // defined (tentatively) again further down
 typedef void (*mistleinput_fn)(void *mistle, uint8_t pressed, void *character);
 static mistleinput_fn g_orig_mistle_input;
+// Guest activates a Mistle (2026-11-26; owner 11-25: "the guest should be able to activate mistles for the host's world just like it
+// was his"). With guest_mistles=1 a guest's press at a Mistle that is not open yet (CheckPointState +0x660: Wait 0 / Opening 1) does
+// not run the Mistle's own input (the activation has host-only parts like the rest, which asserted on a guest); CoopNative writes
+// CoopNative.mistlereq "<mistle> <state>" and CoopProbe asks the host to open it in the host's world (his own save follows through
+// the progress mirror). Its prompt is switched on by the trigger list ("trigbtn").
+static volatile LONG g_guest_mistles;
 static void detour_mistle_input(void *mistle, uint8_t pressed, void *character) {
+    if (g_guest_mistles && pressed == 1 && mistle && readable((uintptr_t)mistle + 0x660, 1) && *((uint8_t *)mistle + 0x660) != 2) {
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%sCoopNative.mistlereq", g_dir);
+        FILE *f = _fsopen(path, "w", _SH_DENYNO);
+        if (f) { fprintf(f, "%llX %u\n", (unsigned long long)(uintptr_t)mistle, (unsigned)*((uint8_t *)mistle + 0x660)); fclose(f); }
+        logf_("Mistle input at 0x%llX (state %u, not open)  *** activation asked from the host (guest_mistles) ***", (unsigned long long)(uintptr_t)mistle,
+              (unsigned)*((uint8_t *)mistle + 0x660));
+        return;
+    }
     if (g_guest_rest && pressed == 1 && mistle && readable((uintptr_t)mistle + 0x660, 1) && *((uint8_t *)mistle + 0x660) == 2) {
         // item 7 (2026-10-30 20:51): his game crashed (inside UE4SS, null read) opening the menu while the host sat at the Mistle.
         // ACheckPointBase.InputterHolder (+0x6C0) = the character using it; while that is someone else, open nothing
@@ -1420,7 +1703,7 @@ static void detour_exec_multiplay(void *ctx, void *stack, void *result) {
         uintptr_t node = *(uintptr_t *)((uintptr_t)stack + 0x10);
         if (node && *(int *)(node + 0x18) == want && *(uint8_t *)result) {
             *(uint8_t *)result = 0;
-            if (InterlockedIncrement(&g_talk_answers) <= 20) logf_("talk: IsOnlineMultiplay answered false for ProcessInputButtonEvent (Node 0x%llX, object 0x%llX)", (unsigned long long)node, (unsigned long long)*(uintptr_t *)((uintptr_t)stack + 0x18));
+            if (InterlockedIncrement(&g_talk_answers) <= 300) logf_("talk: IsOnlineMultiplay answered false for ProcessInputButtonEvent (Node 0x%llX, object 0x%llX)", (unsigned long long)node, (unsigned long long)*(uintptr_t *)((uintptr_t)stack + 0x18));
         }
     }
     if (g_vestige_keep && stack && result && *(uint8_t *)result && (g_vest_menu_n > 0 || g_vest_menu_names_n > 0) && readable((uintptr_t)stack + 0x18, 8)) {
@@ -1431,10 +1714,32 @@ static void detour_exec_multiplay(void *ctx, void *stack, void *result) {
         int hit = 0;
         for (LONG i = 0; cls && i < n && !hit; i++) if (g_vest_menu_cls[i] == cls) hit = 1;
         for (LONG i = 0; cls && i < nn && !hit; i++) if (class_name_is(cls, g_vest_menu_names[i])) hit = 1;
-        if (hit) {
-            *(uint8_t *)result = 0;
-            if (InterlockedIncrement(&g_vest_menu_answers) <= 40)
-                logf_("vestige: a companion's talk menu asked IsOnlineMultiplay -> false (object 0x%llX, class 0x%llX): Restore vestiges allowed", (unsigned long long)obj, (unsigned long long)cls);
+        if (hit && coop_fresh() && !g_coop_host && !g_guest_vestige) {
+            // Prototype (2026-11-25): a guest's own restoration memory runs only on his PC (stuck on its loading screen), so in a
+            // session his "Restore vestiges" keeps the game's own answer (its "unavailable in multiplayer" notice) unless guest_vestige=1
+            static ULONGLONG lastlog;
+            if (GetTickCount64() - lastlog > 10000) { lastlog = GetTickCount64(); logf_("vestige: Restore vestiges as a guest is not available yet (guest_vestige off)"); }
+        } else if (hit) {
+            g_vest_menu_at = GetTickCount64();
+            // Memory vote (kit 254; owner 11-25: "it should call the function to start the memory only after a decision has been made"):
+            // in co-op "Restore vestiges" first keeps the real answer (the menu shows its own notice and stays open) and CoopProbe asks
+            // everyone (CoopNative.memvotereq); after everyone agreed (CoopNative.memvotepass, 2 minutes) the next choice opens it.
+            if (g_mem_vote && coop_fresh() && !memvote_pass_fresh(1)) {
+                static ULONGLONG lastreq;
+                if (GetTickCount64() - lastreq > 3000) {
+                    lastreq = GetTickCount64();
+                    char rq[MAX_PATH + 32];
+                    snprintf(rq, sizeof rq, "%sCoopNative.memvotereq", g_dir);
+                    FILE *rf = fopen(rq, "w");
+                    if (rf) { fputs("menu\n", rf); fclose(rf); }
+                }
+                logf_("memory vote: Restore vestiges chosen in co-op -> everyone is asked first (the menu keeps its own answer for now)");
+            } else {
+                *(uint8_t *)result = 0;
+                if (InterlockedIncrement(&g_vest_menu_answers) <= 40)
+                    logf_("vestige: a companion's talk menu asked IsOnlineMultiplay -> false (object 0x%llX, class 0x%llX): Restore vestiges allowed%s", (unsigned long long)obj, (unsigned long long)cls,
+                          g_mem_vote && coop_fresh() ? " (everyone agreed)" : "");
+            }
         }
     }
 }
@@ -1653,11 +1958,59 @@ static uint8_t detour_multiplay(void *ctx) {
     // retried every tick; solo it just finishes). The Home Base NPCs (22: layout + ForFastLoad) are not relevant to a guest who is still far away, so
     // no report came, the appear lock stayed shut and the host's own arrival hung with it, until the session ended: IsOnlineMultiplay false, all finished
     // within 2 ms. Story NPCs take the solo way during a Home Base trip, on each PC. Their visibility comes from the layout there, both PCs have the same one.
-    if (r && caller == 0x145DA0630ULL && g_hb_at && GetTickCount64() - g_hb_at < 300000 && ctx && readable((uintptr_t)ctx, 8) &&
-        *(uint64_t *)ctx == 0x142D8C268ULL) {
+    // (11-27 22:34) the story's own trip to Home Base (after the blood code scene; with guest_restore the game's move) never set g_hb_at:
+    // on his PC 21 Home Base characters stayed in setup (+0xB84 holders 21), his new character never started (movement None, no view),
+    // and opening the window later freed none (they do not ask again). CoopProbe now says "hbnpc" when the host's game tells his to
+    // load Home Base levels, before they are created.
+    // (11-27 22:45 round 8) on his PC the 18 Home Base NPCs took that way and 20 characters still stayed in setup: the Home Base seat
+    // cameras (BP_Sitting*_Camera, AppCharacters; kit 173 had them take the solo setup, undone with the seat camera handover in kit 174),
+    // plus the sandbag and two side-quest characters. On a guest, within the "hbnpc" window, every character but a player character
+    // takes it (player characters keep the game's reports: the host's copy of his character waits for his PC's).
+    // (11-27 23:04 round 10) not for copies of the host's characters (Role 1 here): the 20 seat cameras took it on his PC, stayed counted
+    // anyway (a copy finishes with the host's side) and sent no report, so the host's 20 waited too and both PCs hung before the
+    // cutscene. Only characters that exist on his PC alone (Role 3 here) take it; the Home Base lock itself is reset by v6 (below).
+    if (r && caller == 0x145DA0630ULL && !g_host_pc && g_hb_npc_at && GetTickCount64() - g_hb_npc_at < 300000 && ctx && readable((uintptr_t)ctx, 0x120) &&
+        *(uint8_t *)((uintptr_t)ctx + 0x118) == 3 &&
+        g_player_vt && *(uintptr_t *)ctx != g_player_vt && *(uintptr_t *)ctx != 0x142CE5940ULL) {
+        static volatile LONG hb_any;
+        if (InterlockedIncrement(&hb_any) <= 60)
+            logf_("hb: character 0x%llX (vtable 0x%llX) takes the solo setup on the guest (reports %d)", (unsigned long long)(uintptr_t)ctx,
+                  (unsigned long long)*(uintptr_t *)ctx, readable((uintptr_t)ctx + 0xB9C, 4) ? *(int *)((uintptr_t)ctx + 0xB9C) : -1);
+        return 0;
+    }
+    if (r && caller == 0x145DA0630ULL && ((g_hb_at && GetTickCount64() - g_hb_at < 300000) || (g_hb_npc_at && GetTickCount64() - g_hb_npc_at < 300000)) &&
+        ctx && readable((uintptr_t)ctx, 8) && *(uint64_t *)ctx == 0x142D8C268ULL) {
         static volatile LONG npc_solo;
         if (InterlockedIncrement(&npc_solo) <= 60)
             logf_("hb: NPC 0x%llX takes the solo setup (reports %d)", (unsigned long long)(uintptr_t)ctx, readable((uintptr_t)ctx + 0xB9C, 4) ? *(int *)((uintptr_t)ctx + 0xB9C) : -1);
+        return 0;
+    }
+    // (11-27) the arrival notice ("{guestname} has rushed over to assist you" / "You have come to the aid of {hostname}", 0x146354200):
+    // its IsOnlineMultiplay check guards only the notice (false -> the function returns). With quiet_arrival=1 it is shown at the join
+    // only: not after 90 s in the session, nor within a minute of a guest restore
+    if (r && caller == 0x146354205ULL && g_quiet_arrival) {
+        ULONGLONG nq = GetTickCount64();
+        // (11-27 21:41 owner: at the Home Base cutscene he got "You have come to the aid of" again) the session age was measured from
+        // g_coop_at, which every "coop" line refreshes: never 90 s old. On his PC nothing else kept it quiet. Now from g_coop_since.
+        if (nq < g_quiet_until || (g_coop_on && g_coop_since && nq - g_coop_since > 90000)) {
+            static volatile LONG qn;
+            if (InterlockedIncrement(&qn) <= 30) logf_("arrival notice skipped (quiet_arrival: not the join)");
+            return 0;
+        }
+    }
+    // (11-27 15:09 both PCs crashed at the memory skip: "NumInCharacterSetup > 0") v5 had set the setup counter to 0 while 3
+    // characters were still in setup (host 15:08:48.7, guest 15:08:55.1); when they finished at the memory end the counter went below 0.
+    // Why they hang: online, each character stays in setup until every other PC has reported it (above), and in the memory those reports
+    // do not come. With memory_solo_setup=1 every character in the memory window (15 min from PlayMemoryResidue, on each PC) takes the
+    // solo setup, as the Home Base NPCs do: it finishes at once and the game counts the counter down itself. v5 is off then.
+    // (11-27 21:26 guest round 2) the window ran on after the memory: on his PC the 60 field characters reloaded after it took the solo
+    // setup too, 30 stayed counted "in setup" (+0xB84 holders 29) and his Home Base never finished loading. It ends at the memory end now.
+    if (r && caller == 0x145DA0630ULL && g_mem_solo && !g_mem_solo_over && g_memory_start_at && GetTickCount64() - g_memory_start_at < 900000 && ctx) {
+        static volatile LONG mem_solo_n;
+        LONG k = InterlockedIncrement(&mem_solo_n);
+        if (k <= 60)
+            logf_("memory: character 0x%llX takes the solo setup (reports %d, setup count %d, %ld so far)", (unsigned long long)(uintptr_t)ctx,
+                  readable((uintptr_t)ctx + 0xB9C, 4) ? *(int *)((uintptr_t)ctx + 0xB9C) : -1, *(volatile int *)0x14413C404ULL, k);
         return 0;
     }
     // option A (session 10): the outro keeps the game's own sync (outro_partner_override=0); from the memory start on (15 min:
@@ -1669,10 +2022,21 @@ static uint8_t detour_multiplay(void *ctx) {
     if (r && g_keep_outro && g_scene_wait && memwin && caller == OUTRO_POLY_CALLER) {
         static ULONGLONG start, lastp; static int gaveup;
         ULONGLONG now = GetTickCount64();
-        if (now - lastp > 3000) { start = now; gaveup = 0; logf_("scene start: waiting for the other player (game's own sync, 10 s at most)"); }
+        static int ext;
+        if (now - lastp > 3000) { start = now; gaveup = 0; ext = 0; logf_("scene start: waiting for the other player (game's own sync, 10 s at most)"); }
         lastp = now;
         if (now - start < 10000) return r;
-        if (!gaveup) { gaveup = 1; logf_("scene start: no report after 10 s -> not waiting any longer"); }
+        ULONGLONG ob = g_other_busy_at;
+        if (ob && now - ob < 4000 && now - start < 120000) {
+            if (!ext) {
+                ext = 1;
+                logf_("scene start: the other player is still in the blood-code scene -> waiting on (up to 2 minutes, while his reports come)");
+                char wp[MAX_PATH + 32]; snprintf(wp, sizeof wp, "%sCoopNative.waiting", g_dir);
+                FILE *wf = fopen(wp, "w"); if (wf) { fprintf(wf, "1 %llu\n", (unsigned long long)now); fclose(wf); }
+            }
+            return r;
+        }
+        if (!gaveup) { gaveup = 1; logf_("scene start: %s -> not waiting any longer", ext ? "the other player's reports stopped (or 2 minutes passed)" : "no report after 10 s"); }
     }
     if (r && g_keep_outro && (g_partner_override || memwin) && (caller == OUTRO_POLY_CALLER || caller == OUTRO_POLY_END_CALLER || caller == OUTRO_POLY_FIN_CALLER ||
                               caller == OUTRO_POLY_X_CALLER)) {
@@ -1684,6 +2048,17 @@ static uint8_t detour_multiplay(void *ctx) {
     // IsOnlineMultiplay caller at that moment was 0x14713D46D. With vestige_keep it is answered "not multiplayer"
     // 21:22: the next one (0x147143D7B, 0.9 s later) blocked the screen from opening; both sit in the restoration code, so the whole
     // stretch 0x14713D000..0x147145000 is answered (each new caller logged once)
+    // 2026-11-25 playthrough: the same two callers ran when the guest talked to Louis ("Stranger"), and this answer let his talk take
+    // the solo way: he said yes to Louis joining as a follower, the host's world made Louis a follower and the guest's screen stayed
+    // black. The callers are shared talk/menu code, not restoration-only, so they are answered only while a restoration is on (the
+    // companion menu's "Restore vestiges" was allowed in the last 15 s, or the restoration screen is open); every other talk gets the
+    // game's own co-op answer.
+    if (r && g_vestige_keep && caller >= 0x14713D000ULL && caller < 0x147145000ULL &&
+        !((g_vest_menu_at && GetTickCount64() - g_vest_menu_at < 15000) || restui_fresh())) {
+        static ULONGLONG lastskip;
+        if (GetTickCount64() - lastskip > 5000) { lastskip = GetTickCount64(); logf_("vestige: check at 0x%llX outside a restoration -> the game's own answer (multiplayer)", (unsigned long long)caller); }
+        return r;
+    }
     if (r && g_vestige_keep && caller >= 0x14713D000ULL && caller < 0x147145000ULL) {
         static uintptr_t seen_v[16];
         int known = 0;
@@ -1692,6 +2067,7 @@ static uint8_t detour_multiplay(void *ctx) {
             logf_("vestige: check at 0x%llX answered \"not multiplayer\" (vestige_keep)", (unsigned long long)caller); }
         return 0;
     }
+    if (r && from_warp(caller)) return 0;
     if (r && g_rest_in_coop) {
         if (from_mistle_prompt(caller)) { InterlockedIncrement(&g_rest_overrides); return 0; }
         if (caller == 0x1466075B5ULL && in_rest_window()) {
@@ -1740,6 +2116,7 @@ static uint8_t detour_multi_players(void *a) {
     uint8_t r = g_orig_multi_players(a);
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     note_rest_caller(1, caller, r);
+    if (r && from_warp(caller)) return 0;
     if (r && g_rest_in_coop) {
         if (from_mistle_prompt(caller)) { InterlockedIncrement(&g_rest_overrides); return 0; }
         note_caller(1, caller);
@@ -1750,6 +2127,7 @@ static uint8_t detour_multi_players(void *a) {
 static uint8_t detour_prompt_block1(void *a) {
     uint8_t r = g_orig_prompt_block1(a);
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    if (r && from_warp(caller)) return 0;
     if (r && g_rest_in_coop) {
         if (from_mistle_prompt(caller)) { InterlockedIncrement(&g_rest_overrides); return 0; }
         note_caller(2, caller);
@@ -1790,6 +2168,10 @@ static int seat_in(const uintptr_t *list, LONG n, uintptr_t a) {
     return 0;
 }
 static int seat_log(void) { return InterlockedIncrement(&g_seat_logs) <= 40; }
+// (11-29 10:30) the 40 lines were used up by "button ... turned on" within seconds at Home Base, so the guest's sit attempt left no
+// line: the steps that matter (possess for sitting down / standing up, acknowledges) have their own budget
+static volatile LONG g_seat_logs2;
+static int seat_log2(void) { return InterlockedIncrement(&g_seat_logs2) <= 200; }
 static void btn_dyn_check(void);
 static void seats_read(void) {
     static char sb[8192];
@@ -1827,10 +2209,26 @@ static int chest_listed(uintptr_t self) {
     for (LONG i = 0; i < g_chest_nbtn && i < 16; i++) if (g_chest_btns[i] == self) return 1;
     return 0;
 }
+// Doors and Mistles for the guest (2026-11-26; owner 11-25: "guest should be able to open the doors. the prompt to open was greyed
+// out for me"; "the guest should be able to activate mistles"). CoopProbe lists the closed doors and the Mistles that are not open
+// near the guest ("trigbtn <hex> ...", up to 16); their button check (vtable +0x660, hooked at run time per class, up to 4 different
+// checks) answers yes for them, as for chests. Only a "no" is turned into a yes: whatever else the game checks first (the side of a
+// one-way door, a key item) still decides in the door's own input.
+static volatile uintptr_t g_trig_btns[16];
+static volatile LONG g_trig_nbtn;
+static int trig_listed(uintptr_t self) {
+    for (LONG i = 0; i < g_trig_nbtn && i < 16; i++) if (g_trig_btns[i] == self) return 1;
+    return 0;
+}
 static char chest_answer(char r, void *self) {
     if (!r && chest_listed((uintptr_t)self)) {
         static uintptr_t last;
         if (last != (uintptr_t)self) { last = (uintptr_t)self; logf_("chest: button of 0x%llX turned on for the guest", (unsigned long long)(uintptr_t)self); }
+        return 1;
+    }
+    if (!r && trig_listed((uintptr_t)self)) {
+        static uintptr_t lastt;
+        if (lastt != (uintptr_t)self) { lastt = (uintptr_t)self; logf_("trigger: button of 0x%llX (door / Mistle) turned on for the guest", (unsigned long long)(uintptr_t)self); }
         return 1;
     }
     return r;
@@ -1874,7 +2272,13 @@ static char btn_answer(char r, void *self) {
     }
     if (!r && g_seats_on && seat_in(g_seat_btns, g_seat_nbtn, (uintptr_t)self)) {
         static uintptr_t last;
-        if (last != (uintptr_t)self) { last = (uintptr_t)self; if (seat_log()) logf_("seats: button of 0x%llX turned on for the guest", (unsigned long long)(uintptr_t)self); }
+        if (last != (uintptr_t)self) {
+            last = (uintptr_t)self;
+            static uintptr_t logged[16]; static int nlogged;
+            int seen = 0;
+            for (int k = 0; k < nlogged; k++) if (logged[k] == (uintptr_t)self) seen = 1;
+            if (!seen && nlogged < 16) { logged[nlogged++] = (uintptr_t)self; logf_("seats: button of 0x%llX turned on for the guest", (unsigned long long)(uintptr_t)self); }
+        }
         return 1;
     }
     return r;
@@ -1932,6 +2336,98 @@ static void chestbtn_cmd(const char *args) {
     g_btn_chest_at = fn;
     logf_("chest: button check 0x%llX hooked for the guest's chests -> %s / %s", (unsigned long long)fn, MH_StatusToString(c), MH_StatusToString(e));
 }
+#define TRIG_SLOTS 4
+static btn_fn g_orig_trig[TRIG_SLOTS];
+static volatile uintptr_t g_trig_fn[TRIG_SLOTS];
+static char detour_trig0(void *s, void *i) { return btn_answer(g_orig_trig[0](s, i), s); }
+static char detour_trig1(void *s, void *i) { return btn_answer(g_orig_trig[1](s, i), s); }
+static char detour_trig2(void *s, void *i) { return btn_answer(g_orig_trig[2](s, i), s); }
+static char detour_trig3(void *s, void *i) { return btn_answer(g_orig_trig[3](s, i), s); }
+static btn_fn const g_trig_detours[TRIG_SLOTS] = { detour_trig0, detour_trig1, detour_trig2, detour_trig3 };
+// The press: a door's own input (vtable +0x618, ProcessInputButtonEvent: this, input type, inputter) is hooked per class too; for a
+// listed trigger every call is noted in CoopNative.triginput "<trigger> <type> <inputter>" and the original runs as always (his own
+// animation and whatever his game does locally). CoopProbe relays it to the host, whose game runs the door's input for his character.
+// The Mistles' input has its own hook (MistleInput) and is left out here.
+typedef uint64_t (*trig_input_fn)(void *self, uint64_t type, void *inputter, uint64_t bound);
+static trig_input_fn g_orig_tin[TRIG_SLOTS];
+static volatile uintptr_t g_tin_fn[TRIG_SLOTS];
+// 11-26 18:32 test: the guest's own door input crashed his game (pull door, exe+0x694AB5C reading 0x170 on his client), and the
+// host's run of the door's input for his character opened nothing. With guest_doors=1 on a guest the door's input no longer runs on
+// his PC for a listed door: the press is only noted (the host opens the door) and the interaction ends with Cancel (2).
+static volatile LONG g_guest_doors, g_guest_releasers;   // guest_releasers=1: the same for rotten Mistles (RadarMapReleaser), 11-26
+static int tin_note(void *self, uint64_t type, void *inputter) {
+    if (!trig_listed((uintptr_t)self)) return 0;
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%sCoopNative.triginput", g_dir);
+    FILE *f = _fsopen(path, "a", _SH_DENYNO);
+    if (f) { fprintf(f, "%llX %u %llX\n", (unsigned long long)(uintptr_t)self, (unsigned)(type & 0xFF), (unsigned long long)(uintptr_t)inputter); fclose(f); }
+    static volatile LONG n;
+    if (InterlockedIncrement(&n) <= 60) logf_("trigger: input %u on 0x%llX by 0x%llX (listed for the guest) -> noted for the host%s", (unsigned)(type & 0xFF),
+                                             (unsigned long long)(uintptr_t)self, (unsigned long long)(uintptr_t)inputter,
+                                             (g_guest_doors || g_guest_releasers) ? ", not run here" : "");
+    return (g_guest_doors || g_guest_releasers) ? 1 : 0;
+}
+static uint64_t detour_tin0(void *s, uint64_t ty, void *i, uint64_t b) { if (tin_note(s, ty, i)) return 2; return g_orig_tin[0](s, ty, i, b); }
+static uint64_t detour_tin1(void *s, uint64_t ty, void *i, uint64_t b) { if (tin_note(s, ty, i)) return 2; return g_orig_tin[1](s, ty, i, b); }
+static uint64_t detour_tin2(void *s, uint64_t ty, void *i, uint64_t b) { if (tin_note(s, ty, i)) return 2; return g_orig_tin[2](s, ty, i, b); }
+static uint64_t detour_tin3(void *s, uint64_t ty, void *i, uint64_t b) { if (tin_note(s, ty, i)) return 2; return g_orig_tin[3](s, ty, i, b); }
+static trig_input_fn const g_tin_detours[TRIG_SLOTS] = { detour_tin0, detour_tin1, detour_tin2, detour_tin3 };
+static void trig_input_hook_for(uintptr_t obj) {
+    if (!obj || !readable(obj, 8)) return;
+    uintptr_t vt = *(uintptr_t *)obj;
+    if (!vt || !readable(vt + 0x618, 8)) return;
+    uintptr_t fn = *(uintptr_t *)(vt + 0x618);
+    if (!fn || fn == ADDR_MISTLE_INPUT) return;
+    int freeslot = -1;
+    for (int k = 0; k < TRIG_SLOTS; k++) {
+        if (g_tin_fn[k] == fn) return;
+        if (!g_tin_fn[k] && freeslot < 0) freeslot = k;
+    }
+    if (freeslot < 0 || !readable(fn, 16)) return;
+    MH_STATUS c = MH_CreateHook((void *)fn, (void *)g_tin_detours[freeslot], (void **)&g_orig_tin[freeslot]);
+    MH_STATUS e = c == MH_OK ? MH_EnableHook((void *)fn) : c;
+    g_tin_fn[freeslot] = fn;
+    logf_("trigger: input 0x%llX (vtable 0x%llX, trigger 0x%llX) hooked to note the guest's presses -> %s / %s", (unsigned long long)fn,
+          (unsigned long long)vt, (unsigned long long)obj, MH_StatusToString(c), MH_StatusToString(e));
+}
+static void trig_hook_for(uintptr_t obj) {
+    if (!obj || !readable(obj, 8)) return;
+    trig_input_hook_for(obj);
+    uintptr_t vt = *(uintptr_t *)obj;
+    if (!vt || !readable(vt + 0x660, 8)) return;
+    uintptr_t fn = *(uintptr_t *)(vt + 0x660);
+    // already answered by a hook that asks chest_answer: the seats' checks (when guest_seats installed them) and the chests' one
+    if ((fn == ADDR_BTN_BASE && g_orig_btn_base) || (fn == ADDR_BTN_ITEM && g_orig_btn_item) || (fn && fn == g_btn_dyn_at) || (fn && fn == g_btn_chest_at)) return;
+    int freeslot = -1;
+    for (int k = 0; k < TRIG_SLOTS; k++) {
+        if (g_trig_fn[k] == fn) return;
+        if (!g_trig_fn[k] && freeslot < 0) freeslot = k;
+    }
+    if (freeslot < 0) { static int full; if (!full) { full = 1; logf_("trigger: no hook slot left for button check 0x%llX (trigger 0x%llX)", (unsigned long long)fn, (unsigned long long)obj); } return; }
+    if (!readable(fn, 16)) return;
+    MH_STATUS c = MH_CreateHook((void *)fn, (void *)g_trig_detours[freeslot], (void **)&g_orig_trig[freeslot]);
+    MH_STATUS e = c == MH_OK ? MH_EnableHook((void *)fn) : c;
+    g_trig_fn[freeslot] = fn;
+    logf_("trigger: button check 0x%llX (vtable 0x%llX, trigger 0x%llX) hooked for the guest's doors / Mistles -> %s / %s", (unsigned long long)fn,
+          (unsigned long long)vt, (unsigned long long)obj, MH_StatusToString(c), MH_StatusToString(e));
+}
+static void trigbtn_cmd(const char *args) {
+    uintptr_t v[16];
+    int n = 0;
+    const char *q = args;
+    while (n < 16 && q && *q) {
+        char *end; unsigned long long x = strtoull(q, &end, 16);
+        if (end == q) break;
+        if (x) v[n++] = (uintptr_t)x;
+        q = end;
+    }
+    g_trig_nbtn = 0;
+    for (int i = 0; i < n; i++) g_trig_btns[i] = v[i];
+    g_trig_nbtn = n;
+    static int logged;
+    if (logged < 40) { logged++; logf_("trigger: %d door(s) / Mistle(s) near the guest open for him%s", n, n ? "" : " (none)"); }
+    for (int i = 0; i < n; i++) trig_hook_for(v[i]);
+}
 static void btn_dyn_check(void) {
     for (LONG i = 0; i < g_seat_nbtn && i < 64; i++) btn_dyn_one(g_seat_btns[i]);
 }
@@ -1961,7 +2457,7 @@ static void detour_exec_possess(void *ctx, void *stack, void *result) {
     int to_cam = pawn && seat_in(g_seat_cams, g_seat_ncam, pawn);
     if (to_cam || (pawn && g_seat_cam)) {
         uintptr_t target = to_cam ? pawn : (g_seat_me ? g_seat_me : pawn);
-        if (seat_log()) logf_("seats: Possess 0x%llX on the guest -> local restart with 0x%llX (%s)", (unsigned long long)pawn, (unsigned long long)target, to_cam ? "sitting down" : "standing up");
+        if (seat_log2()) logf_("seats: Possess 0x%llX on the guest -> local restart with 0x%llX (%s)", (unsigned long long)pawn, (unsigned long long)target, to_cam ? "sitting down" : "standing up");
         g_seat_cam = to_cam ? pawn : 0;
         ((pawn_fn)vt[VT_CLIENT_RESTART / 8])(ctx, (void *)target);
         return;
@@ -1976,7 +2472,7 @@ static void detour_exec_ack(void *ctx, void *stack, void *result) {
             uintptr_t p = *(uintptr_t *)locals;
             // Controller::Pawn +0x388: 11-06 22:30 this also dropped the host's own seat cameras, which are real on the server
             if (!p || (seat_in(g_seat_cams, g_seat_ncam, p) && *(uintptr_t *)((uintptr_t)ctx + 0x388) != p)) {
-                if (seat_log()) logf_("seats: the guest's acknowledge of 0x%llX dropped (his seat camera)", (unsigned long long)p);
+                if (seat_log2()) logf_("seats: the guest's acknowledge of 0x%llX dropped (his seat camera)", (unsigned long long)p);
                 return;
             }
         }
@@ -2271,6 +2767,25 @@ static void run_command(char *buf) {
         // session 10: the memory's fade (usage 106 MemoryResidue, Caller = the scenario actor) stays on the host
         InterlockedExchange(&g_memunfade_pending, 1);
         logf_("memunfade requested (memory actor 0x%llX)", (unsigned long long)g_memory_actor);
+    } else if (strncmp(buf, "charflags ", 10) == 0) {
+        // (11-28, log only) a character's start state: tick registered (+0x35) / enabled (+0x37), setup flags +0xB80..+0xB85, reports
+        // +0xB9C, reported +0xBA0, Role +0x118
+        const char *q = buf + 10; int k = 0;
+        while (*q && k < 40) {
+            char *end; unsigned long long v = strtoull(q, &end, 16);
+            if (end == q) break;
+            uintptr_t c = (uintptr_t)v;
+            if (c && readable(c + 0x118, 1) && readable(c + 0xB80, 0x24))
+                logf_("charflags 0x%llX: role %u tick %u/%u b80 %u b83 %u b84 %u b85 %u reports %d ba0 %u", v, *(uint8_t *)(c + 0x118),
+                      *(uint8_t *)(c + 0x35), *(uint8_t *)(c + 0x37), *(uint8_t *)(c + 0xB80), *(uint8_t *)(c + 0xB83), *(uint8_t *)(c + 0xB84),
+                      *(uint8_t *)(c + 0xB85), *(int *)(c + 0xB9C), *(uint8_t *)(c + 0xBA0));
+            q = end; while (*q == ' ') q++; k++;
+        }
+    } else if (strncmp(buf, "hbnpc", 5) == 0) {
+        if (!g_hb_npc_at || GetTickCount64() - g_hb_npc_at > 60000) logf_("hb: Home Base levels are coming -> its NPCs take the solo setup for 5 min (setup count %d)", *(volatile int *)0x14413C404ULL);
+        g_hb_npc_at = GetTickCount64();
+    } else if (sscanf(buf, "hostchar %llx", &a) == 1) {
+        if ((uintptr_t)a != g_gh_char) { g_gh_char = (uintptr_t)a; g_gh_char_at = GetTickCount64(); logf_("host character here: 0x%llX", a); }
     } else if (sscanf(buf, "unfade %llx", &a) == 1) {
         float ut = 0.3f;
         if (sscanf(buf, "unfade %llx %f", &a, &ut) < 2 || ut <= 0.0f || ut > 5.0f) ut = 0.3f;
@@ -2283,6 +2798,9 @@ static void run_command(char *buf) {
         tp_tokens(1);
     } else if (strncmp(buf, "tpunlock", 8) == 0) {
         tp_tokens(2);
+    } else if (strncmp(buf, "scenready ", 10) == 0) {
+        unsigned long long ctx = 0; int own = 0;
+        if (sscanf(buf + 10, "%llx %d", &ctx, &own) == 2) { g_scenready_ctx = (uintptr_t)ctx; g_scenready_own = own; InterlockedExchange(&g_scenready_pending, 1); }
     } else if (strncmp(buf, "tpfade ", 7) == 0) {
         unsigned long long ctx = 0; int on = 0, usage = 0;
         int n = sscanf(buf + 7, "%llx %d %d", &ctx, &on, &usage);
@@ -2333,6 +2851,30 @@ static void run_command(char *buf) {
         itembtn_cmd(buf + 7);
     } else if (strncmp(buf, "chestbtn", 8) == 0) {
         chestbtn_cmd(buf + 8);
+    } else if (strncmp(buf, "partnerunfade ", 14) == 0) {
+        unsigned long long pw = 0, sc = 0;
+        if (sscanf(buf + 14, "%llx %llx", &pw, &sc) >= 1) { g_punfade_ctx = (uintptr_t)pw; g_punfade_caller = (uintptr_t)sc; InterlockedExchange(&g_punfade_pending, 1); }
+    } else if (strncmp(buf, "mydeath", 7) == 0) {
+        g_own_death_at = GetTickCount64();
+        logf_("coop keep: our character died -> the death end of co-op is blocked for 60 s");
+    } else if (strncmp(buf, "otherbusy ", 10) == 0) {
+        int b = atoi(buf + 10);
+        ULONGLONG was = g_other_busy_at;
+        // (11-28) 2 = his blood code screen is closed and his game waits for ours: not busy (else both would wait for each other)
+        if (b == 2) { static ULONGLONG l2; if (GetTickCount64() - l2 > 10000) { l2 = GetTickCount64(); logf_("scene: the other player closed his blood code screen and waits for ours"); } b = 0; }
+        g_other_busy_at = b ? GetTickCount64() : 0;
+        if (!was != !b) logf_("scene start: the other player's blood-code scene %s", b ? "runs (his reports come)" : "has ended");
+    } else if (strncmp(buf, "talkscenes", 10) == 0) {
+        uintptr_t v[16]; int n = 0; const char *q = buf + 10;
+        while (n < 16 && q && *q) { char *end; unsigned long long x = strtoull(q, &end, 16); if (end == q) break; if (x) v[n++] = (uintptr_t)x; q = end; }
+        g_talk_scene_n = 0;
+        for (int i = 0; i < n; i++) g_talk_scenes[i] = v[i];
+        g_talk_scene_n = n;
+    } else if (strncmp(buf, "buddymenu", 9) == 0) {
+        if (!g_buddymenu_at || GetTickCount64() - g_buddymenu_at > 3000) logf_("partner: the partner menu is open (a change there is a choice)");
+        g_buddymenu_at = GetTickCount64();
+    } else if (strncmp(buf, "trigbtn", 7) == 0) {
+        trigbtn_cmd(buf + 7);
     } else if (strncmp(buf, "fcbcguard ", 10) == 0) {
         unsigned long long a = strtoull(buf + 10, NULL, 16);
         if (g_tg_ini) fcbcguard_cmd((uintptr_t)a);
@@ -2356,6 +2898,15 @@ static void run_command(char *buf) {
         if (!have && a > 0 && n < VEST_MENU_N) { g_vest_menu_names[n] = (LONG)a; InterlockedIncrement(&g_vest_menu_names_n); logf_("vestige: companion talk menu class name index %llu registered", a); }
     } else if (sscanf(buf, "restname %llu", &a) == 1) {
         if (a > 0 && g_restore_name != (LONG)a) { g_restore_name = (LONG)a; logf_("vestige_keep: restoration screen class name index %llu", a); }
+    } else if (strncmp(buf, "coop ", 5) == 0) {
+        LONG on = buf[5] == '1', host = strstr(buf, "host") != NULL;
+        if (on != g_coop_on || host != g_coop_host) logf_("co-op flag: %s", on ? (host ? "we host, guests here" : "we are a guest") : "alone");
+        if (!on) g_coop_since = 0; else if (!g_coop_on || !g_coop_since) g_coop_since = GetTickCount64();
+        g_coop_on = on; g_coop_host = host; g_coop_at = GetTickCount64();
+    } else if (strncmp(buf, "restui ", 7) == 0) {
+        LONG on = buf[7] == '1', host = strstr(buf, "host") != NULL;
+        if (on != g_restui_on || host != g_restui_host) logf_("restoration list %s%s", on ? "open" : "closed", on ? (host ? " (we host, guests here)" : " (we are a guest)") : "");
+        g_restui_on = on; g_restui_host = host; g_restui_at = GetTickCount64();
     } else if (strncmp(buf, "vmem ", 5) == 0) {
         // Restoration memory (2026-11-24 test): the memory is a deferred teleport of the host into its own area (and one back), with new
         // host characters; the guest stayed, fell and died both times. CoopProbe sees the host's driver start and sends this: the same
@@ -2425,15 +2976,18 @@ static void run_command(char *buf) {
 }
 
 static void read_settings(void) {
-    char buf[2048];   // the ini outgrew 256 bytes on 2026-10-30
+    char buf[4096];   // the ini outgrew 256 bytes on 2026-10-30 (and 2048 would be close for the prototype's one ini)
     int have_ini = read_small_file("CoopNative.ini", buf, sizeof buf);
+    // Prototype (2026-11-25): ONE ini for both players. The host-only switches act only while we are not a guest in a session, the
+    // guest-only ones only while we are (CoopNative.role, written by CoopProbe) - the same as the two tested inis.
+    int as_guest = in_session_as_guest();
     LONG veto = have_ini && strstr(buf, "veto_endcoop=1") != NULL;
     if (InterlockedExchange(&g_veto_enabled, veto) != veto) logf_("setting veto_endcoop = %ld", veto);
     LONG vest = have_ini && (strstr(buf, "vestige_menu=1") != NULL || strstr(buf, "teleport_vote=1") != NULL);   // the vote: the guest's Teleport entry too
     if (InterlockedExchange(&g_vestige_enabled, vest) != vest) logf_("setting vestige_menu = %ld", vest);
-    LONG relay = have_ini && strstr(buf, "levelup_relay=1") != NULL;
+    LONG relay = have_ini && !as_guest && strstr(buf, "levelup_relay=1") != NULL;
     if (InterlockedExchange(&g_levelup_relay, relay) != relay) logf_("setting levelup_relay = %ld", relay);
-    LONG gtp = have_ini && strstr(buf, "group_teleport=1") != NULL;
+    LONG gtp = have_ini && !as_guest && strstr(buf, "group_teleport=1") != NULL;
     {
         int n = 0;
         const char *p = have_ini ? strstr(buf, "teleport_skip_fields=") : NULL;
@@ -2463,7 +3017,7 @@ static void read_settings(void) {
     if (InterlockedExchange(&g_partner_override, pov) != pov) logf_("setting outro_partner_override = %ld", pov);
     LONG swt = !(have_ini && strstr(buf, "scene_start_wait=0") != NULL);
     if (InterlockedExchange(&g_scene_wait, swt) != swt) logf_("setting scene_start_wait = %ld", swt);
-    LONG gout = have_ini && strstr(buf, "guest_outro=1") != NULL;
+    LONG gout = have_ini && as_guest && strstr(buf, "guest_outro=1") != NULL;
     if (InterlockedExchange(&g_guest_outro, gout) != gout) logf_("setting guest_outro = %ld", gout);
     g_layout_random = have_ini && strstr(buf, "layout_fixed=0") != NULL;
     LONG kout = have_ini && strstr(buf, "keep_outro=1") != NULL;
@@ -2472,8 +3026,48 @@ static void read_settings(void) {
     if (InterlockedExchange(&g_tp_loading, tpl) != tpl) logf_("setting tp_loading = %ld", tpl);
     LONG ffree = have_ini && strstr(buf, "fog_free=1") != NULL;
     if (InterlockedExchange(&g_fog_free, ffree) != ffree) logf_("setting fog_free = %ld", ffree);
-    LONG grest = have_ini && strstr(buf, "guest_rest=1") != NULL;
+    LONG grest = have_ini && as_guest && strstr(buf, "guest_rest=1") != NULL;
     if (InterlockedExchange(&g_guest_rest, grest) != grest) logf_("setting guest_rest = %ld", grest);
+    LONG gdoor = have_ini && as_guest && strstr(buf, "guest_doors=1") != NULL;
+    if (InterlockedExchange(&g_guest_doors, gdoor) != gdoor) logf_("setting guest_doors = %ld", gdoor);
+    LONG pvote = have_ini && strstr(buf, "partner_vote=1") != NULL;
+    LONG gsps = have_ini && as_guest && strstr(buf, "guest_story_partner_skip=1") != NULL;
+    LONG gfd = have_ini && as_guest && strstr(buf, "guest_flow_dedupe=1") != NULL;
+    LONG ckp = have_ini && strstr(buf, "coop_keep=1") != NULL;
+    LONG gsb = have_ini && as_guest && strstr(buf, "guest_skip_bc_scene=1") != NULL;
+    LONG mss = have_ini && strstr(buf, "memory_solo_setup=1") != NULL;
+    LONG grs = have_ini && !as_guest && strstr(buf, "guest_restore=1") != NULL;
+    if (InterlockedExchange(&g_guest_restore, grs) != grs) logf_("setting guest_restore = %ld", grs);
+    LONG grt = have_ini && !as_guest && strstr(buf, "guest_restore_together=1") != NULL;
+    if (InterlockedExchange(&g_gr_together, grt) != grt) logf_("setting guest_restore_together = %ld", grt);
+    LONG qar = have_ini && strstr(buf, "quiet_arrival=1") != NULL;
+    if (InterlockedExchange(&g_quiet_arrival, qar) != qar) logf_("setting quiet_arrival = %ld", qar);
+    LONG hag = !(have_ini && strstr(buf, "host_actor_guard=0") != NULL);
+    if (InterlockedExchange(&g_host_guard, hag) != hag) logf_("setting host_actor_guard = %ld", hag);
+    LONG arr = have_ini && strstr(buf, "arrival_sync=1") != NULL;
+    if (InterlockedExchange(&g_arr_on, arr) != arr) {
+        logf_("setting arrival_sync = %ld", arr);
+        if (arr) {   // a crashed session's files must not read as "ready"
+            char ap[MAX_PATH + 32]; snprintf(ap, sizeof ap, "%sCoopNative.arrive", g_dir); DeleteFileA(ap);
+            arr_go_clear();
+        }
+    }
+    LONG bco = !(have_ini && strstr(buf, "bc_order_wait=0") != NULL);
+    if (InterlockedExchange(&g_bc_order, bco) != bco) logf_("setting bc_order_wait = %ld", bco);
+    LONG gwh = !(have_ini && strstr(buf, "guest_wait_host_move=0") != NULL);
+    if (InterlockedExchange(&g_gw_host, gwh) != gwh) logf_("setting guest_wait_host_move = %ld", gwh);
+    LONG ifg = !(have_ini && strstr(buf, "iface_guard=0") != NULL);
+    if (InterlockedExchange(&g_iface_guard, ifg) != ifg) logf_("setting iface_guard = %ld", ifg);
+    if (InterlockedExchange(&g_mem_solo, mss) != mss) logf_("setting memory_solo_setup = %ld", mss);
+    if (InterlockedExchange(&g_guest_skip_bc, gsb) != gsb) logf_("setting guest_skip_bc_scene = %ld", gsb);
+    if (InterlockedExchange(&g_coop_keep, ckp) != ckp) logf_("setting coop_keep = %ld", ckp);
+    if (InterlockedExchange(&g_guest_flow_dedupe, gfd) != gfd) logf_("setting guest_flow_dedupe = %ld", gfd);
+    if (InterlockedExchange(&g_guest_story_partner_skip, gsps) != gsps) logf_("setting guest_story_partner_skip = %ld", gsps);
+    if (InterlockedExchange(&g_partner_vote, pvote) != pvote) logf_("setting partner_vote = %ld", pvote);
+    LONG grel = have_ini && as_guest && strstr(buf, "guest_releasers=1") != NULL;
+    if (InterlockedExchange(&g_guest_releasers, grel) != grel) logf_("setting guest_releasers = %ld", grel);
+    LONG gmis = have_ini && as_guest && strstr(buf, "guest_mistles=1") != NULL;
+    if (InterlockedExchange(&g_guest_mistles, gmis) != gmis) logf_("setting guest_mistles = %ld", gmis);
     LONG rest = have_ini && strstr(buf, "rest_in_coop=1") != NULL;
     if (InterlockedExchange(&g_rest_in_coop, rest) != rest) logf_("setting rest_in_coop = %ld", rest);
     LONG win = read_small_file("CoopNative.flags", buf, sizeof buf) && buf[0] == '1';
@@ -2835,6 +3429,647 @@ static void pn_read(void) {
     logf_("piano: %s, component 0x%llX, pose offset 0x%X, record %d, our keys %d (%d keys read, %d unknown names), other pianist 0x%llX, us 0x%llX",
           have ? "ready" : "not ready", ak, off, rec, keys, nk, unknown, ranim, manim);
 }
+// Guest restore (11-27, guest_restore=1, host). The game moves the host through one routine (decompiled, NOTES 11-27): the game mode's
+// RequestPlayerSpawn 0x1407BFFC0 (body 0x146D3FC30) drops the request while its PlayerSpawner (+0x480) is still running, else spawns a
+// PlayerSpawner at the spot and starts it (0x14060DB50): the controller's old body is destroyed at once, the controller possesses the
+// placeholder (no body: nothing can fall), the placeholder is moved there by a deferred teleport (the loading wait) and the new body is
+// created at its end. The guests kept their bodies through the level change (held in the air, brought later). Now, when the game
+// starts such a move for the host and a guest is more than 40 m from the spot, the same move is started for his controller right after
+// it, 1.2 m to the right of the host's spot, without the appear effect (as the host's): the slot is cleared for that call and the host's
+// placeholder put back into it, so both run side by side (the watcher keeps it there). Mistle / menu teleports (group teleport) and the
+// respawn after our own death are left alone. CoopProbe then holds his new body until his PC reports the levels around it loaded.
+#define ADDR_GM_PLAYER_SPAWN 0x1407BFFC0ULL
+typedef void (*gmspawn_fn)(void *gm, void *ctrl, const float *loc, const float *rot, const float *ctlrot, uint8_t skip);
+static gmspawn_fn g_orig_gm_spawn;
+static volatile LONG g_gr_nested;
+static volatile uintptr_t g_gr_gm, g_gr_host_spawner, g_gr_guest_spawner;
+static volatile ULONGLONG g_gr_at;
+// alive = in the object array under that index and not pending kill (the check the game mode makes on its slot)
+static int obj_alive(uintptr_t o) {
+    if (!o || !readable(o, 0x10)) return 0;
+    int idx = *(int *)(o + 0xC), num = *(volatile int *)0x14429EC5CULL;
+    uintptr_t items = *(volatile uintptr_t *)0x14429EC50ULL;
+    if (idx < 0 || idx >= num || !items || !readable(items + (uintptr_t)idx * 0x18, 0x10)) return 0;
+    uintptr_t it = items + (uintptr_t)idx * 0x18;
+    return *(uintptr_t *)it == o && ((*(uint32_t *)(it + 8) >> 29) & 1) == 0;
+}
+static void detour_gm_spawn(void *gm, void *ctrl, const float *loc, const float *rot, const float *ctlrot, uint8_t skip) {
+    uintptr_t g = (uintptr_t)gm;
+    uintptr_t before = readable(g + 0x480, 8) ? *(volatile uintptr_t *)(g + 0x480) : 0;
+    int busy = before && obj_alive(before);
+    g_orig_gm_spawn(gm, ctrl, loc, rot, ctlrot, skip);
+    if (g_gr_nested) return;
+    uintptr_t after = readable(g + 0x480, 8) ? *(volatile uintptr_t *)(g + 0x480) : 0;
+    int accepted = !busy && after && after != before;
+    int ours = !ctrl || (uintptr_t)ctrl == g_host_pc;
+    static volatile LONG logs;
+    if (InterlockedIncrement(&logs) <= 300)
+        logf_("player move: game mode spawn for %s at %.0f,%.0f,%.0f yaw %.0f, skipAppear %u -> %s (slot 0x%llX)",
+              !ctrl ? "player 0" : ours ? "our controller" : "another controller", loc ? loc[0] : 0, loc ? loc[1] : 0, loc ? loc[2] : 0,
+              rot ? rot[1] : 0, skip, accepted ? "placeholder started" : busy ? "DROPPED (a move is still running)" : "nothing started",
+              (unsigned long long)after);
+    if (!accepted || !ours || !g_guest_restore || !g_coop_host || !g_coop_on || !loc) return;
+    ULONGLONG now = GetTickCount64();
+    if (g_in_spawn_impl || (g_tp_started_at && now - g_tp_started_at < 30000) || (g_hb_at && now - g_hb_at < 30000)) {
+        logf_("guest restore: a Mistle / menu teleport -> the group teleport handles the guests"); return;
+    }
+    if (g_own_death_at && now - g_own_death_at < 60000) { logf_("guest restore: our respawn after a death -> guests left alone"); return; }
+    char buf[1500];
+    if (!read_small_file("CoopNative.tpinfo", buf, sizeof buf)) { logf_("guest restore: no CoopNative.tpinfo -> no guests known"); return; }
+    int moved = 0;
+    for (char *q = strstr(buf, "gpc "); q; q = strstr(q + 4, "gpc ")) {
+        uintptr_t pc = (uintptr_t)strtoull(q + 4, NULL, 16);
+        if (!obj_alive(pc) || !readable(pc + 0x388, 8)) continue;
+        uintptr_t pawn = *(uintptr_t *)(pc + 0x388);
+        if (!pawn || !obj_alive(pawn)) { logf_("guest restore: guest controller 0x%llX has no character -> left alone", (unsigned long long)pc); continue; }
+        float d = -1;
+        if (readable(pawn + 0x170, 8)) {
+            uintptr_t rc = *(uintptr_t *)(pawn + 0x170);
+            if (rc && readable(rc + 0x164, 12)) {
+                const float *p = (const float *)(rc + 0x164);
+                d = sqrtf((p[0] - loc[0]) * (p[0] - loc[0]) + (p[1] - loc[1]) * (p[1] - loc[1]) + (p[2] - loc[2]) * (p[2] - loc[2])) / 100.0f;
+            }
+        }
+        if (d >= 0 && d <= 40.0f) {
+            if (!g_gr_together) {
+                // (11-27 21:42) near here is not near on his PC: the Home Base cutscene had moved his own character to 0,0,0 on his PC (the
+                // character creation scene) with movement None, and left it there. His PC is asked where its own character is (CoopProbe);
+                // not with ours -> the same staged move as a far one.
+                logf_("guest restore: guest %.0f m from the spot here -> stays; his PC is asked where its own character is", d);
+                char np[MAX_PATH + 32];
+                snprintf(np, sizeof np, "%sCoopNative.grestore", g_dir);
+                FILE *nf = fopen(np, "a");
+                if (nf) { fprintf(nf, "%llX %llX %llu N %.0f %.0f %.0f %.1f\n", (unsigned long long)pc, (unsigned long long)pawn, (unsigned long long)now,
+                                  loc[0], loc[1], loc[2], rot ? rot[1] : 0.0f); fclose(nf); }
+            } else logf_("guest restore: guest %.0f m from the spot -> stays (his levels do not change)", d);
+            continue;
+        }
+        float yaw = rot ? rot[1] : 0, yr = yaw * 3.14159265f / 180.0f;
+        float spot[3] = { loc[0] - sinf(yr) * 120.0f, loc[1] + cosf(yr) * 120.0f, loc[2] };
+        if (!g_gr_together) {
+            // (11-27 21:08 guest crash, AV in his new character's BeginPlay through an interface lookup on our OLD character, already
+            // gone on his PC) both old characters were destroyed in the same frame and both new ones arrived together. Staged now: his
+            // move is only queued here; CoopProbe holds his old character where it is, waits until our new character is here and his
+            // PC reports it has loaded, then starts the same move for him (RequestPlayerSpawn, no appear effect) next to us. That is
+            // the order of the last round (group respawn 4 s after our arrival), which did not crash there.
+            g_quiet_until = now + 120000;
+            logf_("guest restore: guest controller 0x%llX (%.0f m from the spot, old character 0x%llX) -> his move is queued until ours is done and his PC has loaded",
+                  (unsigned long long)pc, d, (unsigned long long)pawn);
+            char sp[MAX_PATH + 32];
+            snprintf(sp, sizeof sp, "%sCoopNative.grestore", g_dir);
+            FILE *sf = fopen(sp, "a");
+            // the game's own target for our move (not our character's live place: in a cutscene it stands on the cutscene stage)
+            if (sf) { fprintf(sf, "%llX %llX %llu S %.0f %.0f %.0f %.1f\n", (unsigned long long)pc, (unsigned long long)pawn, (unsigned long long)now,
+                              loc[0], loc[1], loc[2], yaw); fclose(sf); }
+            continue;
+        }
+        float zr[3] = { 0, yaw, 0 };
+        *(volatile uintptr_t *)(g + 0x480) = 0;
+        InterlockedExchange(&g_gr_nested, 1);
+        g_orig_gm_spawn(gm, (void *)pc, spot, zr, ctlrot ? ctlrot : zr, 1);
+        InterlockedExchange(&g_gr_nested, 0);
+        uintptr_t gs = *(volatile uintptr_t *)(g + 0x480);
+        *(volatile uintptr_t *)(g + 0x480) = after;
+        g_quiet_until = now + 60000;
+        logf_("guest restore: guest controller 0x%llX (%.0f m from the spot, old character 0x%llX) gets the same move: placeholder 0x%llX at %.0f,%.0f,%.0f%s",
+              (unsigned long long)pc, d, (unsigned long long)pawn, (unsigned long long)gs, spot[0], spot[1], spot[2],
+              gs && gs != after ? "; ours keeps the slot" : "  *** no placeholder started ***");
+        char mp[MAX_PATH + 32];
+        snprintf(mp, sizeof mp, "%sCoopNative.grestore", g_dir);
+        FILE *mf = fopen(mp, "a");
+        if (mf) { fprintf(mf, "%llX %llX %llu\n", (unsigned long long)pc, (unsigned long long)pawn, (unsigned long long)now); fclose(mf); }
+        if (gs && gs != after) { g_gr_guest_spawner = gs; moved++; }
+    }
+    if (moved) { g_gr_gm = g; g_gr_host_spawner = after; g_gr_at = now; }
+}
+static void guest_restore_watch(void) {
+    uintptr_t g = g_gr_gm, h = g_gr_host_spawner, s = g_gr_guest_spawner;
+    if (!g) return;
+    ULONGLONG now = GetTickCount64();
+    if (s && !obj_alive(s)) { g_gr_guest_spawner = 0; logf_("guest restore: the guest's placeholder finished (%.1f s)", (now - g_gr_at) / 1000.0); }
+    if (h) {
+        if (!obj_alive(h) || now - g_gr_at > 180000) {
+            g_gr_host_spawner = 0;
+            logf_("guest restore: our placeholder finished (%.1f s, slot now 0x%llX)", (now - g_gr_at) / 1000.0,
+                  readable(g + 0x480, 8) ? (unsigned long long)*(volatile uintptr_t *)(g + 0x480) : 0ULL);
+        } else if (readable(g + 0x480, 8) && *(volatile uintptr_t *)(g + 0x480) != h) {
+            logf_("guest restore: slot changed to 0x%llX while our placeholder runs -> put back", (unsigned long long)*(volatile uintptr_t *)(g + 0x480));
+            *(volatile uintptr_t *)(g + 0x480) = h;
+        }
+    }
+    if (!g_gr_host_spawner && !g_gr_guest_spawner) g_gr_gm = 0;
+}
+// Interface lookup guard (11-27, both PCs; iface_guard=0 turns it off). Both guest crashes of the guest-restore rounds (21:08:15
+// his new character's BeginPlay; 21:59:48 the blood code scene's player check right after the skip) were the same read: 0x1474639B0
+// (call an interface on an object) -> 0x141AE4980 (thunk -> 0x14DF41EA0: the object's interface table at +0x2B0 / +0x2B8) on our
+// character that the host had just replaced, whose table pointed into freed memory (data 0x100000020). Here the object must still be
+// the one in the object list under its index, and its table's arrays readable (checked once per table, remembered): otherwise
+// "no such interface" (0), which every caller already handles.
+#define ADDR_IFACE_LOOKUP 0x141AE4980ULL
+typedef uintptr_t (*ifl_fn)(uintptr_t obj, uintptr_t iface, uint32_t idx);
+static ifl_fn g_orig_ifl;
+static volatile LONG g_iface_guard = 1;
+static struct { uintptr_t obj, tab, data, bits, map; } g_ifl_memo[128];
+static const char *ifl_bad(uintptr_t obj, uintptr_t *tab_out) {
+    const char *why = NULL;
+    int i = *(volatile int *)(obj + 0xC);   // read by the caller just before this call too
+    int num = *(volatile int *)0x14429EC5CULL;
+    uintptr_t items = *(volatile uintptr_t *)0x14429EC50ULL;
+    uintptr_t tab = 0, map = 0;
+    if (i < 0 || i >= num || !items || *(volatile uintptr_t *)(items + (uintptr_t)i * 0x18) != obj) why = "not the object under its index any more (freed)";
+    else {
+        tab = *(volatile uintptr_t *)(obj + 0x2B0);
+        map = *(volatile uintptr_t *)(obj + 0x2B8);
+        if (tab) {
+            unsigned s = (unsigned)((obj >> 4) & 127);
+            if (!(g_ifl_memo[s].obj == obj && g_ifl_memo[s].tab == tab && g_ifl_memo[s].map == map &&
+                  *(volatile uintptr_t *)tab == g_ifl_memo[s].data && *(volatile uintptr_t *)(tab + 0x10) == g_ifl_memo[s].bits)) {
+                if (!readable(tab, 0x20)) why = "its interface table is not readable";
+                else {
+                    uintptr_t d = *(uintptr_t *)tab, b = *(uintptr_t *)(tab + 0x10);
+                    int n = *(int *)(tab + 8), nb = *(int *)(tab + 0x18);
+                    if (n < 0 || n > 4096 || (n > 0 && !readable(d, (size_t)n))) why = "its interface table points into freed memory";
+                    else if (nb < 0 || nb > 4096 || (nb > 0 && !readable(b, (size_t)nb * 0x18))) why = "its interface table's bit array points into freed memory";
+                    else if (map && !readable(map, 0x10)) why = "its interface map points into freed memory";
+                    else { g_ifl_memo[s].obj = obj; g_ifl_memo[s].tab = tab; g_ifl_memo[s].map = map; g_ifl_memo[s].data = d; g_ifl_memo[s].bits = b; }
+                }
+            }
+        }
+    }
+    *tab_out = tab;
+    return why;
+}
+static uintptr_t detour_ifl(uintptr_t obj, uintptr_t iface, uint32_t idx) {
+    if (!obj || !g_iface_guard) return g_orig_ifl(obj, iface, idx);
+    uintptr_t tab = 0;
+    const char *why = ifl_bad(obj, &tab);
+    if (!why) return g_orig_ifl(obj, iface, idx);
+    static volatile LONG n_logs;
+    if (InterlockedIncrement(&n_logs) <= 40)
+        logf_("crash guard: interface lookup on 0x%llX (%s; table 0x%llX, interface class 0x%llX, from 0x%llX) -> none",
+              (unsigned long long)obj, why, (unsigned long long)tab, (unsigned long long)iface, (unsigned long long)(uintptr_t)__builtin_return_address(0));
+    return 0;
+}
+// (11-27 22:09 round 5) the same freed character reached the sibling lookup 0x141AE4AB0 (-> 0x14DF42280, the "next implementer"
+// walk with an iterator) from the blood code scene's ServerEnableAllCharacterStopAndInvisible: same check, "none" = iterator -1, 0.
+#define ADDR_IFACE_LOOKUP2 0x141AE4AB0ULL
+typedef uintptr_t (*ifl2_fn)(uintptr_t obj, uintptr_t iface, uint32_t idx, int *iter);
+static ifl2_fn g_orig_ifl2;
+static uintptr_t detour_ifl2(uintptr_t obj, uintptr_t iface, uint32_t idx, int *iter) {
+    if (!obj || !g_iface_guard) return g_orig_ifl2(obj, iface, idx, iter);
+    uintptr_t tab = 0;
+    const char *why = ifl_bad(obj, &tab);
+    if (!why) return g_orig_ifl2(obj, iface, idx, iter);
+    static volatile LONG n_logs2;
+    if (InterlockedIncrement(&n_logs2) <= 40)
+        logf_("crash guard: interface walk on 0x%llX (%s; table 0x%llX, interface class 0x%llX, from 0x%llX) -> none",
+              (unsigned long long)obj, why, (unsigned long long)tab, (unsigned long long)iface, (unsigned long long)(uintptr_t)__builtin_return_address(0));
+    if (iter) *iter = -1;
+    return 0;
+}
+// Guest scene wait (11-27, guest_wait_host_move, guest): the blood code scene after the memory skip crashed his game twice (21:59:48,
+// 22:09:22) and not in rounds 2-3. Order: on the host its scene's deferred teleport IS the host's move (old character destroyed,
+// placeholder, new character), then PrepareSpecialPoly / StartSpecialPolySequence use the new character. On his PC the same wait
+// (ScenarioActor:WaitForDeferredTeleportFinished; its latent action's update 0x1408DBBC0 -> 0x146FEDE60) ends at once (his game moves
+// nobody), so his Prepare ran before or with the host's move (rounds 4/5: -13 ms / +16 ms; round 3: +0.8 s), kept the host's OLD
+// character (the scene's "host player actor", TearOffHostPlayerActor) and used it a second later, freed. His wait now also lasts until
+// the host's character here has been replaced (CoopProbe reports it: "hostchar"; the new one present for 0.5 s), 10 s at most.
+// Blood code screen order (11-28 07:11, owner pressed OK first; round 7 / 10 he was first and both Home Base cutscenes started together):
+// the host's game moved to Home Base the moment its screen closed, his game started its Home Base cutscene only when the host's was
+// already playing, missed the game's own both-ready sync and never played it (stuck loading screen). The deferred-teleport hold came
+// too late (the move is issued before it). Now each PC holds the closing fade of its OWN blood code screen (ScenarioActor:
+// WaitForFadeFinished after LocalFadeInEx on the TakeArticle actor; latent update 0x1408DBC50 -> vtable 0x142D84698) while the other
+// player's is still open (his reports, "otherbusy"), with the game's "Waiting for the other player" message; while held, CoopNative.bcend
+// makes our reports say 2 (closed, waiting), so two players closing at once do not wait for each other. 3 minutes at most.
+// Host actor guard (11-28 07:28, his crash at the memory start; also the source of the blood code scene crashes, 11-27 21:59 / 22:09):
+// the scenario code on his PC asks "the host's character" and gets a pointer the game keeps: CharacterHelper:GetHostActor (thunk
+// 0x1404E2B80 -> 0x1460D0960) returns a raw field (+0x538), ScenarioActor:GetHostPlayerActor (0x146FAC7E0) caches it at +0x4D0 and only
+// checks the pending-kill flag through the object's own index (after the garbage collection freed it, that index is garbage too).
+// The host replaces its character at every move, so both handed out the replaced, freed one (Memory_e01900 CheckPlayer -> IsPrepared;
+// the blood code scene's TearOffHostPlayerActor / player checks). Here: an answer that is not the object under its index any more (or
+// pending kill / unreachable) becomes "none", and the scene's cache is cleared so its next call looks the host up again.
+#define ADDR_GET_HOST_ACTOR 0x1404E2B80ULL
+#define ADDR_GET_HOST_PLAYER_ACTOR 0x146FAC7E0ULL
+typedef uintptr_t (*gha_fn)(void *wco);
+typedef uintptr_t (*ghpa_fn)(uintptr_t sa);
+static gha_fn g_orig_gha;
+static ghpa_fn g_orig_ghpa;
+static int actor_gone(uintptr_t o) {
+    if (!o) return 0;
+    if (!readable(o + 0xC, 4)) return 1;
+    int idx = *(volatile int *)(o + 0xC), num = *(volatile int *)0x14429EC5CULL;
+    uintptr_t items = *(volatile uintptr_t *)0x14429EC50ULL;
+    if (idx < 0 || idx >= num || !items) return 1;
+    uintptr_t it = items + (uintptr_t)idx * 0x18;
+    if (*(volatile uintptr_t *)it != o) return 1;
+    return ((*(volatile uint32_t *)(it + 8)) & 0x30000000u) != 0;
+}
+static uintptr_t detour_gha(void *wco) {
+    uintptr_t r = g_orig_gha(wco);
+    if (r && g_host_guard && actor_gone(r)) {
+        static volatile LONG n; if (InterlockedIncrement(&n) <= 30) logf_("crash guard: the host-character lookup gave 0x%llX, which is gone -> none (from 0x%llX)",
+            (unsigned long long)r, (unsigned long long)(uintptr_t)__builtin_return_address(0));
+        return 0;
+    }
+    return r;
+}
+static uintptr_t detour_ghpa(uintptr_t sa) {
+    if (g_host_guard && sa && readable(sa + 0x4D0, 8)) {
+        uintptr_t c = *(volatile uintptr_t *)(sa + 0x4D0);
+        if (c && actor_gone(c)) {
+            *(volatile uintptr_t *)(sa + 0x4D0) = 0;
+            static volatile LONG n; if (InterlockedIncrement(&n) <= 30) logf_("crash guard: scene 0x%llX had saved host character 0x%llX, which is gone -> looked up again", (unsigned long long)sa, (unsigned long long)c);
+        }
+    }
+    uintptr_t r = g_orig_ghpa(sa);
+    if (r && g_host_guard && actor_gone(r)) {
+        if (sa && readable(sa + 0x4D0, 8)) *(volatile uintptr_t *)(sa + 0x4D0) = 0;
+        static volatile LONG n2; if (InterlockedIncrement(&n2) <= 30) logf_("crash guard: scene 0x%llX's host-character lookup gave 0x%llX, which is gone -> none", (unsigned long long)sa, (unsigned long long)r);
+        return 0;
+    }
+    return r;
+}
+#define ADDR_FADE_WAIT_UPDATE 0x1408DBC50ULL
+typedef void (*fwupd_fn)(void *self, void *resp);
+static fwupd_fn g_orig_fw_update;
+static void detour_fw_update(void *self, void *resp) {
+    uintptr_t s = (uintptr_t)self;
+    uintptr_t actor = s && readable(s + 0x20, 8) ? *(uintptr_t *)(s + 0x20) : 0;
+    ULONGLONG now = GetTickCount64();
+    // (11-28 07:23 v2) only the HOST waits, and until his blood code scene has ENDED: his game starts its Home Base cutscene when it sees
+    // the host's start, so his scene must be over first (rounds 7 / 10, he first: worked). v1 held both ways: he closed first, waited
+    // 2.3 s for the host, the host's scene ended 1.4 s before his and his cutscene missed the start again.
+    if (g_bc_order && g_coop_on && g_host_pc && actor && actor == g_bc_actor && g_bc_fadein_at && now - g_bc_fadein_at < 200000) {
+        static uintptr_t fcur; static ULONGLONG fsince; static int fstate;
+        if (s != fcur) { fcur = s; fsince = now; fstate = 0; }
+        ULONGLONG ob = g_other_busy_at;
+        int other_open = ob && now - ob < 2500;
+        char bp[MAX_PATH + 32]; snprintf(bp, sizeof bp, "%sCoopNative.bcend", g_dir);
+        if (fstate != 2) {
+            if (other_open && now - fsince < 180000) {
+                if (fstate == 0) {
+                    fstate = 1;
+                    logf_("scene: our blood code screen closed while his scene still runs -> its closing fade waits until his has ended (\"Waiting for the other player\")");
+                    FILE *bf = fopen(bp, "w"); if (bf) { fputs("1", bf); fclose(bf); }
+                    char wp[MAX_PATH + 32]; snprintf(wp, sizeof wp, "%sCoopNative.waiting", g_dir);
+                    FILE *wf = fopen(wp, "w"); if (wf) { fprintf(wf, "2 %llu\n", (unsigned long long)now); fclose(wf); }
+                }
+                return;
+            }
+            if (fstate == 1) logf_("scene: the other player's blood code scene has ended -> our closing fade goes on (%.1f s)", (now - fsince) / 1000.0);
+            fstate = 2;
+            DeleteFileA(bp);
+        }
+    }
+    g_orig_fw_update(self, resp);
+}
+#define ADDR_DT_WAIT_UPDATE 0x1408DBBC0ULL
+typedef void (*dtupd_fn)(void *self, void *resp);
+static dtupd_fn g_orig_dt_update;
+// v4 (11-28 21:45 round 3: in sync, but most cutscenes waited 15 s): the guest's cutscene wait itself waits for the host's start.
+// Its done check (0x147061180) needs the ready flags (+0x20C, online also +0x20D), our own move over (0x1409039B0(actor) == 0, the
+// deferred-teleport check), the host's character (0x1404E2B80) and that character in its playing state (0x140901280): on the guest it
+// finished 0.2 s after the host's cutscene started (21:43:54.56 -> 54.77). So for a cutscene only the HOST holds; the guest never holds
+// and reports "ready" once everything but the host's start is there (the same check without its last step). The memory start is held
+// on both PCs (his memory wait does not depend on the host).
+typedef char (*arr_q_fn)(void *actor);
+typedef uintptr_t (*arr_host_fn)(uintptr_t actor);
+static int arr_guest_ready(uintptr_t actor) {
+    uintptr_t m = g_scen_mgr;
+    if (!m || !readable(m + 0x20C, 2)) return 0;
+    if (!*(volatile uint8_t *)(m + 0x20C) || !*(volatile uint8_t *)(m + 0x20D)) return 0;
+    if (!actor || !readable(actor + 0x430, 4)) return 0;
+    if (((arr_q_fn)0x1409039B0ULL)((void *)actor)) return 0;          // our own move is still on
+    if (!((arr_host_fn)0x1404E2B80ULL)(actor)) return 0;              // no host character (guarded lookup)
+    return 1;
+}
+// (11-29 11:30, owner: "the phasing is seriously annoying and I still don't get why it's happening ... why does it look off on the
+// host end?") study, phase_trace=1: every dither hide/show of a player character (CharacterHelper:SetActorHiddenByDither's body,
+// target + bNewHidden) with the calling code address, on both PCs
+#define ADDR_DITHER_IMPL 0x140509610ULL
+static int ac_is_obj(uintptr_t p);
+static void ac_name(uintptr_t p, char *out, size_t n);
+typedef void (*dither_fn)(void *target, uint8_t hidden);
+static dither_fn g_orig_dither;
+static volatile LONG g_dither_logs;
+static void detour_dither(void *target, uint8_t hidden) {
+    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    g_orig_dither(target, hidden);
+    uintptr_t a = (uintptr_t)target;
+    if (!a || !ac_is_obj(a)) return;
+    char nm[96] = "-", cl[96] = "-";
+    ac_name(a, nm, sizeof nm);
+    ac_name(*(uintptr_t *)(a + 0x10), cl, sizeof cl);
+    if (!strstr(nm, "Player") && !strstr(cl, "Player")) return;
+    if (InterlockedIncrement(&g_dither_logs) <= 600)
+        logf_("PHASE SetActorHiddenByDither %s %s 0x%llX (%s) role %u from 0x%llX", hidden ? "HIDE" : "show", nm, (unsigned long long)a, cl,
+              *(uint8_t *)(a + 0x118), (unsigned long long)ret);
+}
+// (11-29 14:10) the game's own character dither, found: AppCharacter +0xA10 = the value of the mesh material parameter "CharaInvisible"
+// (0x142C9CA48): 0 normal, 1.0 hidden by dither (+0xA0C, CharacterHelper:SetActorHiddenByDither -> 0x140467E60(c, hidden, 1)), 2.0 too
+// close to THIS PC's camera (bEnableAvoidCameraByDither +0xA14 / +0xA20, XY +0xA18 / +0xA24, Z +0xA1C / +0xA28 against the mesh socket
+// named at +0xA30; camera = GameplayStatics:GetPlayerCameraManager(world, 0) = 0x141DF4230). Writers: the apply 0x140467EA0(c, on,
+// force) and the per-frame check 0x145D79510(c) (decide 0x1404477A0, apply, reset to 0). phase_trace=1: every change on a player
+// character, both PCs, with the caller (the game passes live characters, so no VirtualQuery per frame here).
+#define ADDR_DITHER_APPLY 0x140467EA0ULL
+#define ADDR_DITHER_CHECK 0x145D79510ULL
+typedef void (*dapply_fn)(void *c, uint8_t on, uint8_t force);
+typedef void (*dcheck_fn)(void *c);
+static dapply_fn g_orig_dapply;
+static dcheck_fn g_orig_dcheck;
+static void phase_note(const char *via, uintptr_t a, float before, uintptr_t ret, int on, int force) {
+    float after = *(float *)(a + 0xA10);
+    if (after == before) return;
+    char nm[96] = "-", cl[96] = "-";
+    ac_name(a, nm, sizeof nm);
+    ac_name(*(uintptr_t *)(a + 0x10), cl, sizeof cl);
+    if (!strstr(nm, "Player") && !strstr(cl, "Player")) return;
+    if (InterlockedIncrement(&g_dither_logs) <= 1500)
+        logf_("PHASE CharaInvisible %s 0x%llX %.0f -> %.0f via %s (on %d force %d) | hidden-by-dither %u forced %u avoid-camera %u/%u role %u | from 0x%llX",
+              nm, (unsigned long long)a, before, after, via, on, force, *(uint8_t *)(a + 0xA0C), *(uint8_t *)(a + 0xA0D),
+              *(uint8_t *)(a + 0xA14), *(uint8_t *)(a + 0xA20), *(uint8_t *)(a + 0x118), (unsigned long long)ret);
+}
+static void detour_dapply(void *c, uint8_t on, uint8_t force) {
+    uintptr_t a = (uintptr_t)c, ret = (uintptr_t)__builtin_return_address(0);
+    float before = a ? *(float *)(a + 0xA10) : 0.0f;
+    g_orig_dapply(c, on, force);
+    if (a) phase_note("apply", a, before, ret, on, force);
+}
+static void detour_dcheck(void *c) {
+    uintptr_t a = (uintptr_t)c, ret = (uintptr_t)__builtin_return_address(0);
+    float before = a ? *(float *)(a + 0xA10) : 0.0f;
+    g_orig_dcheck(c);
+    if (a) phase_note("frame check", a, before, ret, -1, -1);
+}
+// (11-29 14:50, owner agreed: "cutscenes shared, conversations personal") story scenes started by a conversation run only on the PC that
+// started them (hb6: the host's Louis press -> ScenarioManager:ExecuteFlowDiagram(e02175) 14:12:30.552, never on the guest). Every start
+// through ExecuteFlowDiagram (impl 0x1408F2EF0(WorldContextObject, FlowDiagram class) -> bool; jmp thunk) is written to
+// CoopNative.flowexec as "<tick> <result> <package>.<class>" (the class's outer is its package, whose name is the long path), both PCs;
+// CoopProbe shares the host's story scenes with the guests (story_scene_share=1).
+#define ADDR_FLOW_EXEC 0x1408F2EF0ULL
+typedef uint8_t (*flowexec_fn)(void *ctx, void *cls);
+static flowexec_fn g_orig_flow_exec;
+static uint8_t detour_flow_exec(void *ctx, void *cls) {
+    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    uint8_t r = g_orig_flow_exec(ctx, cls);
+    uintptr_t c = (uintptr_t)cls;
+    char cn[160] = "?", pn[256] = "?";
+    if (c && ac_is_obj(c)) {
+        ac_name(c, cn, sizeof cn);
+        uintptr_t pk = *(uintptr_t *)(c + 0x20);
+        if (pk && ac_is_obj(pk)) ac_name(pk, pn, sizeof pn);
+    }
+    logf_("FLOW ExecuteFlowDiagram %s.%s -> %u (from 0x%llX)", pn, cn, r, (unsigned long long)ret);
+    char fp[MAX_PATH + 32];
+    snprintf(fp, sizeof fp, "%sCoopNative.flowexec", g_dir);
+    FILE *f = fopen(fp, "a");
+    if (f) { fprintf(f, "%llu %u %s.%s\n", (unsigned long long)GetTickCount64(), r, pn, cn); fclose(f); }
+    return r;
+}
+// (11-29 15:10, hb7: the shared e02175 left the guest on its loading screen) the game's own scene-start handshake: a PC whose models are
+// ready reports it (models-ready callback 0x14706C6A0 -> ScenarioPlayerComponent 0x140B50130 = ServerSetReadyToPlay; without the
+// component the flag is set locally, 0x140914130 -> 0x147087C80: scenario manager +0x20C own / +0x20D partner). The Home Base scene that
+// worked had the guest preparing 2.6 s BEFORE the host, and his "own ready" came 15 ms after the host's preparation finished; with
+// e02175 he started preparing after the host had finished, and his "own ready" never came. So for a shared story scene the host's
+// preparation does not finish until the guest's copy prepares too: while CoopNative.flowhold exists (CoopProbe writes it when it
+// shares a scene and removes it on the guest's "preparing" report, 12 s at most) the host's cutscene wait is not updated; 15 s at
+// most here as well.
+static int arr_flow_hold(ULONGLONG now, uintptr_t self) {
+    static ULONGLONG checked, since; static int on; static uintptr_t cur;
+    if (now - checked >= 100) {
+        checked = now;
+        char fp[MAX_PATH + 32];
+        snprintf(fp, sizeof fp, "%sCoopNative.flowhold", g_dir);
+        on = GetFileAttributesA(fp) != INVALID_FILE_ATTRIBUTES;
+    }
+    if (!on) { cur = 0; return 0; }
+    if (self != cur) { cur = self; since = now; logf_("arrival gate: shared story scene -> our cutscene preparation waits until the guest's copy prepares too"); }
+    if (now - since > 15000) {
+        static uintptr_t capped;
+        if (capped != self) { capped = self; logf_("arrival gate: shared story scene: 15 s without the guest's copy -> our preparation goes on"); }
+        return 0;
+    }
+    return 1;
+}
+// study (story_scene_share=1, both PCs): the handshake's steps
+#define ADDR_MODELS_READY 0x14706C6A0ULL
+#define ADDR_SET_READY 0x140914130ULL
+#define ADDR_READY_NOTIFY 0x140B50130ULL
+typedef void (*mready_fn)(void *iface);
+typedef void (*setready_fn)(void *ctx, uint8_t own);
+typedef void (*rnotify_fn)(void *comp, uint8_t own);
+static mready_fn g_orig_mready;
+static setready_fn g_orig_setready;
+static rnotify_fn g_orig_rnotify;
+static volatile LONG g_ready_logs;
+static void detour_mready(void *iface) {
+    uintptr_t a = iface ? (uintptr_t)iface - 0x428 : 0;
+    char nm[96] = "?";
+    if (a && ac_is_obj(a)) ac_name(a, nm, sizeof nm);
+    if (InterlockedIncrement(&g_ready_logs) <= 400) logf_("HANDSHAKE models ready on %s 0x%llX", nm, (unsigned long long)a);
+    g_orig_mready(iface);
+}
+static volatile ULONGLONG g_seen_ready_at[2];   // [1] the host's ready (+0x20C), [0] the guest's ready (+0x20D)
+static volatile LONG g_ready_restoring;
+static uintptr_t g_ready_done_for;   // the wait the restore was done for (once per wait; forgotten with the timestamps)
+static void ready_seen_forget(void) { g_seen_ready_at[0] = g_seen_ready_at[1] = 0; g_ready_done_for = 0; }
+static void detour_setready(void *ctx, uint8_t own) {
+    if (InterlockedIncrement(&g_ready_logs) <= 400) logf_("HANDSHAKE ready flag set here: %s", own ? "the host is ready (+0x20C)" : "the guest is ready (+0x20D)");
+    if (!g_ready_restoring) g_seen_ready_at[own ? 1 : 0] = GetTickCount64();
+    g_orig_setready(ctx, own);
+}
+// (11-29 16:10, self-run test 1: the host's ready reached the guest 0.2 s before his copy of the scene started; his preparation's
+// start cleared both flags (25.622 "own 0 partner 0"), only his own ready came back, so his wait never finished and he sat on the
+// loading screen) the other side's ready that arrived before our preparation cleared it is set again, through the game's own setter,
+// once per wait and within 30 s: the state the two PCs would have with the messages in order. Forgotten once a scene of ours plays.
+static void arr_ready_restore(uintptr_t self, ULONGLONG now, int host) {
+    uintptr_t m = g_scen_mgr;
+    if (!m || !readable(m + 0x20C, 2) || !readable(self + 0x20, 8)) return;
+    uintptr_t actor = *(uintptr_t *)(self + 0x20);
+    if (!actor) return;
+    int k = host ? 0 : 1;   // the OTHER side's ready: on the host the guest's (+0x20D), on the guest the host's (+0x20C)
+    ULONGLONG at = g_seen_ready_at[k];
+    if (*(volatile uint8_t *)(m + (k ? 0x20C : 0x20D)) || !at || now - at > 30000 || g_ready_done_for == self) return;
+    g_ready_done_for = self;
+    logf_("arrival gate: the %s's ready came %.1f s ago, before our preparation cleared it -> set again", k ? "host" : "guest", (now - at) / 1000.0);
+    InterlockedExchange(&g_ready_restoring, 1);
+    ((void (*)(void *, uint8_t))0x140914130ULL)((void *)actor, (uint8_t)k);
+    InterlockedExchange(&g_ready_restoring, 0);
+}
+static void detour_rnotify(void *comp, uint8_t own) {
+    if (InterlockedIncrement(&g_ready_logs) <= 400) logf_("HANDSHAKE ready sent through the scenario player component 0x%llX: %s", (unsigned long long)(uintptr_t)comp, own ? "own" : "partner");
+    g_orig_rnotify(comp, own);
+}
+// (11-29 20:10, float rec, asi 375c1d77: on the guest's PC the host's character's base mesh offset Z (ACharacter::BaseTranslationOffset,
+// +0x464, Z +0x46C) went from -78 to about 0 whenever the host walked, so the network smoothing drew its mesh 78 too high; set back
+// by the intro restore, up again within 0.4 s) study, float_rec=1: the game's two writers of that Z (exe scan of float stores to +0x46C):
+// 0x14046E8F0 (body 0x145DD9670): Z = Mesh (+0x3E8) RelativeLocation.Z (+0x16C) when they differ, if the mesh is valid; one caller
+// 0x1467C4E41 (after an IsA check on the character); 0x1404693A0 (body 0x145DCEED0): Z = this->vfunc[0x2B0](), virtual (4 vtables).
+// Logged only when the value changes: the character, before -> after, the mesh's relative Z, exe addresses on the stack.
+typedef void (*btoz_fn)(void *ch);
+static btoz_fn g_orig_bto_mesh, g_orig_bto_virt;
+static volatile LONG g_bto_logs;
+static void bto_note(const char *which, uintptr_t c, float before, void **retp) {
+    if (!readable(c + 0x3E8, 0x90)) return;
+    float after = *(volatile float *)(c + 0x46C);
+    // (20:33 second run: the game's copy runs every frame while a character walks, +-2 jitter: 400 lines in 9 s) jumps of 5+ only
+    if (fabsf(after - before) < 5.0f) return;
+    char nm[96]; ac_name(c, nm, sizeof nm);
+    // (20:30 first run: the virtual also runs on enemy anim instances, where +0x46C is another field: 200 lines in 15 s) players only
+    if (strncmp(nm, "BP_Player", 9) != 0) return;
+    if (InterlockedIncrement(&g_bto_logs) > 400) return;
+    uintptr_t m = *(uintptr_t *)(c + 0x3E8);
+    float mz = (m && readable(m + 0x16C, 4)) ? *(volatile float *)(m + 0x16C) : -99999.0f;
+    char st[160]; int sl = 0, k = 0;
+    st[0] = 0;
+    for (int i = 0; i < 64 && k < 6; i++) {
+        uintptr_t v = (uintptr_t)retp[i];
+        if (v >= 0x140001000ULL && v < 0x156179000ULL) { sl += snprintf(st + sl, sizeof st - sl, " %llX", (unsigned long long)v); k++; if (sl >= (int)sizeof st - 20) break; }
+    }
+    logf_("FLOAT base Z of %s 0x%llX: %.1f -> %.1f (mesh relative Z %.1f) by %s; stack%s", nm, (unsigned long long)c, before, after, mz, which, st);
+}
+static void detour_bto_mesh(void *ch) {
+    uintptr_t c = (uintptr_t)ch;
+    float before = readable(c + 0x46C, 4) ? *(volatile float *)(c + 0x46C) : 0.0f;
+    void *here = 0;
+    g_orig_bto_mesh(ch);
+    bto_note("the mesh copy 0x14046E8F0", c, before, (void **)&here);
+}
+static void detour_bto_virt(void *ch) {
+    uintptr_t c = (uintptr_t)ch;
+    float before = readable(c + 0x46C, 4) ? *(volatile float *)(c + 0x46C) : 0.0f;
+    void *here = 0;
+    g_orig_bto_virt(ch);
+    bto_note("the virtual 0x1404693A0", c, before, (void **)&here);
+}
+static void arr_wait_update(int kind, void *self, void *resp, dtupd_fn orig) {
+    uintptr_t r = (uintptr_t)resp;
+    if (!g_arr_on || !g_coop_on || !r || !readable(r + 0x68, 0x10)) { orig(self, resp); return; }
+    if (kind == 1 && !g_host_pc) {   // guest, cutscene: watched, never held
+        ULONGLONG now = GetTickCount64();
+        if ((uintptr_t)self != g_arr_cur || now - g_arr_last_upd > 3000) {
+            if ((uintptr_t)self != g_arr_cur && g_arr_cur && now - g_arr_last_upd < 500) { orig(self, resp); return; }
+            g_arr_cur = (uintptr_t)self; g_arr_start_at = now; g_arr_state = 1; g_arr_kind = 1; g_arr_go_due = 0;
+            logf_("arrival gate: our cutscene wait 0x%llX starts (the host's start decides ours)", (unsigned long long)(uintptr_t)self);
+            arr_publish();
+        }
+        g_arr_last_upd = now;
+        if (g_orig_setready) arr_ready_restore((uintptr_t)self, now, 0);
+        uint8_t rm0 = *(volatile uint8_t *)(r + 0x70);
+        orig(self, resp);
+        if (!rm0 && *(volatile uint8_t *)(r + 0x70)) {
+            ready_seen_forget();
+            logf_("arrival gate: our cutscene plays (%.1f s after its wait started)", (now - g_arr_start_at) / 1000.0);
+            g_arr_cur = 0; g_arr_state = 0;
+            arr_publish();
+            return;
+        }
+        LONG s = arr_guest_ready(readable((uintptr_t)self + 0x20, 8) ? *(uintptr_t *)((uintptr_t)self + 0x20) : 0) ? 2 : 1;
+        if (s != g_arr_state) {
+            g_arr_state = s;
+            if (s == 2) logf_("arrival gate: our cutscene is ready apart from the host's start (%.1f s)", (now - g_arr_start_at) / 1000.0);
+            arr_publish();
+        }
+        return;
+    }
+    ULONGLONG now = GetTickCount64();
+    if ((uintptr_t)self != g_arr_cur || now - g_arr_last_upd > 3000) {
+        // a second wait while the first is still asked: only the first is gated
+        if ((uintptr_t)self != g_arr_cur && g_arr_cur && now - g_arr_last_upd < 500) { orig(self, resp); return; }
+        g_arr_cur = (uintptr_t)self; g_arr_start_at = now; g_arr_ready_at = 0; g_arr_state = 1; g_arr_kind = kind; g_arr_go_due = 0;
+        arr_go_clear();
+        logf_("arrival gate: our %s wait 0x%llX starts", kind == 2 ? "memory" : "cutscene", (unsigned long long)(uintptr_t)self);
+        g_arr_last_upd = now;
+        arr_publish();
+    }
+    g_arr_last_upd = now;
+    if (kind == 1 && arr_flow_hold(now, (uintptr_t)self)) return;   // shared story scene: not finished before the guest's copy prepares
+    if (kind == 1 && g_orig_setready) arr_ready_restore((uintptr_t)self, now, 1);
+    int n0 = *(volatile int *)(r + 0x68);
+    uint8_t rm0 = *(volatile uint8_t *)(r + 0x70);
+    orig(self, resp);
+    if (rm0 || !*(volatile uint8_t *)(r + 0x70)) return;   // not finishing this frame
+    if (g_arr_state != 2) {
+        g_arr_state = 2; g_arr_ready_at = now;
+        logf_("arrival gate: our %s wait is done after %.1f s -> READY TO PLAY, held until the go (%d s at most)", kind == 2 ? "memory" : "cutscene",
+              (now - g_arr_start_at) / 1000.0, ARR_CAP_MS / 1000);
+        arr_publish();
+    }
+    int go = g_arr_go_due && now >= g_arr_go_due;
+    if (!go && now - g_arr_ready_at < ARR_CAP_MS) {
+        *(volatile int *)(r + 0x68) = n0;          // the link FinishAndTriggerIf added
+        *(volatile uint8_t *)(r + 0x70) = 0;       // bRemoveAction: the wait stays and asks again next frame
+        return;
+    }
+    logf_("arrival gate: PLAY after %.1f s held (%s)", (now - g_arr_ready_at) / 1000.0, go ? "go" : "15 s without a go");
+    ready_seen_forget();
+    g_arr_cur = 0; g_arr_state = 0; g_arr_go_due = 0;
+    arr_publish();
+}
+#define ADDR_POLY_WAIT_UPDATE 0x1408DC0A0ULL
+#define ADDR_MEM_WAIT_UPDATE 0x1408DBFE0ULL
+static dtupd_fn g_orig_pw_update, g_orig_mw_update;
+static void detour_pw_update(void *self, void *resp) { arr_wait_update(1, self, resp, g_orig_pw_update); }
+static void detour_mw_update(void *self, void *resp) { arr_wait_update(2, self, resp, g_orig_mw_update); }
+static void detour_dt_update(void *self, void *resp) {
+    // (11-27 22:45 round 8, owner: "i decided to do it as the host") the host closed its blood code screen first: its game went on to
+    // Home Base while his was still on that screen, and after his OK his Home Base cutscene never started; the host's waited for it.
+    // Round 7 (he closed first) worked. Now on both PCs: a deferred-teleport wait that is not the blood code scene's own waits while the
+    // other player's blood code scene still runs (his / the host's reports, "otherbusy"), 3 minutes at most: both go on together.
+    if (g_bc_order && g_coop_on) {
+        static uintptr_t ocur;
+        static ULONGLONG osince, olast;
+        static int ostate;   // 0 deciding, 1 holding, 2 passed
+        ULONGLONG now = GetTickCount64();
+        if ((uintptr_t)self != ocur || now - olast > 10000) { ocur = (uintptr_t)self; osince = now; ostate = 0; }
+        olast = now;
+        ULONGLONG ob = g_other_busy_at;
+        int other_busy = ob && now - ob < 2500;
+        int ours_bc = g_special_poly_at && now - g_special_poly_at < 3000;   // the blood code scene's own wait: never held here
+        if (ostate != 2) {
+            if (other_busy && !ours_bc && now - osince < 180000) {
+                if (ostate == 0) logf_("scene: the other player's blood code scene still runs -> our next step waits for it");
+                ostate = 1;
+                return;
+            }
+            if (ostate == 1) logf_("scene: the other player's blood code scene has ended -> our next step goes on (%.1f s)", (now - osince) / 1000.0);
+            ostate = 2;
+        }
+    }
+    if (g_gw_host && !g_host_pc && g_coop_on) {
+        static uintptr_t cur, start_char;
+        static ULONGLONG since, last_call;
+        static int released;
+        ULONGLONG now = GetTickCount64();
+        // (11-27 22:21) a 1 s gap counted as a new wait: his game hitched 1.1 s while our new character arrived, the wait restarted
+        // with the NEW character as its start and so waited for the next replacement (our skip, 15 s of black screen). A new wait is
+        // a new action object, or the same address after 10 s without a call.
+        if ((uintptr_t)self != cur || now - last_call > 10000) {
+            cur = (uintptr_t)self; since = now; start_char = g_gh_char; released = 0;
+            // (11-27 22:24) only the blood code scene: at Home Base the host had moved before its cutscene (no move came with it), his
+            // e02100 waited the 10 s, missed the game's own scene-start sync and never played. PlaySpecialPoly just before = the scene.
+            if (!g_special_poly_at || now - g_special_poly_at > 3000) {
+                released = 1;
+                logf_("scene: our deferred-teleport wait starts outside the blood code scene -> not held");
+            }
+            // the host's character changed in the 3 s before the wait began (his move came first, round 3's order): already done
+            if (start_char && g_gh_char_at && now - g_gh_char_at < 3000) start_char = (uintptr_t)-1;
+            if (!released)
+                logf_("scene: our deferred-teleport wait starts (host character here 0x%llX%s) -> held until the host's character has been replaced (10 s at most)",
+                      (unsigned long long)g_gh_char, start_char == (uintptr_t)-1 ? ", replaced just before" : "");
+        }
+        last_call = now;
+        uintptr_t hc = g_gh_char;
+        int replaced = hc && hc != start_char && now - g_gh_char_at >= 500;
+        if (!released) {
+            if (!replaced && now - since < 10000) return;   // not finished: the latent action stays and asks again next frame
+            released = 1;
+            logf_("scene: deferred-teleport wait released after %.1f s (%s)", (now - since) / 1000.0,
+                  replaced ? "the host's new character is here" : "10 s, no new host character");
+        }
+    }
+    g_orig_dt_update(self, resp);
+}
 static int install(const char *name, uint64_t addr, const char *expect16, void *detour, void **orig) {
     const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
     MEMORY_BASIC_INFORMATION mbi;
@@ -3031,6 +4266,20 @@ static int from_restore(void *stack) {
     uintptr_t oc = *(uintptr_t *)(obj + 0x10);
     return (cls && oc == cls) || class_name_is(oc, g_restore_name);
 }
+static void vmem_arm(void) {
+    static ULONGLONG last;
+    ULONGLONG now = GetTickCount64();
+    if (!g_vest_relay || !coop_fresh() || !g_coop_host || now - last < 30000) return;
+    last = now;
+    relay_append("memstart");
+    write_teleport_marker("start quiet");
+    InterlockedExchange(&g_tp_pending, 1);
+    char p[MAX_PATH + 32];
+    snprintf(p, sizeof p, "%sCoopNative.restseen", g_dir);
+    FILE *f = fopen(p, "w");
+    if (f) { fputs("armed\n", f); fclose(f); }
+    logf_("vestige memory: our restoration starts its memory -> memory state on, guests follow like a group teleport (armed before the teleport)");
+}
 static exec_fn g_orig_other_player_num, g_orig_is_create_session;
 static void detour_other_player_num(void *ctx, void *stack, void *result) {
     g_orig_other_player_num(ctx, stack, result);
@@ -3044,6 +4293,7 @@ static void detour_is_create_session(void *ctx, void *stack, void *result) {
     g_orig_is_create_session(ctx, stack, result);
     if (!result || !from_restore(stack)) return;
     note_restore_seen();
+    vmem_arm();
     int real = *(unsigned char *)result;
     if (g_vestige_keep) *(unsigned char *)result = 0;
     logf_("restoration screen: IsCreateSession = %d%s", real, g_vestige_keep ? " -> 0 (vestige_keep)" : "");
@@ -3054,6 +4304,26 @@ static void detour_is_create_session(void *ctx, void *stack, void *result) {
 // CoopNative.teleport so CoopProbe (group_teleport=1, host) spawns the guests next to the host once the host has arrived.
 // Arrival (second solo run, cross-area): the new characters appear ~8 s later with AppCharacter:MulticastInitialDataSync; the
 // first one after the teleport writes "arrived" to the same file (the pawn address alone changed too early, during the loading).
+// (kit 253) who starts a deferred teleport (the restoration memory's start is not known yet): the calling object, its class and the
+// calling script function go to CoopNative.names as FName indices; CoopProbe logs them as text. At most 200 calls.
+#define ADDR_EXEC_BEGIN_DEFERRED_TP 0x140AA28F0ULL   // LIBDeferredTeleportManager::BeginDeferredTeleport exec thunk
+static exec_fn g_orig_begin_dtp;
+static volatile LONG g_begin_dtp_n;
+static void detour_begin_dtp(void *ctx, void *stack, void *result) {
+    uintptr_t s = (uintptr_t)stack, obj = 0, node = 0;
+    if (s && readable(s + 0x10, 0x10)) { node = *(uintptr_t *)(s + 0x10); obj = *(uintptr_t *)(s + 0x18); }
+    int oi = 0, on = 0, ci = 0, fi = 0;
+    if (obj && readable(obj + 0x10, 0x10)) { oi = *(int *)(obj + 0x18); on = *(int *)(obj + 0x1C); uintptr_t c = *(uintptr_t *)(obj + 0x10); if (c && readable(c + 0x18, 4)) ci = *(int *)(c + 0x18); }
+    if (node && readable(node + 0x18, 4)) fi = *(int *)(node + 0x18);
+    if (InterlockedIncrement(&g_begin_dtp_n) <= 200) {
+        logf_("deferred teleport: BeginDeferredTeleport called by object 0x%llX (names %d_%d, class %d, function %d)", (unsigned long long)obj, oi, on, ci, fi);
+        char p[MAX_PATH + 32];
+        snprintf(p, sizeof p, "%sCoopNative.names", g_dir);
+        FILE *f = fopen(p, "a");
+        if (f) { fprintf(f, "BeginDeferredTeleport %d %d %d %d\n", oi, on, ci, fi); fclose(f); }
+    }
+    g_orig_begin_dtp(ctx, stack, result);
+}
 static exec_fn g_orig_spawn_to_checkpoint;
 #define ADDR_EXEC_DECIDE_SIMPLE 0x140AA9D40ULL   // DialogBase::DecideSimpleOption exec thunk
 static exec_fn g_orig_decide_simple;
@@ -3070,6 +4340,8 @@ static void detour_decide_simple(void *ctx, void *stack, void *result) {
     FILE *f = fopen(p, "a");
     if (f) { fprintf(f, "%llX %d\n", (unsigned long long)(uintptr_t)ctx, opt); fclose(f); }
     logf_("dialog: DecideSimpleOption(%d) on 0x%llX", opt, (unsigned long long)(uintptr_t)ctx);
+    // (kit 253 held the restoration's Yes here: the game thread then spun in Blueprint code for good, 11-25 16:56:42 -> removed;
+    //  the memory vote now runs at the companion menu's "Restore vestiges", see detour_exec_multiplay)
     g_orig_decide_simple(ctx, stack, result);
 }
 static volatile LONG g_tp_pending;
@@ -3281,10 +4553,10 @@ static void *g_sync_det[SYNC_N] = {(void *)sync_det_0, (void *)sync_det_1, (void
 // replicated equip RPCs (KetsugiComponent Server_/Multicast_Equip*Directly), so one equip attempt shows where it stops. Outro and
 // memory sequence: the ScenarioActor WaitFor* steps, LargePoly/MemoryResidue and deferred teleport calls, so a boss kill with the
 // guest kept shows which wait the host hangs on (session 3: loading screen at the outro start).
-#define GIFT_N 27
-static const char *g_gift_name[GIFT_N] = {"CharacterHelper:EquipActiveKetsugi", "CharacterHelper:EquipPassiveKetsugi", "CharacterHelper:AcquireKetsugi", "KetsugiComponent:Server_EquipKetsugiDirectly", "KetsugiComponent:Server_EquipPassiveKetsugiDirectly", "KetsugiComponent:Multicast_EquipKetsugiDirectly", "KetsugiComponent:Multicast_EquipPassiveKetsugiDirectly", "ScenarioActor:WaitForDeferredTeleportFinished", "ScenarioActor:WaitForLargePolyFinished", "ScenarioActor:WaitForMemoryResidueFinished", "ScenarioActor:WaitForPreparePolyFinished", "ScenarioActor:WaitForOnlineMultiplaySynced", "ScenarioActor:WaitForFadeFinished", "ScenarioManager:PlayMemoryResidue", "ScenarioManager:PlayLargePolySequence", "ScenarioManager:PrepareLargePolySequence", "ScenarioManager:StartLargePolyLoad", "LIBDeferredTeleportManager:BeginDeferredTeleport", "DeferredTeleportDriver:NotifyReadyToBeginTeleport", "DeferredTeleportDriver:NotifyReadyToEndTeleport", "CharacterHelper:RequestPlayerTeleportToHost", "ArticleAccessUIComponentBase:EquipActiveKetsugi", "ArticleAccessUIComponentBase:EquipPassiveKetsugi", "ArticleAccessUIComponentBase:EquipBloodCode", "CharacterHelper:EquipBloodCode", "BloodCodeComponent:Server_EquipBloodCode", "CheckPointUIComponent:MasterKetsugi"};
-static const uint64_t g_gift_addr[GIFT_N] = {0x140A5E650ULL, 0x140A5E800ULL, 0x140A5B330ULL, 0x140AF0CD0ULL, 0x140AF0DD0ULL, 0x140AEFD90ULL, 0x140AEFE90ULL, 0x140B41190ULL, 0x140B41470ULL, 0x140B41550ULL, 0x140B41710ULL, 0x140B41630ULL, 0x140B41270ULL, 0x140B4B1D0ULL, 0x140B4B150ULL, 0x140B4B500ULL, 0x140B4CD80ULL, 0x140AA28F0ULL, 0x140AA3E00ULL, 0x140AA3E20ULL, 0x140A76B90ULL, 0x140A121C0ULL, 0x140A12310ULL, 0x140A12280ULL, 0x140A5E740ULL, 0x140A45360ULL, 0x140A84350ULL};
-static const char *g_gift_expect[GIFT_N] = {"\xE9\x4B\xFD\x2D\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\x04\x2E\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x3B\x58\x2D\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xCB\x35\xBB\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\x38\xBB\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x3B\x14\xBB\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x3B\x15\xBB\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x3B\x3C\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\x41\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x0B\x43\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xCB\x44\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x0B\x44\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xEB\x3D\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\xEC\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x9B\xE8\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\xEE\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\x43\x29\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\x2D\x64\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\x63\x64\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x6B\x66\x64\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x1B\x27\x33\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x2B\xE6\xD0\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\xE9\xD0\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xBB\xE7\xD0\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x2B\xFE\x2D\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\x74\x14\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xAB\xA3\x3A\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC"};
+#define GIFT_N 36   // 11-26: + the partner (buddy) functions and UIHelper:RequestLoadingFade, log only (Louis / partner change on a guest -> black screen)
+static const char *g_gift_name[GIFT_N] = {"CharacterHelper:EquipActiveKetsugi", "CharacterHelper:EquipPassiveKetsugi", "CharacterHelper:AcquireKetsugi", "KetsugiComponent:Server_EquipKetsugiDirectly", "KetsugiComponent:Server_EquipPassiveKetsugiDirectly", "KetsugiComponent:Multicast_EquipKetsugiDirectly", "KetsugiComponent:Multicast_EquipPassiveKetsugiDirectly", "ScenarioActor:WaitForDeferredTeleportFinished", "ScenarioActor:WaitForLargePolyFinished", "ScenarioActor:WaitForMemoryResidueFinished", "ScenarioActor:WaitForPreparePolyFinished", "ScenarioActor:WaitForOnlineMultiplaySynced", "ScenarioActor:WaitForFadeFinished", "ScenarioManager:PlayMemoryResidue", "ScenarioManager:PlayLargePolySequence", "ScenarioManager:PrepareLargePolySequence", "ScenarioManager:StartLargePolyLoad", "LIBDeferredTeleportManager:BeginDeferredTeleport", "DeferredTeleportDriver:NotifyReadyToBeginTeleport", "DeferredTeleportDriver:NotifyReadyToEndTeleport", "CharacterHelper:RequestPlayerTeleportToHost", "ArticleAccessUIComponentBase:EquipActiveKetsugi", "ArticleAccessUIComponentBase:EquipPassiveKetsugi", "ArticleAccessUIComponentBase:EquipBloodCode", "CharacterHelper:EquipBloodCode", "BloodCodeComponent:Server_EquipBloodCode", "CheckPointUIComponent:MasterKetsugi", "CharacterHelper:SetBuddy", "CharacterHelper:BuddySpawn", "CharacterHelper:ResetBuddy", "CharacterHelper:BuddyInstanceDestroy", "CharacterHelper:RemoveBuddyVolatileSave", "ScenarioActor:RegisterBuddyByte", "ScenarioActor:RegisterBuddyName", "ScenarioActor:ReleaseBuddy", "UIHelper:RequestLoadingFade"};
+static const uint64_t g_gift_addr[GIFT_N] = {0x140A5E650ULL, 0x140A5E800ULL, 0x140A5B330ULL, 0x140AF0CD0ULL, 0x140AF0DD0ULL, 0x140AEFD90ULL, 0x140AEFE90ULL, 0x140B41190ULL, 0x140B41470ULL, 0x140B41550ULL, 0x140B41710ULL, 0x140B41630ULL, 0x140B41270ULL, 0x140B4B1D0ULL, 0x140B4B150ULL, 0x140B4B500ULL, 0x140B4CD80ULL, 0x140AA28F0ULL, 0x140AA3E00ULL, 0x140AA3E20ULL, 0x140A76B90ULL, 0x140A121C0ULL, 0x140A12310ULL, 0x140A12280ULL, 0x140A5E740ULL, 0x140A45360ULL, 0x140A84350ULL, 0x140A77D40ULL, 0x140A5B9B0ULL, 0x140A77010ULL, 0x140A5B940ULL, 0x140A75BF0ULL, 0x140B3E8F0ULL, 0x140B3E9A0ULL, 0x140B3EA50ULL, 0x140B6EE30ULL};
+static const char *g_gift_expect[GIFT_N] = {"\xE9\x4B\xFD\x2D\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\x04\x2E\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x3B\x58\x2D\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xCB\x35\xBB\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\x38\xBB\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x3B\x14\xBB\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x3B\x15\xBB\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x3B\x3C\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\x41\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x0B\x43\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xCB\x44\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x0B\x44\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xEB\x3D\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\xEC\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x9B\xE8\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\xEE\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\x43\x29\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\x2D\x64\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\x63\x64\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x6B\x66\x64\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x1B\x27\x33\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x2B\xE6\xD0\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\xE9\xD0\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xBB\xE7\xD0\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x2B\xFE\x2D\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\x74\x14\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xAB\xA3\x3A\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xCB\x58\x33\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\x67\x2D\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\x33\x33\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\x66\x2D\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xAB\xFB\x32\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\xD2\x22\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\xD2\x22\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xFB\xD4\x22\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\x81\x52\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC"};
 static exec_fn g_gift_orig[GIFT_N];
 static volatile LONG g_gift_count[GIFT_N];
 static volatile uintptr_t g_museum_actor;   // (declared here so the memory start can clear it; set by the late scenario hooks)
@@ -3295,15 +4567,19 @@ static void gift_note(int i, void *c, void *st) {
     // character once it is up (same "start"/"arrived" markers as a Mistle teleport).
     if (strstr(g_gift_name[i], "PlayMemoryResidue")) {
         g_memory_at = GetTickCount64(); g_memory_start_at = g_memory_at;
+        InterlockedExchange(&g_mem_solo_over, 0);
+        mem_lift_reset();
         // 2026-11-02: a second memory in the same game session (save reloaded) still had the first memory's museum actor here;
         // it was gone, so "memory end" fired 70 ms after the start (no guest memory window, a group teleport back, v5 off)
         g_museum_actor = 0;
         if (!g_host_pc && g_keep_outro) { write_guestmem(1); logf_("memory: guest memory window open (CoopProbe unlocks his input)"); }
         if (g_host_pc) relay_append("memstart");
     }
-    if (g_keep_outro && g_group_teleport && g_memstart_tp && strstr(g_gift_name[i], "PlayMemoryResidue")) {
-        logf_("memory start: guest follows like a group teleport");
-        write_teleport_marker("start");
+    if (g_keep_outro && g_group_teleport && g_memstart_tp && !g_guest_restore && strstr(g_gift_name[i], "PlayMemoryResidue")) {
+        // (11-26 20:53) with the loading-screen gate (added for Mistle teleports, after the Ridge memory tests) the host waited 60 s
+        // on its loading screen for a "level ready" that a guest never reports for a memory, and the guest hung in the air
+        logf_("memory start: guest follows like a group teleport (quiet: no loading-screen gate)");
+        write_teleport_marker("start quiet");
         InterlockedExchange(&g_tp_pending, 1);
     }
     if (InterlockedIncrement(&g_gift_count[i]) > 200) return;
@@ -3311,7 +4587,101 @@ static void gift_note(int i, void *c, void *st) {
     if (st && readable((uintptr_t)st + 0x18, 8)) obj = *(uintptr_t *)((uintptr_t)st + 0x18);
     logf_("TRACE %s ctx=0x%llX caller=0x%llX", g_gift_name[i], (unsigned long long)(uintptr_t)c, (unsigned long long)obj);
 }
-#define GIFT_DETOUR(i) static void gift_det_##i(void *c, void *st, void *r) { gift_note(i, c, st); g_gift_orig[i](c, st, r); }
+
+// Partner vote (partner_vote=1; owner 11-26: one shared partner; "x player wants to switch to x partner" and the others accept like the
+// teleport vote, asked whenever a dialog choice makes someone the partner and the player said yes, or the partner is changed at the
+// Mistle; forced story changes need no vote). The 11-26 recording: a guest's yes to Louis made HIS game call CharacterHelper:SetBuddy
+// (his screen stayed black, nothing followed); the host's own yes ran SetBuddy -> BuddyInstanceDestroy -> RemoveBuddyVolatileSave ->
+// BuddySpawn from its ScenarioActor. So, in co-op, for Blueprint calls (FFrame Code set):
+//   guest: SetBuddy and the three that follow do not run on his PC (the partner lives in the host's world); when it was a choice (a
+//          choice window was processed in the last 15 s, or the partner menu is open) the type goes to CoopNative.partnerreq.
+//   host:  a choice is held the same way and goes to the vote; a forced story change (no choice just before) runs as always.
+// The call's parameters are consumed with FFrame::Step + P_FINISH, as the game's own thunk would, so the script continues normally.
+// Calls through ProcessEvent (Code empty: our own replay after a passed vote) always run.
+static volatile LONG g_partner_vote;
+static volatile ULONGLONG g_window_processed_at, g_buddymenu_at, g_partner_hold_at;
+// (11-26 20:49) the guest's yes to Louis was not seen as a choice: the window hook was installed during his first talk, after the
+// window. A choice is now a SetBuddy from a talk or menu scene: CoopProbe lists the open ScenarioActors whose class is a talk
+// ("_talk") or a companion menu ("_Menu") ("talkscenes <hex> ...", up to 16), and the caller (FFrame Object) must be one of them.
+static volatile uintptr_t g_talk_scenes[16];
+static volatile LONG g_talk_scene_n;
+static int talk_scene_listed(uintptr_t o) {
+    for (LONG i = 0; i < g_talk_scene_n && i < 16; i++) if (g_talk_scenes[i] == o) return 1;
+    return 0;
+}
+static int partner_hold(int i, void *ctx, void *st) {
+    (void)ctx;
+    const char *n = g_gift_name[i];
+    int is_set = strcmp(n, "CharacterHelper:SetBuddy") == 0;
+    int is_follow = strcmp(n, "CharacterHelper:BuddyInstanceDestroy") == 0 || strcmp(n, "CharacterHelper:RemoveBuddyVolatileSave") == 0 ||
+                    strcmp(n, "CharacterHelper:BuddySpawn") == 0;
+    int is_reset = strcmp(n, "CharacterHelper:ResetBuddy") == 0;
+    // Story audit (11-27): field story flows run on every PC and change the LOCAL player's partner (e01803 ResetBuddy, e01806 SetBuddy
+    // Louis after Oliver Collins; prologue e01203/e01206 ResetBuddy, e01300 ResetBuddy + SetBuddy Oliver). On a guest nothing can spawn
+    // that partner (the spawn needs the GameMode, host only), so his game holds "partner = Louis" with no partner: the 11-26 20:56 crash
+    // in the blood-code scene had the partner interface on the stack. With guest_story_partner_skip=1 the guest skips them (the host
+    // owns the one shared partner). Round 5 (20:37, skipped) vs round 6 (20:53, run): his memory ended 2 s after its start in both, so
+    // the skip did not end it early; the round-5 crash was the memory's own check of the host's character (Memory_e01900 CheckPlayer).
+    if (is_reset) {
+        if (g_coop_host || !g_guest_story_partner_skip || !coop_fresh()) return 0;
+        uintptr_t s0 = (uintptr_t)st;
+        if (!s0 || !readable(s0 + 0x18, 0x18) || *(uintptr_t *)(s0 + 0x20) == 0) return 0;
+        void *o0 = *(void **)(s0 + 0x18);
+        if (talk_scene_listed((uintptr_t)o0)) return 0;   // a menu's dismiss: runs as before
+        uintptr_t target = 0;
+        ((frame_step_fn)ADDR_FRAME_STEP)(st, o0, &target);
+        *(uintptr_t *)(s0 + 0x20) += 1;   // P_FINISH
+        logf_("partner: ResetBuddy(0x%llX) on the guest from a story scene (0x%llX) -> skipped (guest_story_partner_skip; the host owns the partner)",
+              (unsigned long long)target, (unsigned long long)(uintptr_t)o0);
+        return 1;
+    }
+    // a guest's change never runs on his PC in co-op (it hangs there); partner_vote only decides whether the host asks everyone first
+    if ((!is_set && !is_follow) || !coop_fresh() || (g_coop_host && !g_partner_vote)) return 0;
+    uintptr_t s = (uintptr_t)st;
+    if (!s || !readable(s + 0x18, 0x18) || *(uintptr_t *)(s + 0x20) == 0) return 0;   // not a Blueprint call: runs
+    ULONGLONG now = GetTickCount64();
+    int guest = !g_coop_host;
+    void *obj = *(void **)(s + 0x18);
+    int choice = talk_scene_listed((uintptr_t)obj) || (g_buddymenu_at && now - g_buddymenu_at < 3000);
+    if (is_set) {
+        // forced story changes: on the host they run as always; on a guest they run unless guest_story_partner_skip=1 (see above)
+        if (!choice && !(guest && g_guest_story_partner_skip)) { logf_("partner: SetBuddy on the %s without a choice just before (story) -> runs as always", guest ? "guest" : "host"); return 0; }
+        if (!choice) {
+            uintptr_t target = 0; uint64_t type = 0;
+            ((frame_step_fn)ADDR_FRAME_STEP)(st, obj, &target);
+            ((frame_step_fn)ADDR_FRAME_STEP)(st, obj, &type);
+            *(uintptr_t *)(s + 0x20) += 1;   // P_FINISH
+            logf_("partner: SetBuddy(0x%llX, type %u) on the guest from a story scene (0x%llX) -> skipped (guest_story_partner_skip; the host owns the partner)",
+                  (unsigned long long)target, (unsigned)(type & 0xFF), (unsigned long long)(uintptr_t)obj);
+            return 1;
+        }
+        uintptr_t target = 0; uint64_t type = 0;
+        ((frame_step_fn)ADDR_FRAME_STEP)(st, obj, &target);
+        ((frame_step_fn)ADDR_FRAME_STEP)(st, obj, &type);
+        *(uintptr_t *)(s + 0x20) += 1;   // P_FINISH
+        g_partner_hold_at = now;
+        unsigned ty = (unsigned)(type & 0xFF);
+        if (choice) {
+            char path[MAX_PATH + 32];
+            snprintf(path, sizeof path, "%sCoopNative.partnerreq", g_dir);
+            FILE *f = fopen(path, "w");
+            // (11-26 19:44) + the calling object (the scene's ScenarioActor, or a menu widget): CoopProbe ends that scene cleanly
+            if (f) { fprintf(f, "%u %d %llX\n", ty, guest, (unsigned long long)(uintptr_t)obj); fclose(f); }
+        }
+        logf_("partner: SetBuddy(0x%llX, type %u) on the %s, %s -> not run here%s", (unsigned long long)target, ty, guest ? "guest" : "host",
+              choice ? "a choice" : "no choice just before (story)", choice ? ", everyone is asked (CoopNative.partnerreq)" : " (the host's world changes it)");
+        return 1;
+    }
+    if (g_partner_hold_at && now - g_partner_hold_at < 10000) {
+        uintptr_t target = 0;
+        ((frame_step_fn)ADDR_FRAME_STEP)(st, obj, &target);
+        *(uintptr_t *)(s + 0x20) += 1;
+        logf_("partner: %s(0x%llX) after a held SetBuddy -> not run here", n, (unsigned long long)target);
+        return 1;
+    }
+    return 0;
+}
+#define GIFT_DETOUR(i) static void gift_det_##i(void *c, void *st, void *r) { gift_note(i, c, st); if (partner_hold(i, c, st)) return; g_gift_orig[i](c, st, r); }
 GIFT_DETOUR(0)
 GIFT_DETOUR(1)
 GIFT_DETOUR(2)
@@ -3339,38 +4709,273 @@ GIFT_DETOUR(23)
 GIFT_DETOUR(24)
 GIFT_DETOUR(25)
 GIFT_DETOUR(26)
-static void *g_gift_det[GIFT_N] = {(void *)gift_det_0, (void *)gift_det_1, (void *)gift_det_2, (void *)gift_det_3, (void *)gift_det_4, (void *)gift_det_5, (void *)gift_det_6, (void *)gift_det_7, (void *)gift_det_8, (void *)gift_det_9, (void *)gift_det_10, (void *)gift_det_11, (void *)gift_det_12, (void *)gift_det_13, (void *)gift_det_14, (void *)gift_det_15, (void *)gift_det_16, (void *)gift_det_17, (void *)gift_det_18, (void *)gift_det_19, (void *)gift_det_20, (void *)gift_det_21, (void *)gift_det_22, (void *)gift_det_23, (void *)gift_det_24, (void *)gift_det_25, (void *)gift_det_26};
+GIFT_DETOUR(27)
+GIFT_DETOUR(28)
+GIFT_DETOUR(29)
+GIFT_DETOUR(30)
+GIFT_DETOUR(31)
+GIFT_DETOUR(32)
+GIFT_DETOUR(33)
+GIFT_DETOUR(34)
+GIFT_DETOUR(35)
+static void *g_gift_det[GIFT_N] = {(void *)gift_det_0, (void *)gift_det_1, (void *)gift_det_2, (void *)gift_det_3, (void *)gift_det_4, (void *)gift_det_5, (void *)gift_det_6, (void *)gift_det_7, (void *)gift_det_8, (void *)gift_det_9, (void *)gift_det_10, (void *)gift_det_11, (void *)gift_det_12, (void *)gift_det_13, (void *)gift_det_14, (void *)gift_det_15, (void *)gift_det_16, (void *)gift_det_17, (void *)gift_det_18, (void *)gift_det_19, (void *)gift_det_20, (void *)gift_det_21, (void *)gift_det_22, (void *)gift_det_23, (void *)gift_det_24, (void *)gift_det_25, (void *)gift_det_26, (void *)gift_det_27, (void *)gift_det_28, (void *)gift_det_29, (void *)gift_det_30, (void *)gift_det_31, (void *)gift_det_32, (void *)gift_det_33, (void *)gift_det_34, (void *)gift_det_35};
+
+// Trigger trace (trigger_trace=1, log only; 2026-11-26, owner: "i'd prefer that it really does copy the whole sequence of activating a
+// mistle - from the animation, effects and text. if you need me to record it as the host, we can do that"). The exec functions of the
+// interaction chain (the character's FieldTriggerActionComponent, FieldTriggerBase, Mistle, door, rotten Mistle, messages, montages):
+// every call (300 per function) is logged and its object, the object's class, its owner and the calling script function go to
+// CoopNative.names as FName indices, so CoopProbe logs them as text ("trace: <function> on <object> (<class>) of <owner> from <fn>").
+// Only entry stubs (E9 jump + CC) are hooked: 11-26 19:05 the host crashed 23 s after start with hooks in shared compiled exec
+// bodies (other code jumps into their middle); those (ClearBindTrigger, OnAnimNotifyGetItem, ProcessFinish, CheckPointBase
+// OpenImmediate, DoorBase OnRep_DoorState / DoorAnimationTimelineFinished / OpenImmediate, RadarMapReleaser MulticastReleaseMap /
+// OnRepMapReleased) are left out.
+#define TT_N 23
+static const char *g_tt_name[TT_N] = {"FieldTriggerActionComponent:SetBindCharacter", "FieldTriggerActionComponent:Server_SetBindTrigger", "FieldTriggerActionComponent:RPCServer_SetBindCharacter", "FieldTriggerActionComponent:RequestPlayAnimation", "FieldTriggerActionComponent:ProcessFieldTriggerEvent", "FieldTriggerActionComponent:OnInputActionButton", "FieldTriggerActionComponent:Multicast_SetBindTrigger", "FieldTriggerBase:ProcessInputButtonEvent", "FieldTriggerBase:OnNotifyFieldTriggerExecution", "FieldTriggerBase:SetInputEventParam", "FieldTriggerBase:SetState", "FieldTriggerBase:OnInputEventTriggered", "FieldTriggerBase:PlayFieldTriggerSound", "FieldTriggerBase:SetGimmickVisibility", "CheckPointBase:Multicast_InitState", "CheckPointBase:OnStartedAnimation", "CheckPointBase:OnEndedAnimation", "CheckPointBase:OnPreStartAnimation", "DoorBase:Multicast_InitState", "UIHelper:ShowPopupMessage", "UIHelper:ShowNetworkMessage", "UIHelper:ShowTutorialMessage", "Character:PlayAnimMontage"};
+static const uint64_t g_tt_addr[TT_N] = {0x140ACEB10ULL, 0x140ACEA50ULL, 0x140ACE600ULL, 0x140ACE700ULL, 0x140ACE3A0ULL, 0x140ACE190ULL, 0x140ACDBF0ULL, 0x140AD48B0ULL, 0x140AD4740ULL, 0x140AD4F40ULL, 0x140AD50F0ULL, 0x140AD46C0ULL, 0x140AD4830ULL, 0x140AD4D80ULL, 0x140A8BEC0ULL, 0x140B83680ULL, 0x140A843E0ULL, 0x140A84470ULL, 0x140B68370ULL, 0x140B703F0ULL, 0x140B702B0ULL, 0x140B70590ULL, 0x14230E2B0ULL};
+static const char *g_tt_expect[TT_N] = {"\xE9\xEB\xDA\x93\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x6B\xDA\x93\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x9B\xD3\x93\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\xD5\x93\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x0B\xCF\x93\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\xC9\x93\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x2B\xC4\x93\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\x90\x9C\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x2B\x87\x9C\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x2B\xC2\x9C\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xEB\xC6\x9C\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x8B\x7B\x9C\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x1B\x8C\x9C\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x0B\xA4\x9C\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x3B\x92\x3E\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x3B\x28\x5E\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\xA5\x3A\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x3B\xA6\x3A\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\xB5\x4F\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x9B\xAE\x52\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xAB\xAD\x52\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xAB\xAF\x52\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x6B\xAF\x18\x0E\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC"};
+static exec_fn g_tt_orig[TT_N];
+static volatile LONG g_tt_count[TT_N];
+static void tt_note(int i, void *c, void *st) {
+    if (InterlockedIncrement(&g_tt_count[i]) > 300) return;
+    uintptr_t o = (uintptr_t)c, s = (uintptr_t)st;
+    int oi = 0, on = 0, ci = 0, fi = 0, ui = 0, un = 0;
+    if (o && readable(o + 0x10, 0x18)) {
+        oi = *(int *)(o + 0x18); on = *(int *)(o + 0x1C);
+        uintptr_t cl = *(uintptr_t *)(o + 0x10), ou = *(uintptr_t *)(o + 0x20);
+        if (cl && readable(cl + 0x18, 4)) ci = *(int *)(cl + 0x18);
+        if (ou && readable(ou + 0x18, 8)) { ui = *(int *)(ou + 0x18); un = *(int *)(ou + 0x1C); }
+    }
+    // (11-27 15:03 host start crash: the same IsValidIndex assert) no calling-function name here either: our own Lua call of
+    // UIHelper:ShowPopupMessage reached this hook with a frame whose Node +0x18 is no name index, and CoopProbe's FName(index) asserts
+    (void)s;
+    logf_("TT %s ctx=0x%llX", g_tt_name[i], (unsigned long long)o);
+    char p[MAX_PATH + 32];
+    snprintf(p, sizeof p, "%sCoopNative.names", g_dir);
+    FILE *f = fopen(p, "a");
+    if (f) { fprintf(f, "%s %d %d %d %d %d %d\n", g_tt_name[i], oi, on, ci, fi, ui, un); fclose(f); }
+}
+#define TT_DETOUR(i) static void tt_det_##i(void *c, void *st, void *r) { tt_note(i, c, st); g_tt_orig[i](c, st, r); }
+TT_DETOUR(0)
+TT_DETOUR(1)
+TT_DETOUR(2)
+TT_DETOUR(3)
+TT_DETOUR(4)
+TT_DETOUR(5)
+TT_DETOUR(6)
+TT_DETOUR(7)
+TT_DETOUR(8)
+TT_DETOUR(9)
+TT_DETOUR(10)
+TT_DETOUR(11)
+TT_DETOUR(12)
+TT_DETOUR(13)
+TT_DETOUR(14)
+TT_DETOUR(15)
+TT_DETOUR(16)
+TT_DETOUR(17)
+TT_DETOUR(18)
+TT_DETOUR(19)
+TT_DETOUR(20)
+TT_DETOUR(21)
+TT_DETOUR(22)
+static void *g_tt_det[TT_N] = {(void *)tt_det_0, (void *)tt_det_1, (void *)tt_det_2, (void *)tt_det_3, (void *)tt_det_4, (void *)tt_det_5, (void *)tt_det_6, (void *)tt_det_7, (void *)tt_det_8, (void *)tt_det_9, (void *)tt_det_10, (void *)tt_det_11, (void *)tt_det_12, (void *)tt_det_13, (void *)tt_det_14, (void *)tt_det_15, (void *)tt_det_16, (void *)tt_det_17, (void *)tt_det_18, (void *)tt_det_19, (void *)tt_det_20, (void *)tt_det_21, (void *)tt_det_22};
+// ST BEGIN (generated by st_gen.py; story_trace=1: log-only hooks on the story chain, entry stubs only)
+#define ST_N 53
+static const char *g_st_name[ST_N] = {"ScenarioManager:ExecuteFlowDiagram", "ScenarioManager:ExecuteFlowDiagramInScenario", "ScenarioManager:DeleteFlowDiagram", "ScenarioManager:FinishScenario", "ScenarioManager:ForceQuitScenario", "ScenarioManager:MoveToRestorePosition", "ScenarioManager:PlayLargePoly", "ScenarioManager:PlaySpecialPoly", "ScenarioManager:PlayUpInternalScenario", "ScenarioManager:PrepareSpecialPoly", "ScenarioManager:SaveRespawnPositionByTag", "ScenarioManager:SaveRestorePositionByTag", "ScenarioManager:SetCheckPointVisibility", "ScenarioManager:SetProgressFlag", "ScenarioManager:StartSpecialPolySequence", "ScenarioManager:DirectPlayLevelSequence", "ScenarioActor:BootUpScenario", "ScenarioActor:GoBackHideout", "ScenarioActor:InitAsFlowDiagram", "ScenarioActor:IsNeedPlayerSpawnOnExist", "ScenarioActor:JumpToSequence", "ScenarioActor:LocalFadeInEx", "ScenarioActor:LocalFadeOutEx", "ScenarioActor:OpenCheckPoint", "ScenarioActor:OpenUI", "ScenarioActor:SetAbortOnce", "ScenarioActor:SetProgressFlag", "ScenarioActor:TakeArticle", "ScenarioActor:OnMovieScenePlay", "ScenarioSequencePolyActor:HideAllScenarioCharacters", "ScenarioSequencePolyActor:OpenCheckPoint", "CharacterHelper:AcquireBloodCode", "CharacterHelper:UpdateAllBloodCodeStatus", "CharacterHelper:SetRestrictedActionInBaseInfo", "CharacterHelper:ClearRestrictedActionInBaseInfo", "AppFlowManager:RequestFlowTransition", "AppFlowManager:FinishWorldTraversal", "AppSaveManager:SaveASync", "AppSaveManager:SetGameProgress", "AppFieldManager:SuspendFieldTracking", "AppFieldManager:ResumeFieldTracking", "AppFieldManager:SetFieldTracker", "AppFieldManager:ResetFieldHistory", "UIHelper:RequestSolidFade", "UIHelper:ShowEffectFade", "UIHelper:HideEffectFade", "UIHelper:RequestUnfade", "GameModeBase:RestartPlayer", "GameModeBase:RestartPlayerAtTransform", "GameModeBase:RestartPlayerAtPlayerStart", "GameplayStatics:LoadStreamLevel", "GameplayStatics:UnloadStreamLevel", "GameplayStatics:OpenLevel"};
+static const uint64_t g_st_addr[ST_N] = {0x140B491F0ULL, 0x140B492B0ULL, 0x140B49000ULL, 0x140B49370ULL, 0x140B493F0ULL, 0x140B4ABB0ULL, 0x140B4AFF0ULL, 0x140B4B2F0ULL, 0x140B4B450ULL, 0x140B4B580ULL, 0x140B4BC80ULL, 0x140B4BEA0ULL, 0x140B4C440ULL, 0x140B4C920ULL, 0x140B4CED0ULL, 0x140B49140ULL, 0x140B3BCB0ULL, 0x140B3CD50ULL, 0x140B3CD70ULL, 0x140B3D0C0ULL, 0x140B3D2A0ULL, 0x140B3D3F0ULL, 0x140B3D540ULL, 0x140B3E1E0ULL, 0x140B3E2A0ULL, 0x140B3F150ULL, 0x140B3F8D0ULL, 0x140B406D0ULL, 0x140B3E180ULL, 0x140B528F0ULL, 0x140B535C0ULL, 0x140A5B050ULL, 0x140A7CD40ULL, 0x140A7A8B0ULL, 0x140A5CF30ULL, 0x1409F7CE0ULL, 0x1409F55E0ULL, 0x140A06490ULL, 0x140A06BE0ULL, 0x1409F8220ULL, 0x1409F7EC0ULL, 0x1409F7F30ULL, 0x1409F7E10ULL, 0x140B6EF90ULL, 0x140B70110ULL, 0x140B6CF10ULL, 0x140B6F290ULL, 0x142337520ULL, 0x142337680ULL, 0x1423375B0ULL, 0x142335960ULL, 0x14233B3B0ULL, 0x142336070ULL};
+static const char *g_st_expect[ST_N] = {"\xE9\x0B\x55\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x2B\x57\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x1B\x4D\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x0B\x58\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x2B\x5A\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\xDB\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\xE8\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xCB\xEC\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x1B\xED\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x6B\xEF\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\xFF\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x8B\x02\x29\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x0B\x18\x29\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xCB\x34\x29\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x9B\x45\x29\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xFB\x51\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x0B\xE2\x20\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x8B\x2B\x21\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x2B\x2D\x21\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\x40\x21\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\x49\x21\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xFB\x4E\x21\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xCB\xA1\x22\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\xC3\x22\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xAB\xC4\x22\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x8B\xF0\x22\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x8B\x17\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xEB\x26\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xFB\xB9\x22\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xFB\x8F\x46\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x1B\xB4\x46\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x0B\x53\x2D\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x9B\x58\x34\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x7B\xC9\x33\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x7B\x9C\x2D\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xAB\xC0\xB9\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\x49\xB9\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x1B\xDB\xCB\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xAB\xE7\xCB\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\xCB\xB9\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\xC4\xB9\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x6B\xC7\xB9\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\xC2\xB9\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\x84\x52\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\xAD\x52\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x8B\x2B\x52\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x2B\x87\x52\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x9B\x29\x38\x0E\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\x2C\x38\x0E\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xFB\x2B\x38\x0E\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\x05\x38\x0E\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xBB\xB0\x38\x0E\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\x0F\x38\x0E\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC"};
+static exec_fn g_st_orig[ST_N];
+static volatile LONG g_st_count[ST_N];
+// the call's first literal argument, read from the calling script's bytes (Code = FFrame +0x20): an EX_StringConst (0x1F, ASCII
+// up to a 0) or an EX_NameConst (0x21 + FScriptName: comparison index first). Heuristic: only for the log.
+static void st_arg(uintptr_t s, char *str, size_t n, int *nidx) {
+    str[0] = 0; *nidx = 0;
+    if (!s || !readable(s + 0x20, 8)) return;
+    uintptr_t code = *(uintptr_t *)(s + 0x20);
+    if (!code || !readable(code, 96)) return;
+    const uint8_t *p = (const uint8_t *)code;
+    for (int k = 0; k < 64; k++) {
+        if (p[k] == 0x1F) {
+            int L = 0;
+            while (k + 1 + L < 96 && p[k + 1 + L] >= 0x20 && p[k + 1 + L] < 0x7F && L < 80) L++;
+            if (L >= 2 && k + 1 + L < 96 && p[k + 1 + L] == 0) { size_t m = (size_t)L < n - 1 ? (size_t)L : n - 1; memcpy(str, p + k + 1, m); str[m] = 0; return; }
+        }
+        // (11-27 09:24: both games died at the title on "Assertion failed: IsValidIndex(Index)" in NameTypes.h, called from UE4SS)
+        // the EX_NameConst guess could pick random bytes as a name index, and CoopProbe's FName(index) asserts on an invalid one:
+        // only string arguments are read now (plain bytes, nothing is looked up)
+    }
+}
+static void st_note(int i, void *c, void *st) {
+    if (InterlockedIncrement(&g_st_count[i]) > 400) return;
+    uintptr_t o = (uintptr_t)c, s = (uintptr_t)st;
+    int oi = 0, on = 0, ci = 0, fi = 0, ui = 0, un = 0, ni = 0;
+    if (o && readable(o + 0x10, 0x18)) {
+        oi = *(int *)(o + 0x18); on = *(int *)(o + 0x1C);
+        uintptr_t cl = *(uintptr_t *)(o + 0x10), ou = *(uintptr_t *)(o + 0x20);
+        if (cl && readable(cl + 0x18, 4)) ci = *(int *)(cl + 0x18);
+        if (ou && readable(ou + 0x18, 8)) { ui = *(int *)(ou + 0x18); un = *(int *)(ou + 0x1C); }
+    }
+    // (11-27 09:36 host start crash, the same IsValidIndex assert as 09:24) no calling-function name here: for calls from native
+    // code the frame's Node is not a function, its +0x18 is not a name index, and CoopProbe's FName(index) asserts on it
+    (void)fi;
+    char a[88]; st_arg(s, a, sizeof a, &ni);
+    logf_("ST %s ctx=0x%llX%s%s%s", g_st_name[i], (unsigned long long)o, a[0] ? " arg \"" : "", a, a[0] ? "\"" : "");
+    char p[MAX_PATH + 32];
+    snprintf(p, sizeof p, "%sCoopNative.names", g_dir);
+    FILE *f = fopen(p, "a");
+    if (f) { fprintf(f, "STORY:%s %d %d %d %d %d %d %d %s\n", g_st_name[i], oi, on, ci, fi, ui, un, ni, a[0] ? a : "-"); fclose(f); }
+    // (11-29 11:05) every story flag this game sets goes to CoopProbe (the guest's story notice: the game's own call, not a read-back;
+    // ScenarioActor:GetProgressFlag on the guest gave false before and after the conversation had set it)
+    if (a[0] && strstr(g_st_name[i], ":SetProgressFlag")) {
+        char fp[MAX_PATH + 32]; snprintf(fp, sizeof fp, "%sCoopNative.flagset", g_dir);
+        FILE *ff = fopen(fp, "a"); if (ff) { fprintf(ff, "%s\n", a); fclose(ff); }
+    }
+}
+// (11-27 09:12, co-op chain trace) a flow the host starts at run time (ScenarioManager:ExecuteFlowDiagram, e.g. e02000_e02100 at the
+// memory end) is replicated: its copy reached the guest 19 ms later (Role SimulatedProxy, it never starts there: BP_Scenario starts
+// only with authority) and registered itself in his ScenarioManager (InitAsFlowDiagram); 0.4 s later his own memory end started his
+// own copy -> two registered flows of one class; 2.5 s later his game thread overflowed its stack (the same overflow at the same
+// stack spot as 08:25; round 6's crash had ..._e02000_e02100_C_1 on its stack). guest_flow_dedupe=1: on the guest, InitAsFlowDiagram
+// on a flow whose Role (AActor +0x118) is not Authority (3) is not run, so only his own copy (which plays the chain) is registered.
+static int st_hold(int i, void *c, void *st, void *r) {
+    if (strcmp(g_st_name[i], "ScenarioManager:PlaySpecialPoly") == 0) g_special_poly_at = GetTickCount64();
+    if (strcmp(g_st_name[i], "ScenarioActor:TakeArticle") == 0) { g_bc_actor = (uintptr_t)c; g_bc_fadein_at = 0; }
+    if (strcmp(g_st_name[i], "ScenarioActor:LocalFadeInEx") == 0 && c && (uintptr_t)c == g_bc_actor) g_bc_fadein_at = GetTickCount64();
+    // fallback B (guest_skip_bc_scene=1): on the guest his own blood-code special poly is not played (it crashed twice on his
+    // parked body). Only when the script bytes are exactly PlaySpecialPoly(self, "GetBC_...", false): EX_Self 0x17, EX_StringConst
+    // 0x1F <text> 0, EX_False 0x28, EX_EndFunctionParms 0x16; Code is moved past them and the call answers false (his flow then
+    // ends there: no Home Base cutscene on his PC; the host's game brings him there).
+    if (g_guest_skip_bc && !g_coop_host && coop_fresh() && strcmp(g_st_name[i], "ScenarioManager:PlaySpecialPoly") == 0) {
+        uintptr_t s = (uintptr_t)st;
+        if (s && readable(s + 0x20, 8)) {
+            uint8_t *code = *(uint8_t **)(s + 0x20);
+            if (code && readable((uintptr_t)code, 96) && code[0] == 0x17 && code[1] == 0x1F && memcmp(code + 2, "GetBC_", 6) == 0) {
+                size_t L = strnlen((const char *)code + 2, 80);
+                if (L < 80 && code[2 + L] == 0 && code[3 + L] == 0x28 && code[4 + L] == 0x16) {
+                    *(uintptr_t *)(s + 0x20) += 5 + L;
+                    if (r) *(uint8_t *)r = 0;
+                    logf_("blood-code scene: PlaySpecialPoly(\"%.*s\") not played on the guest (guest_skip_bc_scene) -> answered false", (int)L, (const char *)code + 2);
+                    return 1;
+                }
+            }
+        }
+    }
+    if (!g_guest_flow_dedupe || g_coop_host || !coop_fresh()) return 0;
+    if (strcmp(g_st_name[i], "ScenarioActor:InitAsFlowDiagram") != 0) return 0;
+    uintptr_t o = (uintptr_t)c, s = (uintptr_t)st;
+    if (!o || !readable(o + 0x118, 1) || !s || !readable(s + 0x20, 8) || *(uintptr_t *)(s + 0x20) == 0) return 0;
+    uint8_t role = *(uint8_t *)(o + 0x118);
+    if (role == 3) return 0;
+    *(uintptr_t *)(s + 0x20) += 1;   // no parameters: P_FINISH
+    logf_("flow dedupe: InitAsFlowDiagram on 0x%llX (role %u = the host's copy) -> not registered on the guest (guest_flow_dedupe)", (unsigned long long)o, role);
+    return 1;
+}
+#define ST_DETOUR(i) static void st_det_##i(void *c, void *st, void *r) { st_note(i, c, st); if (st_hold(i, c, st, r)) return; g_st_orig[i](c, st, r); }
+ST_DETOUR(0)
+ST_DETOUR(1)
+ST_DETOUR(2)
+ST_DETOUR(3)
+ST_DETOUR(4)
+ST_DETOUR(5)
+ST_DETOUR(6)
+ST_DETOUR(7)
+ST_DETOUR(8)
+ST_DETOUR(9)
+ST_DETOUR(10)
+ST_DETOUR(11)
+ST_DETOUR(12)
+ST_DETOUR(13)
+ST_DETOUR(14)
+ST_DETOUR(15)
+ST_DETOUR(16)
+ST_DETOUR(17)
+ST_DETOUR(18)
+ST_DETOUR(19)
+ST_DETOUR(20)
+ST_DETOUR(21)
+ST_DETOUR(22)
+ST_DETOUR(23)
+ST_DETOUR(24)
+ST_DETOUR(25)
+ST_DETOUR(26)
+ST_DETOUR(27)
+ST_DETOUR(28)
+ST_DETOUR(29)
+ST_DETOUR(30)
+ST_DETOUR(31)
+ST_DETOUR(32)
+ST_DETOUR(33)
+ST_DETOUR(34)
+ST_DETOUR(35)
+ST_DETOUR(36)
+ST_DETOUR(37)
+ST_DETOUR(38)
+ST_DETOUR(39)
+ST_DETOUR(40)
+ST_DETOUR(41)
+ST_DETOUR(42)
+ST_DETOUR(43)
+ST_DETOUR(44)
+ST_DETOUR(45)
+ST_DETOUR(46)
+ST_DETOUR(47)
+ST_DETOUR(48)
+ST_DETOUR(49)
+ST_DETOUR(50)
+ST_DETOUR(51)
+ST_DETOUR(52)
+static void *g_st_det[ST_N] = {(void *)st_det_0, (void *)st_det_1, (void *)st_det_2, (void *)st_det_3, (void *)st_det_4, (void *)st_det_5, (void *)st_det_6, (void *)st_det_7, (void *)st_det_8, (void *)st_det_9, (void *)st_det_10, (void *)st_det_11, (void *)st_det_12, (void *)st_det_13, (void *)st_det_14, (void *)st_det_15, (void *)st_det_16, (void *)st_det_17, (void *)st_det_18, (void *)st_det_19, (void *)st_det_20, (void *)st_det_21, (void *)st_det_22, (void *)st_det_23, (void *)st_det_24, (void *)st_det_25, (void *)st_det_26, (void *)st_det_27, (void *)st_det_28, (void *)st_det_29, (void *)st_det_30, (void *)st_det_31, (void *)st_det_32, (void *)st_det_33, (void *)st_det_34, (void *)st_det_35, (void *)st_det_36, (void *)st_det_37, (void *)st_det_38, (void *)st_det_39, (void *)st_det_40, (void *)st_det_41, (void *)st_det_42, (void *)st_det_43, (void *)st_det_44, (void *)st_det_45, (void *)st_det_46, (void *)st_det_47, (void *)st_det_48, (void *)st_det_49, (void *)st_det_50, (void *)st_det_51, (void *)st_det_52};
+// ST END
 
 // Late scenario trace (session 10): the memory waits for the guest and the wait is unknown. Tracing every ScenarioActor wait
 // from the start hung the boss intro (10-29), so these are installed only after a boss kill with keep_outro (worker thread,
 // MinHook), and log each call with its scenario actor.
-#define LATE_N 34
-static const char *g_late_name[LATE_N] = {"ScenarioActor:WaitForWindowTime", "ScenarioActor:WaitForWindowProcessedOrTime", "ScenarioActor:WaitForWindowProcessed", "ScenarioActor:WaitForUIClosedEx", "ScenarioActor:WaitForUIClosed", "ScenarioActor:WaitForTurnTo", "ScenarioActor:WaitForSpecialPolyFinished", "ScenarioActor:WaitForSenarioActivated", "ScenarioActor:WaitForScenarioFinished", "ScenarioActor:WaitForOnlineMultiplaySynced", "ScenarioActor:WaitForFlowDiagramFinished", "ScenarioActor:WaitForFadeFinished", "ScenarioActor:WaitForDeferredTeleportFinished", "ScenarioActor:WaitForCharaPoseFinishedWithName", "ScenarioActor:WaitForCharaPoseFinishedWithByte", "ScenarioActor:WaitForCameraMoveFinished", "ScenarioActor:WaitForBurnOffFinishedWithName", "ScenarioActor:WaitForBurnOffFinishedWithByte", "ScenarioActor:WaitForAnimationFinished", "ScenarioActor:WaitForActorInvalid", "ScenarioActor:OnMemoryResidueFinished", "ScenarioActor:JumpToMemoryResidue", "MuseumUtilityActor:OnEventPlayed", "MuseumUtilityActor:OnEventFinished", "MuseumUtilityActor:FinishMuseum", "MuseumUtilityActor:SetIsAcceptSkip", "MuseumUtilityActor:SetScenarioFlowDiagram", "MuseumUtilityActor:SetEventSkipIndicator", "MuseumUtilityManager:SkipCurrentMuseum", "MuseumUtilityManager:FinishCurrentMuseum", "MuseumUtilityManager:KillMuseum", "MuseumUtilityManager:RetryCurrentMuseum", "MuseumUtilityManager:SetRelatedFlowDiagram", "MuseumUtilityManager:SetPlaceToGoBack"};
-static const uint64_t g_late_addr[LATE_N] = {0x140B42180ULL, 0x140B41FA0ULL, 0x140B41E80ULL, 0x140B41D60ULL, 0x140B41C40ULL, 0x140B41AD0ULL, 0x140B419F0ULL, 0x140B41910ULL, 0x140B417F0ULL, 0x140B41630ULL, 0x140B41350ULL, 0x140B41270ULL, 0x140B41190ULL, 0x140B41070ULL, 0x140B40F50ULL, 0x140B40E30ULL, 0x140B40D10ULL, 0x140B40BF0ULL, 0x140B40A80ULL, 0x140B40960ULL, 0x140B3E100ULL, 0x140B3D200ULL, 0x140B0A000ULL, 0x140B09F10ULL, 0x140B53920ULL, 0x140B0A790ULL, 0x140B0AAC0ULL, 0x140B0A770ULL, 0x140B0AB40ULL, 0x140B09100ULL, 0x140B09E90ULL, 0x140B0A540ULL, 0x140B0AA10ULL, 0x140B0A8A0ULL};
-static const char *g_late_expect[LATE_N] = {"\xE9\xDB\x5C\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x9B\x5B\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x3B\x5A\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x2B\x57\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x7B\x56\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x7B\x53\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x6B\x4F\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xEB\x4B\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xFB\x46\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x0B\x44\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xCB\x3F\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xEB\x3D\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x3B\x3C\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xFB\x3B\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x1B\x38\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x7B\x34\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\x32\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\x31\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x6B\x2D\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xEB\x2B\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xAB\xB8\x22\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x7B\x47\x21\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x0B\xA8\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xCB\xA6\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\x48\x8B\x42\x20\x45\x33\xC0\x48\x85\xC0\x41\x0F\x95\xC0\x4C\x03", "\xE9\x4B\xC3\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xBB\xDB\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\xC2\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\xDE\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x1B\x6D\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\xA5\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\xB8\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xAB\xD2\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xCB\xCF\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC"};
+#define LATE_N 42
+#define LATE_SEQ_FIRST 34   // (11-28) the level sequence calls below: memory intro study
+static const char *g_late_name[LATE_N] = {"ScenarioActor:WaitForWindowTime", "ScenarioActor:WaitForWindowProcessedOrTime", "ScenarioActor:WaitForWindowProcessed", "ScenarioActor:WaitForUIClosedEx", "ScenarioActor:WaitForUIClosed", "ScenarioActor:WaitForTurnTo", "ScenarioActor:WaitForSpecialPolyFinished", "ScenarioActor:WaitForSenarioActivated", "ScenarioActor:WaitForScenarioFinished", "ScenarioActor:WaitForOnlineMultiplaySynced", "ScenarioActor:WaitForFlowDiagramFinished", "ScenarioActor:WaitForFadeFinished", "ScenarioActor:WaitForDeferredTeleportFinished", "ScenarioActor:WaitForCharaPoseFinishedWithName", "ScenarioActor:WaitForCharaPoseFinishedWithByte", "ScenarioActor:WaitForCameraMoveFinished", "ScenarioActor:WaitForBurnOffFinishedWithName", "ScenarioActor:WaitForBurnOffFinishedWithByte", "ScenarioActor:WaitForAnimationFinished", "ScenarioActor:WaitForActorInvalid", "ScenarioActor:OnMemoryResidueFinished", "ScenarioActor:JumpToMemoryResidue", "MuseumUtilityActor:OnEventPlayed", "MuseumUtilityActor:OnEventFinished", "MuseumUtilityActor:FinishMuseum", "MuseumUtilityActor:SetIsAcceptSkip", "MuseumUtilityActor:SetScenarioFlowDiagram", "MuseumUtilityActor:SetEventSkipIndicator", "MuseumUtilityManager:SkipCurrentMuseum", "MuseumUtilityManager:FinishCurrentMuseum", "MuseumUtilityManager:KillMuseum", "MuseumUtilityManager:RetryCurrentMuseum", "MuseumUtilityManager:SetRelatedFlowDiagram", "MuseumUtilityManager:SetPlaceToGoBack", "MovieSceneSequencePlayer:Play", "LevelSequenceActor:SetBinding", "LevelSequenceActor:AddBinding", "LevelSequenceActor:SetSequence", "MovieSceneSequencePlayer:JumpToPosition", "MovieSceneSequencePlayer:SetPlaybackPosition", "AppCharacter:ExecuteAppearExpression", "AppCharacter:Multicast_SetEnableAppearExpression"};
+static const uint64_t g_late_addr[LATE_N] = {0x140B42180ULL, 0x140B41FA0ULL, 0x140B41E80ULL, 0x140B41D60ULL, 0x140B41C40ULL, 0x140B41AD0ULL, 0x140B419F0ULL, 0x140B41910ULL, 0x140B417F0ULL, 0x140B41630ULL, 0x140B41350ULL, 0x140B41270ULL, 0x140B41190ULL, 0x140B41070ULL, 0x140B40F50ULL, 0x140B40E30ULL, 0x140B40D10ULL, 0x140B40BF0ULL, 0x140B40A80ULL, 0x140B40960ULL, 0x140B3E100ULL, 0x140B3D200ULL, 0x140B0A000ULL, 0x140B09F10ULL, 0x140B53920ULL, 0x140B0A790ULL, 0x140B0AAC0ULL, 0x140B0A770ULL, 0x140B0AB40ULL, 0x140B09100ULL, 0x140B09E90ULL, 0x140B0A540ULL, 0x140B0AA10ULL, 0x140B0A8A0ULL, 0x1417959D0ULL, 0x141A96F20ULL, 0x141A968D0ULL, 0x141A97150ULL, 0x141795930ULL, 0x141795B30ULL, 0x1409EE3D0ULL, 0x1409EEF90ULL};
+static const char *g_late_expect[LATE_N] = {"\xE9\xDB\x5C\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x9B\x5B\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x3B\x5A\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x2B\x57\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x7B\x56\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x7B\x53\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x6B\x4F\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xEB\x4B\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xFB\x46\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x0B\x44\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xCB\x3F\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xEB\x3D\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x3B\x3C\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xFB\x3B\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x1B\x38\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x7B\x34\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\x32\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\x31\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x6B\x2D\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xEB\x2B\x23\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xAB\xB8\x22\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x7B\x47\x21\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x0B\xA8\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xCB\xA6\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\x48\x8B\x42\x20\x45\x33\xC0\x48\x85\xC0\x41\x0F\x95\xC0\x4C\x03", "\xE9\x4B\xC3\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xBB\xDB\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\xC2\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x4B\xDE\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x1B\x6D\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\xA5\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\xB8\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xAB\xD2\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xCB\xCF\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x5B\x6C\x02\x0B\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xEB\xC6\x29\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\xB8\x29\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x7B\xCF\x29\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xDB\x64\x02\x0B\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x6B\x76\x02\x0B\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\x7B\x1D\xB6\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", "\xE9\xCB\x51\xB6\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC"};
 static exec_fn g_late_orig[LATE_N];
 static volatile LONG g_late_count[LATE_N], g_late_installed;
 // Museum state (session 10): OnMemoryResidueFinished is called through the museum manager's OnPostBeginPlayMuseum with the
 // MuseumUtilityActor as its parameter (RPC-style call: FFrame+0x20 == 0, Locals at +0x28). Keep it for the worker's field dump.
 static volatile ULONGLONG g_museum_at;
+static int ac_is_obj(uintptr_t p);
+static void ac_name(uintptr_t p, char *out, size_t n);
 static void late_note(int i, void *c, void *st) {
+    if (i >= LATE_SEQ_FIRST) {
+        // (11-28, memory intro for the guest) who plays a level sequence or binds its characters: the player / actor it runs on (with its
+        // outer, the sequence actor) and the object whose script made the call (FFrame + 0x18) with its class
+        static volatile LONG seqn;
+        uintptr_t caller = (st && readable((uintptr_t)st + 0x18, 8)) ? *(uintptr_t *)((uintptr_t)st + 0x18) : 0;
+        char cn[96] = "-", own[96] = "-", on[96] = "-", ccl[96] = "-";
+        if (ac_is_obj((uintptr_t)c)) {
+            ac_name((uintptr_t)c, cn, sizeof cn);
+            uintptr_t ou = *(uintptr_t *)((uintptr_t)c + 0x20);
+            if (ac_is_obj(ou)) ac_name(ou, own, sizeof own);
+        }
+        if (caller && ac_is_obj(caller)) { ac_name(caller, on, sizeof on); ac_name(*(uintptr_t *)(caller + 0x10), ccl, sizeof ccl); }
+        if (InterlockedIncrement(&seqn) <= 600) logf_("SEQ %s on %s (in %s) from %s (%s)", g_late_name[i], cn, own, on, ccl);
+        return;
+    }
     uintptr_t p0 = 0;
     if (st && readable((uintptr_t)st + 0x20, 16) && *(uintptr_t *)((uintptr_t)st + 0x20) == 0) {
         uintptr_t locals = *(uintptr_t *)((uintptr_t)st + 0x28);
         if (locals && readable(locals, 8)) p0 = *(uintptr_t *)locals;
     }
     if (strstr(g_late_name[i], "OnMemoryResidueFinished") && p0) { g_museum_actor = p0; g_museum_at = GetTickCount64(); }
+    if (strcmp(g_late_name[i], "ScenarioActor:WaitForWindowProcessed") == 0) g_window_processed_at = GetTickCount64();   // partner vote: a choice
     // memory polish (1)+(2): the memory ends with FinishMuseum: stop v5/v4 there (back in the field many characters are in setup and
     // must not be reset), and treat the return to the field like a group teleport so the guest is spawned next to the host instead
     // of being left out of bounds (same "start"/"arrived" markers as a Mistle teleport).
     // (0x140B53920 is shared code called for many objects: only the museum actor itself counts)
     if (strstr(g_late_name[i], "FinishMuseum") && g_memory_at && g_museum_actor && (uintptr_t)c == g_museum_actor) {
         g_memory_at = 0;
+        mem_solo_end("FinishMuseum");
         if (g_keep_outro && g_group_teleport) {
-            logf_("memory end: v5 off; guest follows the host back like a group teleport");
+            logf_("memory end: v5 off; guest follows the host back %s", g_guest_restore ? "(guest restore: with the game's move)" : "like a group teleport");
             relay_append("memend");
-            write_teleport_marker("start memend");
-            InterlockedExchange(&g_tp_pending, 1);
+            if (!g_guest_restore) { write_teleport_marker("start memend"); InterlockedExchange(&g_tp_pending, 1); }
         }
     }
     if (InterlockedIncrement(&g_late_count[i]) <= 100)
@@ -3430,7 +5035,15 @@ LATE_DETOUR(30)
 LATE_DETOUR(31)
 LATE_DETOUR(32)
 LATE_DETOUR(33)
-static void *g_late_det[LATE_N] = {(void *)late_det_0, (void *)late_det_1, (void *)late_det_2, (void *)late_det_3, (void *)late_det_4, (void *)late_det_5, (void *)late_det_6, (void *)late_det_7, (void *)late_det_8, (void *)late_det_9, (void *)late_det_10, (void *)late_det_11, (void *)late_det_12, (void *)late_det_13, (void *)late_det_14, (void *)late_det_15, (void *)late_det_16, (void *)late_det_17, (void *)late_det_18, (void *)late_det_19, (void *)late_det_20, (void *)late_det_21, (void *)late_det_22, (void *)late_det_23, (void *)late_det_24, (void *)late_det_25, (void *)late_det_26, (void *)late_det_27, (void *)late_det_28, (void *)late_det_29, (void *)late_det_30, (void *)late_det_31, (void *)late_det_32, (void *)late_det_33};
+LATE_DETOUR(34)
+LATE_DETOUR(35)
+LATE_DETOUR(36)
+LATE_DETOUR(37)
+LATE_DETOUR(38)
+LATE_DETOUR(39)
+LATE_DETOUR(40)
+LATE_DETOUR(41)
+static void *g_late_det[LATE_N] = {(void *)late_det_0, (void *)late_det_1, (void *)late_det_2, (void *)late_det_3, (void *)late_det_4, (void *)late_det_5, (void *)late_det_6, (void *)late_det_7, (void *)late_det_8, (void *)late_det_9, (void *)late_det_10, (void *)late_det_11, (void *)late_det_12, (void *)late_det_13, (void *)late_det_14, (void *)late_det_15, (void *)late_det_16, (void *)late_det_17, (void *)late_det_18, (void *)late_det_19, (void *)late_det_20, (void *)late_det_21, (void *)late_det_22, (void *)late_det_23, (void *)late_det_24, (void *)late_det_25, (void *)late_det_26, (void *)late_det_27, (void *)late_det_28, (void *)late_det_29, (void *)late_det_30, (void *)late_det_31, (void *)late_det_32, (void *)late_det_33, (void *)late_det_34, (void *)late_det_35, (void *)late_det_36, (void *)late_det_37, (void *)late_det_38, (void *)late_det_39, (void *)late_det_40, (void *)late_det_41};
 
 // Fade trace (session 10): the memory start covers the host with UIHelper RequestLoadingFade(actor, actor, 106) and in co-op it
 // never lifts. These are the native implementations behind UIHelper's fade functions: (context, caller, usage, flag, ...). The
@@ -3460,6 +5073,7 @@ static int fade_hold_take(void *ctx, uintptr_t usage, uintptr_t flag) {
 #define FADE_DETOUR(i) static uint64_t fade_det_##i(void *a, void *b, void *c, void *d, void *e, void *f, void *g, void *h) { \
     uintptr_t ret = (uintptr_t)__builtin_return_address(0); \
     if (i == 1 && fade_hold_take(a, (uintptr_t)c, (uintptr_t)d)) return 0; \
+    if (i == 1) mem_lift_note(); \
     note_cover(i, a, c); \
     uint64_t r = g_fade_orig[i](a, b, c, d, e, f, g, h); \
     if (InterlockedIncrement(&g_fade_count[i]) <= 300) \
@@ -4114,6 +5728,23 @@ static LONG CALLBACK cw_handler(PEXCEPTION_POINTERS ep) {
         }
     }
     logf_("CRASH stack (exe values from rsp):%s", st);
+    // (11-27 08:25) a stack overflow showed only exe data pointers; for one, also every value that points into another module
+    // (ntdll, UE4SS, CoopNative, ...) as module+offset, so the function that recursed can be named next time
+    if (code == 0xC00000FD || code == 0xC0000005) {
+        st[0] = 0; k = 0;
+        for (size_t i = 0; i < 0x6000 && k < 24; i += 8) {
+            if (!readable(c->Rsp + i, 8)) break;
+            uintptr_t v = *(uintptr_t *)(c->Rsp + i);
+            if (v >= 0x140000000ULL && v < 0x160000000ULL) continue;
+            HMODULE hm = NULL;
+            if (v < 0x10000 || !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)v, &hm) || !hm) continue;
+            char mp[MAX_PATH]; if (!GetModuleFileNameA(hm, mp, sizeof mp)) continue;
+            const char *b = strrchr(mp, '\\'); b = b ? b + 1 : mp;
+            char one[64]; snprintf(one, sizeof one, " %s+0x%llX", b, (unsigned long long)(v - (uintptr_t)hm));
+            strcat_s(st, sizeof st, one); k++;
+        }
+        logf_("CRASH stack (other modules from rsp):%s", st);
+    }
     if (n == 1 && g_game_tid) {   // names only once the engine runs
         g_ac_regs[0] = c->Rbx; g_ac_regs[1] = c->Rsi; g_ac_regs[2] = c->Rdi; g_ac_regs[3] = c->Rbp;
         g_ac_regs[4] = c->R12; g_ac_regs[5] = c->R13; g_ac_regs[6] = c->R14; g_ac_regs[7] = c->R15;
@@ -4222,8 +5853,71 @@ static DWORD WINAPI live_thread(LPVOID unused) {
     }
     return 0;
 }
+// Save backup for CoopProgress (owner 11-27: "why do 3 terminal boxes open ... whenever he joins?"): CoopProgress backed the saves up
+// before its first write with io.popen("dir ...") and os.execute("mkdir ...") = one console window each (one dir + one mkdir per save
+// folder). Now CoopNative copies every .sav under the game's SaveGames folder (CodeVein\Saved\SaveGames in the user's local
+// application data folder, two folder levels) to
+// <Win64>\ue4ss\Mods\CoopProgress\backups\<date-time>\ at game start with plain file calls (no window), checks the sizes, and writes
+// plugins\CoopNative.savebackup = "ok <files> <unix time> <dest>" (or "failed ..."); CoopProgress uses it when it is from this run.
+static int sb_copy_dir(const char *src, const char *dst, int depth, int *n) {
+    char pat[MAX_PATH * 2]; WIN32_FIND_DATAA fd;
+    snprintf(pat, sizeof pat, "%s\\*", src);
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 1;
+    int ok = 1;
+    do {
+        if (fd.cFileName[0] == '.') continue;
+        char s[MAX_PATH * 2], d[MAX_PATH * 2];
+        snprintf(s, sizeof s, "%s\\%s", src, fd.cFileName); snprintf(d, sizeof d, "%s\\%s", dst, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (depth < 2) ok &= sb_copy_dir(s, d, depth + 1, n);
+            continue;
+        }
+        size_t L = strlen(fd.cFileName);
+        if (L < 4 || _stricmp(fd.cFileName + L - 4, ".sav") != 0) continue;
+        CreateDirectoryA(dst, NULL);
+        WIN32_FILE_ATTRIBUTE_DATA a1, a2;
+        if (!CopyFileA(s, d, FALSE) || !GetFileAttributesExA(s, GetFileExInfoStandard, &a1) || !GetFileAttributesExA(d, GetFileExInfoStandard, &a2) ||
+            a1.nFileSizeLow != a2.nFileSizeLow || a1.nFileSizeHigh != a2.nFileSizeHigh) { ok = 0; continue; }
+        (*n)++;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return ok;
+}
+static void clear_stale_files(void) {
+    // (11-27 15:03) CoopNative.waiting from the last run made CoopProbe show "Waiting for the other player" at the title
+    char p[MAX_PATH + 32];
+    snprintf(p, sizeof p, "%sCoopNative.waiting", g_dir);
+    DeleteFileA(p);
+}
+static void save_backup_for_progress(void) {
+    char marker[MAX_PATH + 32], mods[MAX_PATH * 2], src[MAX_PATH * 2], dst[MAX_PATH * 2], la[MAX_PATH];
+    snprintf(marker, sizeof marker, "%sCoopNative.savebackup", g_dir);
+    DeleteFileA(marker);
+    snprintf(mods, sizeof mods, "%s..\\ue4ss\\Mods\\CoopProgress\\Scripts", g_dir);
+    if (GetFileAttributesA(mods) == INVALID_FILE_ATTRIBUTES) return;   // CoopProgress not installed
+    FILE *f;
+    // 0x001C = the local application data folder (Windows folder id), where the game keeps CodeVein\Saved
+    if (SHGetFolderPathA(NULL, 0x001C, NULL, 0, la) != S_OK) { if ((f = fopen(marker, "w"))) { fputs("failed: no local application data folder\n", f); fclose(f); } return; }
+    snprintf(src, sizeof src, "%s\\CodeVein\\Saved\\SaveGames", la);
+    SYSTEMTIME t; GetLocalTime(&t);
+    snprintf(dst, sizeof dst, "%s..\\ue4ss\\Mods\\CoopProgress\\backups", g_dir);
+    CreateDirectoryA(dst, NULL);
+    size_t dl = strlen(dst);
+    snprintf(dst + dl, sizeof dst - dl, "\\%04u%02u%02u-%02u%02u%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    CreateDirectoryA(dst, NULL);
+    int n = 0, ok = sb_copy_dir(src, dst, 0, &n);
+    if ((f = fopen(marker, "w"))) {
+        if (ok && n > 0) fprintf(f, "ok %d %lld %s\n", n, (long long)time(NULL), dst);
+        else fprintf(f, "failed %d file(s) copied, %s\n", n, ok ? "none found" : "a copy failed");
+        fclose(f);
+    }
+    logf_("save backup for CoopProgress: %d save file(s) %s (no console window)", n, ok && n > 0 ? "copied" : "NOT complete");
+}
 static DWORD WINAPI worker(LPVOID unused) {
     (void)unused;
+    clear_stale_files();
+    save_backup_for_progress();
     Sleep(2000);   // let the engine finish its own startup first
     MH_STATUS s = MH_Initialize();
     logf_("MH_Initialize -> %s", MH_StatusToString(s));
@@ -4277,10 +5971,15 @@ static DWORD WINAPI worker(LPVOID unused) {
             g_vote_on = 1;
             if (strstr(lini, "vote_home_base=1")) { g_vote_hb = 1; logf_("teleport vote: the Home Base too (vote_home_base)"); }
             logf_("teleport vote: Mistle teleports wait until everyone agrees");
+            if (strstr(lini, "diag_trace=1"))   // (research trace, off in the prototype)
+                install("LIBDeferredTeleportManager:BeginDeferredTeleport", ADDR_EXEC_BEGIN_DEFERRED_TP,
+                        "\xE9\x5B\x2D\x64\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_begin_dtp, (void **)&g_orig_begin_dtp);
             install("DialogBase:DecideSimpleOption", ADDR_EXEC_DECIDE_SIMPLE,
                     "\xE9\x7B\x77\x68\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_decide_simple, (void **)&g_orig_decide_simple);
         }
         if (strstr(lini, "boot_trace=1")) trace_install();
+        if (strstr(lini, "guest_vestige=1")) { g_guest_vestige = 1; logf_("vestige: guests may restore vestiges (guest_vestige; their memory is not shared yet)"); }
+        if (strstr(lini, "warp_coop=1")) { g_warp_coop = 1; logf_("warp portal: purple Mistles usable by the host in co-op, guests follow (warp_coop)"); }
         if (strstr(lini, "memory_vote=1")) { g_mem_vote = 1; logf_("memory vote: a memory from our restoration waits until everyone agreed"); }
         if (strstr(lini, "vestige_relay=1")) { g_vest_relay = 1; logf_("vestige relay: a memory from our restoration screen is played by the host for everyone"); }
         if (strstr(lini, "rest_reload=1")) { g_rest_reload = 1; logf_("rest reload: on (a co-op rest reloads the enemy levels like a single-player rest)"); }
@@ -4311,7 +6010,7 @@ static DWORD WINAPI worker(LPVOID unused) {
     install("EndCooperativeMode", ADDR_END_COOP_BODY,
             "\x40\x53\x48\x83\xEC\x20\x48\x89\xCB\xE8\x82\x03\x99\xF9\x48\x85", (void *)detour_end_coop, (void **)&g_orig_end_coop);
     {
-        char ini[2048];
+        char ini[4096];
         if (read_small_file("CoopNative.ini", ini, sizeof ini) && strstr(ini, "trace_death=1"))
             for (int i = 0; i < TRACE_N; i++)
                 install(g_trace_name[i], g_trace_addr[i], g_trace_expect[i], g_trace_det[i], (void **)&g_trace_orig[i]);
@@ -4319,24 +6018,42 @@ static DWORD WINAPI worker(LPVOID unused) {
     {
         // Session 9: with these traced, entering a boss area hung both PCs in the intro (WaitForPreparePolyFinished); the cutscene
         // and deferred-teleport ones are installed only with scenario_trace=1 now
-        char ini[2048];
+        char ini[4096];
         int scen = read_small_file("CoopNative.ini", ini, sizeof ini) && strstr(ini, "scenario_trace=1");
         for (int i = 0; i < GIFT_N; i++) {
             const char *n = g_gift_name[i];
             // the two memory-residue calls stay traced (not used by the boss intro; the post-boss memory is what hangs)
-            int memory = strstr(n, "MemoryResidue") != NULL;
+            int memory = strstr(n, "MemoryResidue") != NULL || strstr(n, "Buddy") != NULL;
             // session 10: single cutscene waits can be traced by name (scenario_trace_names=A,B in the ini) to find the outro wait
             const char *fn = strchr(n, ':');
             if (fn && strstr(ini, "scenario_trace_names=") && strstr(strstr(ini, "scenario_trace_names="), fn + 1)) memory = 1;
             if (!scen && !memory && (strncmp(n, "Scenario", 8) == 0 || strstr(n, "DeferredTeleport"))) { logf_("%s: not traced (scenario_trace=0)", n); continue; }
             install(n, g_gift_addr[i], g_gift_expect[i], g_gift_det[i], (void **)&g_gift_orig[i]);
         }
+        if (strstr(ini, "story_trace=1")) {
+            // (11-27, owner: "put a bunch of hooks to see what happens when someone finishes the boss, gets cutscenes and memories, and
+            // finally ends up on the home base") log-only, entry stubs only (st_gen.py), each call with its object and first literal argument
+            logf_("story trace: installing %d hooks (log only)", ST_N);
+            for (int i = 0; i < ST_N; i++) install(g_st_name[i], g_st_addr[i], g_st_expect[i], g_st_det[i], (void **)&g_st_orig[i]);
+        } else if (strstr(ini, "guest_flow_dedupe=1") || strstr(ini, "guest_skip_bc_scene=1") || !strstr(ini, "guest_wait_host_move=0")) {
+            for (int i = 0; i < ST_N; i++)
+                if (strcmp(g_st_name[i], "ScenarioActor:InitAsFlowDiagram") == 0 || strcmp(g_st_name[i], "ScenarioManager:PlaySpecialPoly") == 0 ||
+                    strcmp(g_st_name[i], "ScenarioActor:TakeArticle") == 0 || strcmp(g_st_name[i], "ScenarioActor:LocalFadeInEx") == 0 ||
+                    // (11-29 11:05) the guest's story notice: which story flags his game sets (CoopNative.flagset)
+                    (strstr(ini, "guest_story_talk_host=1") && (strcmp(g_st_name[i], "ScenarioActor:SetProgressFlag") == 0 ||
+                                                                 strcmp(g_st_name[i], "ScenarioManager:SetProgressFlag") == 0)))
+                    install(g_st_name[i], g_st_addr[i], g_st_expect[i], g_st_det[i], (void **)&g_st_orig[i]);
+        }
+        if (strstr(ini, "trigger_trace=1")) {
+            logf_("trigger trace: installing %d hooks (log only)", TT_N);
+            for (int i = 0; i < TT_N; i++) install(g_tt_name[i], g_tt_addr[i], g_tt_expect[i], g_tt_det[i], (void **)&g_tt_orig[i]);
+        }
     }
     // Cleanup (2026-10-30, item 4): the pure log hooks (fade trace, GetPlayerController and the
     // IsPlayerPlayable logger) are installed only with diag_hooks=1; hooks that also fix something stay on (the late scenario hooks
     // find the museum actor and the memory end, the loading check holds v3)
     {
-        char ini[2048];
+        char ini[4096];
         g_diag_hooks = read_small_file("CoopNative.ini", ini, sizeof ini) && strstr(ini, "diag_hooks=1");
         logf_("diag_hooks = %d", g_diag_hooks);
     }
@@ -4361,8 +6078,34 @@ static DWORD WINAPI worker(LPVOID unused) {
             "\xE9\x1B\xCF\x93\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_lock_release, (void **)&g_orig_lock_release);
     install("PlayMemoryResidueImpl", 0x14090B120ULL,
             "\xE9\xAB\x7B\x76\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_play_memory, (void **)&g_orig_play_memory);
-    install("AssertFatal", 0x140C3EEC0ULL,
-            "\xE9\x5B\xAE\x8B\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_assert_fatal, (void **)&g_orig_assert_fatal);
+    // (11-27 09:40) 0x140C3EEC0 is only a jump to the real FDebug::AssertFailed at 0x1494F9D20 (it builds "Assertion failed: %s
+    // [File:%s] [Line: %i]", 0x143025E00); the obfuscated inlined checks call the real function directly, past a hook on the jump,
+    // so the guard hooks the real function now (first instruction mov [rsp+20h],r9 = 5 bytes): every caller, the same detour
+    // the game's player move (11-27): logged always (what moves whom, when); the guest restore acts only with guest_restore=1
+    install("InterfaceLookup2", ADDR_IFACE_LOOKUP2, "\xE9\xCB\xD7\x45\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_ifl2, (void **)&g_orig_ifl2);
+    install("GetHostActor", ADDR_GET_HOST_ACTOR, "\xE9\xDB\xDD\xBE\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_gha, (void **)&g_orig_gha);
+    install("GetHostPlayerActor", ADDR_GET_HOST_PLAYER_ACTOR, "\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x48\x8B\x81\xD0\x04\x00", detour_ghpa, (void **)&g_orig_ghpa);
+    install("FadeWait", ADDR_FADE_WAIT_UPDATE, "\xE9\x0B\x28\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_fw_update, (void **)&g_orig_fw_update);
+    install("DeferredTeleportWait", ADDR_DT_WAIT_UPDATE, "\xE9\x9B\x22\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_dt_update, (void **)&g_orig_dt_update);
+    { char pini[8192]; if (read_small_file("CoopNative.ini", pini, sizeof pini) && strstr(pini, "phase_trace=1"))
+    { install("DitherHide", ADDR_DITHER_IMPL, "\x48\x85\xC9\x0F\x84\x61\x01\x00\x00\x48\x89\x74\x24\x10\x57\x48", detour_dither, (void **)&g_orig_dither);
+      install("DitherApply", ADDR_DITHER_APPLY, "\xE9\xCB\x32\x96\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_dapply, (void **)&g_orig_dapply);
+      install("DitherFrameCheck", ADDR_DITHER_CHECK, "\x40\x57\x48\x83\xEC\x20\x80\xB9\x14\x0A\x00\x00\x00\x48\x89\xCF", detour_dcheck, (void **)&g_orig_dcheck); } }
+    { char fini[8192]; if (read_small_file("CoopNative.ini", fini, sizeof fini) && strstr(fini, "story_scene_share=1"))
+    { install("FlowExecute", ADDR_FLOW_EXEC, "\xE9\x3B\x27\x74\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_flow_exec, (void **)&g_orig_flow_exec);
+      install("ModelsReady", ADDR_MODELS_READY, "\x48\x89\x5C\x24\x08\x48\x89\x6C\x24\x10\x48\x89\x74\x24\x18\x57", detour_mready, (void **)&g_orig_mready);
+      install("ReadyFlagSet", ADDR_SET_READY, "\xE9\x4B\x3B\x77\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_setready, (void **)&g_orig_setready);
+      install("ReadyNotify", ADDR_READY_NOTIFY, "\xE9\x3B\x04\x3B\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_rnotify, (void **)&g_orig_rnotify); } }
+    { char rini[8192]; if (read_small_file("CoopNative.ini", rini, sizeof rini) && strstr(rini, "float_rec=1"))
+    { install("BaseZFromMesh", 0x14046E8F0ULL, "\xE9\x7B\xAD\x96\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_bto_mesh, (void **)&g_orig_bto_mesh);
+      install("BaseZVirtual", 0x1404693A0ULL, "\xE9\x2B\x5B\x96\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_bto_virt, (void **)&g_orig_bto_virt); } }
+    install("PolyPrepareWait", ADDR_POLY_WAIT_UPDATE, "\xE9\xCB\x32\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_pw_update, (void **)&g_orig_pw_update);
+    install("MemoryResidueWait", ADDR_MEM_WAIT_UPDATE, "\xE9\x4B\x2F\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_mw_update, (void **)&g_orig_mw_update);
+    install("InterfaceLookup", ADDR_IFACE_LOOKUP, "\xE9\x1B\xD5\x45\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_ifl, (void **)&g_orig_ifl);
+    install("GameModePlayerSpawn", ADDR_GM_PLAYER_SPAWN,
+            "\xE9\x6B\xFC\x57\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_gm_spawn, (void **)&g_orig_gm_spawn);
+    install("AssertFatal", 0x1494F9D20ULL,
+            "\x4C\x89\x4C\x24\x20\x53\x55\x56\x41\x56\xB8\x68\x29\x00\x00\xE8", (void *)detour_assert_fatal, (void **)&g_orig_assert_fatal);
     install("AppearFinish", 0x1405B07B0ULL,
             "\xE9\x1B\x39\xD9\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_appear_finish, (void **)&g_orig_appear_finish);
     install("LoadingInProgressCheck", 0x1407ACD30ULL,
@@ -4440,11 +6183,11 @@ static DWORD WINAPI worker(LPVOID unused) {
             if (m && m != mus_seen && readable(m, 8)) { mus_seen = m; mus_vt = *(uintptr_t *)m; }
             if (m && m == mus_seen && g_memory_at && (!readable(m, 8) || *(uintptr_t *)m != mus_vt)) {
                 g_memory_at = 0; g_museum_actor = 0;
+                if (g_host_pc) mem_solo_end("museum actor gone");
                 if (g_keep_outro && g_group_teleport) {
-                    logf_("memory end (museum actor gone): v5 off; guest follows the host back like a group teleport");
+                    logf_("memory end (museum actor gone): v5 off; guest follows the host back %s", g_guest_restore ? "(guest restore: with the game's move)" : "like a group teleport");
                     relay_append("memend");
-                    write_teleport_marker("start memend");
-                    InterlockedExchange(&g_tp_pending, 1);
+                    if (!g_guest_restore) { write_teleport_marker("start memend"); InterlockedExchange(&g_tp_pending, 1); }
                 }
             }
         }
@@ -4458,7 +6201,7 @@ static DWORD WINAPI worker(LPVOID unused) {
             static ULONGLONG v5_last;
             ULONGLONG now5 = GetTickCount64();
             uintptr_t hpc = g_host_pc, hp = 0;
-            if (g_keep_outro && g_memory_at && now5 - g_memory_at > 2000 && now5 - g_memory_at < 180000 && now5 - v5_last > 2000 && hpc &&
+            if (!g_mem_solo && g_keep_outro && g_memory_at && now5 - g_memory_at > 2000 && now5 - g_memory_at < 180000 && now5 - v5_last > 2000 && hpc &&
                 readable(hpc + 0x388, 8) && (hp = *(uintptr_t *)(hpc + 0x388)) && readable(hp + 0x28, 0x10) && readable(hp + 0xB80, 8) &&
                 *(volatile uint8_t *)(hp + 0x35) == 0 && *(volatile int *)0x14413C408ULL <= 0 && *(volatile int *)0x14413C404ULL <= 3) {
                 v5_last = now5;
@@ -4468,6 +6211,28 @@ static DWORD WINAPI worker(LPVOID unused) {
                 *(volatile int *)0x14413C404ULL = 0; clear_player_lock_flags();
                 *(volatile int *)0x14413C40CULL = 0;
                 *(volatile uint64_t *)0x14413C410ULL = *(volatile uint64_t *)0x144194140ULL;
+            }
+        }
+        guest_restore_watch();
+        {
+            // the player character's vtable (our own pawn when it is a character, not the placeholder 0x142CE5940)
+            uintptr_t mp = g_host_pc ? (readable(g_host_pc + 0x388, 8) ? *(uintptr_t *)(g_host_pc + 0x388) : 0) : read_my_pawn();
+            if (mp && readable(mp, 8)) {
+                uintptr_t vt = *(uintptr_t *)mp;
+                if (vt && vt != 0x142CE5940ULL && vt != g_player_vt) { g_player_vt = vt; logf_("player character vtable 0x%llX", (unsigned long long)vt); }
+            }
+        }
+        // with memory_solo_setup: v5 is off; log (once per memory) if the host's memory character is still unstarted 3 s in
+        {
+            static ULONGLONG v5d_for;
+            uintptr_t hpc = g_host_pc, hp = 0;
+            ULONGLONG nowd = GetTickCount64();
+            if (g_mem_solo && g_memory_at && v5d_for != g_memory_at && nowd - g_memory_at > 3000 && hpc && readable(hpc + 0x388, 8) &&
+                (hp = *(uintptr_t *)(hpc + 0x388)) && readable(hp + 0x28, 0x10) && readable(hp + 0xB80, 8)) {
+                v5d_for = g_memory_at;
+                logf_("memory (solo setup): host memory character 0x%llX 3 s in: tick +0x35 %u b83 %u (count %d, +0xB84 holders %d) %s",
+                      (unsigned long long)hp, *(volatile uint8_t *)(hp + 0x35), *(volatile uint8_t *)(hp + 0xB83), *(volatile int *)0x14413C404ULL,
+                      *(volatile int *)0x14413C40CULL, *(volatile uint8_t *)(hp + 0x35) ? "started" : "STILL UNSTARTED (no v5 reset)");
             }
         }
         // v7 (11-13): the same stuck lock after a Mistle group teleport, from 10 s after the host's arrival (lock_reset_tp=1)
@@ -4497,10 +6262,31 @@ static DWORD WINAPI worker(LPVOID unused) {
         {
             static ULONGLONG v6_last; static int v6_n; static ULONGLONG v6_for;
             ULONGLONG now6 = GetTickCount64();
-            ULONGLONG hb = g_hb_at;
+            // (11-27) also after the story's own trip there ("hbnpc", CoopProbe writes the character list then): 20 seat cameras stayed
+            // in setup on his PC (they finish only with the host's side), the lock stayed "for good" and his new character never started
+            // (11-28 07:37 host crash in the loading thread 10 ms after a v6 reset at its Home Base cutscene end: its new character was in
+            // its normal setup, count 1, not stuck) the "hbnpc" window arms v6 on the guest only (the host keeps g_hb_at, the menu trip),
+            // and the stuck state must hold 5 s in a row before a reset
+            ULONGLONG hbn = g_host_pc ? 0 : g_hb_npc_at;
+            ULONGLONG hb = g_hb_at > hbn ? g_hb_at : hbn;
             if (v6_for != hb) { v6_for = hb; v6_n = 0; }
-            if (hb && now6 - hb > 12000 && now6 - hb < 75000 && now6 - v6_last > 2000 && v6_n < 8 &&
-                *(volatile uint64_t *)0x14413C410ULL == ~0ULL && *(volatile int *)0x14413C404ULL > 0) {
+            static ULONGLONG v6_stuck_since;
+            // (11-28 07:42) the frame block itself flickers (the keep_outro rule sets it to the current frame now and then), which kept
+            // restarting the 5 s; the count of characters in setup with +0xB84 holders does not
+            int v6_stuck = *(volatile int *)0x14413C404ULL > 0 && *(volatile int *)0x14413C40CULL > 0;
+            if (!v6_stuck) v6_stuck_since = 0; else if (!v6_stuck_since) v6_stuck_since = now6;
+            // (11-28 07:51 guest UE4SS crash 0.8 s after his new character came, with CoopProbe searching every character every 2 s for
+            // this list) the list is asked for once, when a reset is due: CoopNative.wantholders, CoopProbe writes it at its next tick
+            static ULONGLONG v6_asked;
+            int v6_due = hb && now6 - hb > 12000 && now6 - hb < 75000 && now6 - v6_last > 2000 && v6_n < 8 && v6_stuck && now6 - v6_stuck_since >= 5000;
+            if (v6_due && (!v6_asked || now6 - v6_asked > 10000)) {
+                v6_asked = now6;
+                char wq[MAX_PATH + 32]; snprintf(wq, sizeof wq, "%sCoopNative.wantholders", g_dir);
+                FILE *wqf = fopen(wq, "w"); if (wqf) { fputs("1", wqf); fclose(wqf); }
+                v6_due = 0;
+            } else if (v6_due && now6 - v6_asked < 1000) v6_due = 0;
+            if (v6_due) {
+                v6_asked = 0;
                 v6_last = now6; v6_n++;
                 logf_("appear lock v6: stuck after the Home Base teleport (count %d, +0xB85 holders %d, +0xB84 holders %d, %d so far) -> lock reset",
                       *(volatile int *)0x14413C404ULL, *(volatile int *)0x14413C408ULL, *(volatile int *)0x14413C40CULL, v6_n);
@@ -4510,7 +6296,7 @@ static DWORD WINAPI worker(LPVOID unused) {
                 *(volatile int *)0x14413C408ULL = 0;
                 *(volatile int *)0x14413C40CULL = 0;
                 *(volatile uint64_t *)0x14413C410ULL = *(volatile uint64_t *)0x144194140ULL;
-            } else if (hb && v6_n > 0 && now6 - hb < 75000 && now6 - v6_last > 2000) {
+            } else if (hb && v6_n > 0 && now6 - hb < 75000 && now6 - v6_last > 2000 && v6_stuck && now6 - v6_stuck_since >= 5000) {
                 // characters that came in after the reset would hang the same way
                 v6_last = now6;
                 int held = clear_holder_flags();
@@ -4572,6 +6358,7 @@ static DWORD WINAPI worker(LPVOID unused) {
             char gm[8] = "";
             int open = read_small_file("CoopNative.guestmem", gm, sizeof gm) && gm[0] == '1';
             if (open && !gv5_open) { gv5_count = 0; logf_("memory (guest): window open, watching our own memory character"); }
+            if (!open && gv5_open) mem_solo_end("the host's memory ended (CoopMemoryEnd)");
             gv5_open = open;
             uintptr_t mp = open ? read_my_pawn() : 0;
             ULONGLONG nowv = GetTickCount64();
@@ -4601,7 +6388,7 @@ static DWORD WINAPI worker(LPVOID unused) {
                                   *(volatile uint8_t *)(op + 0xB83), readable(op + 0xC12, 1) ? *(volatile uint8_t *)(op + 0xC12) : 255,
                                   readable(op + 0x3C8, 1) ? *(volatile uint8_t *)(op + 0x3C8) : 255);
                         if (*(volatile uint8_t *)(op + 0x35) != 0) { other_since[slot] = nowv; continue; }
-                        if (!other_reset[slot] && nowv - other_since[slot] > 2000 && *(volatile int *)0x14413C408ULL <= 0) {
+                        if (!g_mem_solo && !other_reset[slot] && nowv - other_since[slot] > 2000 && *(volatile int *)0x14413C408ULL <= 0) {
                             other_reset[slot] = 1;
                             logf_("appear lock v5 (guest): other player character 0x%llX unstarted (b83 %u, count %d) -> lock reset",
                                   (unsigned long long)op, *(volatile uint8_t *)(op + 0xB83), *(volatile int *)0x14413C404ULL);
@@ -4623,7 +6410,7 @@ static DWORD WINAPI worker(LPVOID unused) {
                           *(volatile uint64_t *)0x14413C410ULL == ~0ULL ? "forever" : "no");
                 }
                 if (t35 != 0) gv5_since = nowv;
-                else if (nowv - gv5_since > 2000 && gv5_count < 3 && *(volatile int *)0x14413C408ULL <= 0) {
+                else if (!g_mem_solo && nowv - gv5_since > 2000 && gv5_count < 3 && *(volatile int *)0x14413C408ULL <= 0) {
                     gv5_count++; gv5_since = nowv;
                     logf_("appear lock v5 (guest): our memory character 0x%llX unstarted (b83 %u, count %d) -> lock reset (%d)", (unsigned long long)mp,
                           b83, *(volatile int *)0x14413C404ULL, gv5_count);
@@ -4649,8 +6436,11 @@ static DWORD WINAPI worker(LPVOID unused) {
         // session 10: after any boss kill (solo too), for a solo baseline of the memory
         // (the late hooks also find the museum actor and the memory end: always installed; only the IsPlayerPlayable logger is diag)
         // item 10 (2026-10-30): a vestige restoration plays a memory without a boss kill: also install them at a memory start
-        if ((g_bosskill_at || g_memory_at || g_restore_seen_at) && !g_late_installed && InterlockedExchange(&g_late_installed, 1) == 0) {
-            logf_("late scenario trace: installing %d hooks (%s)", LATE_N, g_bosskill_at ? "after the boss kill" : g_memory_at ? "memory start" : "restoration screen");
+        // 11-26: also at a guest's first talk with an NPC (the talk override answered): the Louis follower offer left his screen black,
+        // and these show what his scenario waits for
+        if ((g_bosskill_at || g_memory_at || g_restore_seen_at || restui_fresh() || g_vest_menu_at || g_talk_answers > 0) && !g_late_installed && InterlockedExchange(&g_late_installed, 1) == 0) {
+            logf_("late scenario trace: installing %d hooks (%s)", LATE_N, g_bosskill_at ? "after the boss kill" : g_memory_at ? "memory start" :
+                  (g_talk_answers > 0 && !g_vest_menu_at && !g_restore_seen_at) ? "a talk with an NPC" : "restoration chosen in a talk menu");
             for (int i = 0; i < LATE_N; i++) install(g_late_name[i], g_late_addr[i], g_late_expect[i], g_late_det[i], (void **)&g_late_orig[i]);
             if (g_diag_hooks) install("MuseumUtilityActor:IsPlayerPlayable", ADDR_EXEC_PLAYER_PLAYABLE,
                     "\xE9\x1B\xA1\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_playable, (void **)&g_orig_playable);
@@ -4809,6 +6599,125 @@ static void cl_collect_previous(void) {
              newest[0] ? ", with crash report " : "", newest);
 }
 
+// Player settings (2026-11-25; owner: "can you start working on the framework for coop via the .ini file?", chose "a player settings
+// file"). <Win64>\seamless_coop_settings.ini is the one file players edit. At every start, from DllMain, before anything reads its
+// switches, its on/off choices are written into the files the parts of the mod read: plugins\CoopNative.ini (this DLL and CoopProbe),
+// ue4ss\Mods\CoopSeamless\config.txt and ue4ss\Mods\CoopProgress\config.txt. Only the lines a setting owns are changed (each one is
+// logged); every other line stays as it is. cooperative_password and the [Difficulty] values are read by the Lua mods from the
+// settings file itself. Without the settings file nothing is changed.
+static char *st_trim(char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    char *e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) *--e = 0;
+    return s;
+}
+static int st_onoff(const char *v) {   // 1 on, 0 off, -1 not understood
+    if (!_stricmp(v, "on") || !_stricmp(v, "1") || !_stricmp(v, "yes") || !_stricmp(v, "true")) return 1;
+    if (!_stricmp(v, "off") || !_stricmp(v, "0") || !_stricmp(v, "no") || !_stricmp(v, "false")) return 0;
+    return -1;
+}
+static char g_st_buf[65536], g_st_out[65536 + 512];
+// sets "key=value" in a key=value file (replaces the line that starts with "key=", or appends it); 1 = changed
+static int st_set(const char *path, const char *shortname, const char *key, const char *value, const char *setting) {
+    FILE *f = _fsopen(path, "rb", _SH_DENYNO);
+    if (!f) { logf_("settings: %s not found, %s for %s not written", shortname, key, setting); return 0; }
+    size_t n = fread(g_st_buf, 1, sizeof g_st_buf - 1, f);
+    fclose(f);
+    g_st_buf[n] = 0;
+    const char *nl = strstr(g_st_buf, "\r\n") ? "\r\n" : "\n";
+    size_t klen = strlen(key);
+    char *hit = NULL;
+    for (char *p = g_st_buf; p && *p; ) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') { hit = p; break; }
+        char *e = strchr(p, '\n');
+        p = e ? e + 1 : NULL;
+    }
+    if (hit) {
+        char *v = hit + klen + 1, *le = v;
+        while (*le && *le != '\r' && *le != '\n') le++;
+        if ((size_t)(le - v) == strlen(value) && strncmp(v, value, (size_t)(le - v)) == 0) return 0;   // already so
+        snprintf(g_st_out, sizeof g_st_out, "%.*s%s=%s%s", (int)(hit - g_st_buf), g_st_buf, key, value, le);
+    } else {
+        snprintf(g_st_out, sizeof g_st_out, "%s%s%s=%s%s", g_st_buf, (n > 0 && g_st_buf[n - 1] != '\n') ? nl : "", key, value, nl);
+    }
+    char tmp[MAX_PATH + 8];
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    FILE *w = fopen(tmp, "wb");
+    if (!w) { logf_("settings: could not write %s", shortname); return 0; }
+    fwrite(g_st_out, 1, strlen(g_st_out), w);
+    fclose(w);
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) { DeleteFileA(tmp); logf_("settings: could not replace %s (error %lu)", shortname, GetLastError()); return 0; }
+    logf_("settings: %s -> %s %s=%s", setting, shortname, key, value);
+    return 1;
+}
+static void settings_apply(void) {
+    char win64[MAX_PATH];
+    snprintf(win64, sizeof win64, "%s", g_dir);   // ...\Win64\plugins\ -> ...\Win64\ .
+    size_t len = strlen(win64);
+    if (len && win64[len - 1] == '\\') win64[--len] = 0;
+    char *bs = strrchr(win64, '\\');
+    if (!bs) return;
+    bs[1] = 0;
+    char sp[MAX_PATH], ini[MAX_PATH], sl[MAX_PATH], pr[MAX_PATH];
+    snprintf(sp, sizeof sp, "%sseamless_coop_settings.ini", win64);
+    snprintf(ini, sizeof ini, "%sCoopNative.ini", g_dir);
+    snprintf(sl, sizeof sl, "%sue4ss\\Mods\\CoopSeamless\\config.txt", win64);
+    snprintf(pr, sizeof pr, "%sue4ss\\Mods\\CoopProgress\\config.txt", win64);
+    FILE *f = _fsopen(sp, "r", _SH_DENYNO);
+    if (!f) { logf_("settings: no seamless_coop_settings.ini in the Win64 folder -> the internal switches are used as they are"); return; }
+    char line[600], section[64] = "";
+    int changed = 0, read = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *s = st_trim(line);
+        if (!*s || *s == ';' || *s == '#') continue;
+        if (*s == '[') { char *e = strchr(s, ']'); if (e) *e = 0; snprintf(section, sizeof section, "%s", s + 1); continue; }
+        char *eq = strchr(s, '=');
+        if (!eq) { logf_("settings: line not understood (no '='): [%s] %.60s", section, s); continue; }
+        *eq = 0;
+        char *key = st_trim(s), *val = st_trim(eq + 1);
+        int b = st_onoff(val);
+        read++;
+        #define ST_NEED_ONOFF() if (b < 0) { logf_("settings: %s = '%s' is not on/off -> left as it is", key, val); continue; }
+        if (!_stricmp(key, "teleport_vote")) {
+            ST_NEED_ONOFF();
+            changed += st_set(ini, "CoopNative.ini", "teleport_vote", b ? "1" : "0", key);
+            changed += st_set(ini, "CoopNative.ini", "vote_home_base", b ? "1" : "0", key);
+        } else if (!_stricmp(key, "memory_vote")) {
+            ST_NEED_ONOFF();
+            changed += st_set(ini, "CoopNative.ini", "memory_vote", b ? "1" : "0", key);
+        } else if (!_stricmp(key, "partner_vote")) {
+            ST_NEED_ONOFF();
+            changed += st_set(ini, "CoopNative.ini", "partner_vote", b ? "1" : "0", key);
+        } else if (!_stricmp(key, "shared_boss_rewards")) {
+            ST_NEED_ONOFF();
+            changed += st_set(pr, "CoopProgress config.txt", "guest_rewards", b ? "1" : "0", key);
+        } else if (!_stricmp(key, "guest_story_progress")) {
+            ST_NEED_ONOFF();
+            changed += st_set(pr, "CoopProgress config.txt", "guest_progress", b ? "1" : "0", key);
+            changed += st_set(pr, "CoopProgress config.txt", "host_publish", b ? "1" : "0", key);
+        } else if (!_stricmp(key, "remember_session")) {
+            ST_NEED_ONOFF();
+            changed += st_set(sl, "CoopSeamless config.txt", "remember", b ? "1" : "0", key);
+        } else if (!_stricmp(key, "auto_host") || !_stricmp(key, "auto_join")) {
+            const char *v = !_stricmp(val, "auto") ? "auto" : !_stricmp(val, "always") ? "always" : !_stricmp(val, "off") ? "off" : NULL;
+            if (!v) { logf_("settings: %s = '%s' is not auto/always/off -> left as it is", key, val); continue; }
+            changed += st_set(sl, "CoopSeamless config.txt", !_stricmp(key, "auto_host") ? "host" : "guest", v, key);
+        } else if (!_stricmp(key, "cooperative_password")) {
+            logf_("settings: cooperative_password %s (CoopSeamless sets it as the game's matchmaking password)", *val ? "given" : "empty: the game's own setting stays");
+        } else if (!_stricmp(key, "enemy_health_per_player") || !_stricmp(key, "enemy_damage_per_player") ||
+                   !_stricmp(key, "boss_health_per_player") || !_stricmp(key, "boss_damage_per_player")) {
+            char *end; long pct = strtol(val, &end, 10);
+            if (end == val || *st_trim(end) || pct < 0 || pct > 1000) logf_("settings: %s = '%s' is not a percentage from 0 to 1000 -> 0 is used", key, val);
+            else logf_("settings: %s = %ld %% (the host's CoopProbe applies it)", key, pct);
+        } else {
+            logf_("settings: unknown setting '%s' in [%s] -> ignored", key, section);
+        }
+        #undef ST_NEED_ONOFF
+    }
+    fclose(f);
+    logf_("settings: seamless_coop_settings.ini read (%d settings, %d internal line(s) changed)", read, changed);
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
@@ -4820,6 +6729,13 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         char path[MAX_PATH];
         snprintf(path, sizeof path, "%sCoopNative.log", g_dir);
         g_log = _fsopen(path, "w", _SH_DENYWR);
+        if (!g_log) {
+            // (11-28 07:53) a crashed copy still held the file when the guest restarted: the whole session ran without a log.
+            // The alternate name keeps the session's lines.
+            snprintf(path, sizeof path, "%sCoopNative.log.1", g_dir);
+            g_log = _fsopen(path, "w", _SH_DENYWR);
+            if (g_log) logf_("CoopNative.log was held by another process -> this session logs to CoopNative.log.1");
+        }
         logf_("CoopNative loaded (probes: GetRescueSignalState, SessionStateHandler; EndCooperativeMode veto and Mistle rest are off unless enabled)");
         {   // the kit number in every log (2026-11-04: nothing showed which kit the guest really ran)
             char kp[MAX_PATH + 32], kv[80] = "none";
@@ -4831,6 +6747,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
             snprintf(kp, sizeof kp, "%sCoopNative.ticked", g_dir);
             DeleteFileA(kp);   // a leftover from the last run must not release the mods early
         }
+        settings_apply();   // the player settings file, before the worker or any mod reads a switch
         HANDLE h = CreateThread(NULL, 0, worker, NULL, 0, NULL);
         if (h) CloseHandle(h);
     }

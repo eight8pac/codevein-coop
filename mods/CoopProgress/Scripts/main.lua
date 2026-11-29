@@ -6,7 +6,7 @@
 --   guest_progress=1  move the guest's main story position up to the boss's defeat symbol, never down; also up to the
 --                     host's position when the host publishes it
 --   host_publish=1    (host) send the host's story position to the guests through the game's co-op symbol sync
--- Both copy every .sav under %LOCALAPPDATA%\CodeVein\Saved\SaveGames to backups\<time>\ before their first write of a
+-- Both copy every .sav in the game's Saved\SaveGames folder to backups\<time>\ before their first write of a
 -- game run, and write nothing if that copy fails. solo_as_guest=1 runs the guest side in solo play, for tests only.
 -- Output: the UE4SS log, plus one line per event in journal.txt next to config.txt.
 -- config.txt (read at load): enabled=1 journal=1 guest_rewards=0 guest_progress=0 host_publish=0 solo_as_guest=0
@@ -190,10 +190,42 @@ end
 -- Save backup, once per game run, before the first write. Copies every .sav under SaveGames (byte for byte, with io)
 -- to backups\<time>\ in the mod folder. Any failure means no backup, and then nothing is written.
 local backupDone = nil
+-- (11-27) CoopNative makes this backup at game start without console windows (the dir / mkdir below each flashed one) and leaves
+-- plugins\CoopNative.savebackup = "ok <files> <unix time> <dest>". It counts only when written during this game run (os.clock is
+-- the time since the game started); otherwise the old way below runs.
+local function nativeBackup()
+    local w64 = MOD_DIR:match("^(.*)[/\\]ue4ss[/\\]Mods[/\\]")
+    local f = w64 and io.open(w64 .. "\\plugins\\CoopNative.savebackup", "r")
+    if not f then return false end
+    local l = f:read("*l") or ""; f:close()
+    local n, at, dest = l:match("^ok (%d+) (%d+) (.+)$")
+    if not n or tonumber(at) < os.time() - os.clock() - 10 then return false end
+    journal("BACKUP", n .. " save files -> " .. dest .. " (CoopNative, at game start)")
+    return true
+end
+-- (11-29) the fallback asks the game for its Saved folder (KismetSystemLibrary:GetProjectSavedDirectory) instead of building the
+-- path itself; a relative answer is taken from the game's Win64 folder. No .sav there = no backup = nothing written, as before.
+local function gameSaveGamesDir()
+    local k = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+    if not valid(k) then return nil end
+    local r = try(function() return k:GetProjectSavedDirectory() end)
+    local d = type(r) == "string" and r or (r and try(function() return r:ToString() end)) or nil
+    if not d or d == "" then return nil end
+    d = d:gsub("/", "\\")
+    if not d:match("^%a:\\") and not d:match("^\\\\") then
+        local w64 = MOD_DIR:match("^(.*)[/\\]ue4ss[/\\]Mods[/\\]")
+        if not w64 then return nil end
+        d = w64 .. "\\" .. d
+    end
+    if d:sub(-1) ~= "\\" then d = d .. "\\" end
+    return d .. "SaveGames"
+end
 local function ensureBackup()
     if backupDone ~= nil then return backupDone end
+    if nativeBackup() then backupDone = true; return true end
     backupDone = false
-    local root = (os.getenv("LOCALAPPDATA") or "") .. "\\CodeVein\\Saved\\SaveGames"
+    local root = gameSaveGamesDir()
+    if not root then journal("BACKUP", "FAILED, nothing will be written: the game did not name its Saved folder"); return false end
     local dest = MOD_DIR .. "\\backups\\" .. os.date("%Y%m%d-%H%M%S")
     local ok, err = pcall(function()
         local list = assert(io.popen('dir /b /s "' .. root .. '\\*.sav"'))
@@ -343,6 +375,17 @@ local function reloadWorldProgress()
     if not reloadAt or os.time() < reloadAt then return end
     reloadAt = nil
     if iniHas("progress_reload=0") then journal("GUEST", "world progress reload skipped (progress_reload=0)"); return end
+    -- (11-29 15:20, codevein-coop hb8) at Home Base the reload rebuilt the guest's NPC layout with the host's newest story state in the
+    -- middle of the visit (5 times; after e02300 the later layout: other NPCs, Louis and Yakumo moved, 18 -> 11 seats open), while the
+    -- host's Home Base keeps the layout it loaded with, as in single player. hb_keep_layout=1: no reload at Home Base; the next load
+    -- of a level reads the flags anyway.
+    if iniHas("hb_keep_layout=1") then
+        local fm = FindFirstOf("AppFieldManager")
+        if valid(fm) and try(function() return fm:IsInHideout(fm) end) == true then
+            journal("GUEST", "world progress reload skipped at Home Base (hb_keep_layout=1: it keeps the layout it loaded with, like the host's)")
+            return
+        end
+    end
     local loaders = FindAllOf("ScenarioProgressLoader") or {}
     local done = 0
     for _, l in ipairs(loaders) do
@@ -667,9 +710,35 @@ local function coopEngineReady()
     if f then f:close(); coopReady = true elseif os.time() - coopReadyStart > 120 then coopReady = true end
     return coopReady
 end
-LoopAsync(DIFF_S * 1000, function()
-    if not coopEngineReady() then return false end
-    ExecuteInGameThread(function()
+-- (11-29 20:55) UE4SS v3.0.1-1181 runs a LoopAsync callback on its own thread WITHOUT its Lua lock (LuaMod::process_delayed_actions:
+-- the lock only guards the queue, then async_lua()->call_function), in a lua_newthread of the same Lua state the game-thread hooks use
+-- (lua_unreal_script_function_hook_pre takes no lock either): two OS threads in one Lua state, same heap and GC. Guest crashes with the
+-- matching UE4SS.pdb: 20:06 +0xC77370 getgeneric <- luaH_next <- luaL_traceback on a table node holding our string "grDone"; 20:41
+-- +0xC692ED lua_getiuservalue <- FString:ToString in our ClientMessage hook; the 11-07 piano crash came with a 50 ms LoopAsync too.
+-- lua_game_thread_loop=1 (CoopNative.ini): the loop runs on the game thread only (LoopInGameThreadWithDelay, re-armed by UE4SS);
+-- no Lua runs on the async thread at all. Without it: the old LoopAsync + ExecuteInGameThread.
+function coopLoopGT(ms, body)
+    local f = io.open(PLUGINS .. "CoopNative.ini", "r")
+    local s = f and f:read("*a") or ""
+    if f then f:close() end
+    if s:find("lua_game_thread_loop=1", 1, true) and LoopInGameThreadWithDelay then
+        local errs = 0
+        LoopInGameThreadWithDelay(ms, function()
+            if not coopEngineReady() then return end
+            local ok, e = pcall(body)
+            if not ok then errs = errs + 1; if errs <= 5 then print("[coop loop] error: " .. tostring(e):sub(1, 200) .. "\n") end end
+        end)
+        print("[coop loop] " .. ms .. " ms loop on the game thread (lua_game_thread_loop=1)\n")
+        return true
+    end
+    LoopAsync(ms, function()
+        if not coopEngineReady() then return false end
+        ExecuteInGameThread(body)
+        return false
+    end)
+    return false
+end
+coopLoopGT(DIFF_S * 1000, function()
         if backupDone == nil and isGuestSide() and (cfg.guest_progress == "1" or cfg.guest_rewards == "1") and localPawn() then
             local t0 = os.clock()
             pcall(ensureBackup)
@@ -688,8 +757,6 @@ LoopAsync(DIFF_S * 1000, function()
             ok, err = pcall(publishPosition)
             if not ok then log("publish error: " .. tostring(err):sub(1, 120)) end
         end
-    end)
-    return false
 end)
 
 log("loaded from " .. MOD_DIR .. " | hooks: " .. table.concat(hooked, ", "))

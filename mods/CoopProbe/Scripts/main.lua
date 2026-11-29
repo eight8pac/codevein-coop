@@ -10,6 +10,20 @@ local function stamp()
 end
 local function log(s) print(TAG .. stamp() .. " " .. tostring(s) .. "\n") end
 local function try(f) local ok, v = pcall(f); if ok then return v end return nil end
+-- (11-29 10:55, owner: "go ahead and build it") stability pass. Every object search walks the game's object list, and during loads
+-- (join, memory start, the end of the blood code scene, the Home Base load) that list changes all the time; the guest's UE4SS crashes
+-- of the day came at exactly those moments (UE4SS.dll+0xC78649 / +0x2AE933 inside its object search). The game state was looked up in
+-- 71 places, often several times per tick: one lookup per second now, shared (a gone object is looked up again at once).
+appGSObj, appGSAt = nil, -100   -- (globals: the main chunk is at its 200-local limit)
+function appGS()
+    local now = os.clock()
+    if appGSObj and now - appGSAt < 1 then
+        local ok, v = pcall(function() return appGSObj:IsValid() end)
+        if ok and v then return appGSObj end
+    end
+    appGSObj, appGSAt = FindFirstOf("BP_AppGameState_C"), now
+    return appGSObj
+end
 
 -- Hands off while loading (2026-11-21; NOTES "11-21 crash review"). During every load, rest reset, join and teleport the game builds the
 -- new objects (enemies above all) on its loading thread, and FindAllOf / FindFirstOf already return them while they are half built.
@@ -85,7 +99,7 @@ local function name(o) return try(function() return o:GetFName():ToString() end)
 
 local function stateLine()
     local sm = FindFirstOf("AppSessionManager")
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not (valid(sm) and valid(gs)) then return "no world" end
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local players = {}
@@ -267,7 +281,7 @@ local function spectateWindow()
     -- 2026-11-02: after the memory his BossAreaState still said "fight running" (his story flags) and leftover memory characters
     -- counted as dead -> the spectate window opened: camera on the host, death filter and crisis music in the final cutscene
     if os.clock() < postBossUntil then return false end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) then return false end
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     if try(function() return gs.BossAreaState end) ~= 2 then return try(function() return fieldWindow(gs, helper) end) or false end
@@ -400,7 +414,8 @@ local function unlockInput()
         return
     end
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
-    if unlockedPawn ~= name(mine) then pcall(function() pc:SetViewTargetWithBlend(mine, 0.3, 0, 0, false) end) end
+    -- (11-28 22:38) not while our memory intro plays: its camera has the view (the unlock pulled it to our character for a moment)
+    if unlockedPawn ~= name(mine) and not giIntro then pcall(function() pc:SetViewTargetWithBlend(mine, 0.3, 0, 0, false) end) end
     local a = pcall(function() pc:ClearAllTemporaryInputMask() end)
     local b = pcall(function() pc:ResetIgnoreInputFlags() end)
     local c = pcall(function() helper:EnableInputByPlayerController(mine) end)
@@ -422,7 +437,12 @@ local function unlockInput()
         -- RequestUnfade (a virtual call on component + 0x120): have CoopNative make that call on the game thread.
         local fade = FindFirstOf("BP_FadeUIComponent_C")
         local addr = valid(fade) and try(function() return fade:GetAddress() end)
-        if addr and not iniHas("keep_dying=1") then   -- with keep_dying no death fade ever starts: nothing to end
+        -- (11-29 09:18) not during a memory start (our memory gate, kind 2, or our intro): this unfade also took down the memory's
+        -- loading screen on the guest 1 s before the host's lifted, and he saw the world being built
+        local ast, akind = arrRead()
+        local memHeld = giIntro ~= nil or (ast ~= 0 and akind == 2)
+        if memHeld then e = "memory start: no unfade" end
+        if addr and not iniHas("keep_dying=1") and not memHeld then   -- with keep_dying no death fade ever starts: nothing to end
             local c = io.open(WIN64 .. "\\plugins\\CoopNative.cmd", "a")
             if c then c:write(string.format("unfade %X%s\n", addr, iniHas("respawn_fade=1") and " 1.2" or "")); c:close(); e = string.format("unfade sent for 0x%X", addr) end
         else
@@ -443,7 +463,7 @@ local function spectateCam(window)
     end
     -- 2026-11-06 (owner): spectating only in boss fights. In the field a dead player gets the normal death screen and respawns: the host
     -- by the game, a guest at the last Mistle either of them used (groupRespawn). Afterwards his death fade and input lock are lifted.
-    local gsw = FindFirstOf("BP_AppGameState_C")
+    local gsw = appGS()
     if window and try(function() return gsw.BossAreaState end) ~= 2 then
         if try(function() return gsw.Role end) ~= 3 then fieldDied = true end   -- only the guest needs the fade and input lifted
         return
@@ -469,13 +489,13 @@ local function spectateCam(window)
             log("spectate: camera back to " .. name(mine))
         end
         if next(hidden) and respawned and camTarget then
-            keepHiddenWorld = name(FindFirstOf("BP_AppGameState_C"))
+            keepHiddenWorld = name(appGS())
             unlockUntil, unlockedPawn = os.clock() + 15, nil
             log("spectate: respawned, death overlays stay hidden until the next map; unlocking input")
         elseif next(hidden) and not keepHiddenWorld then
             restoreOverlays()
         end
-        if keepHiddenWorld and name(FindFirstOf("BP_AppGameState_C")) ~= keepHiddenWorld then
+        if keepHiddenWorld and name(appGS()) ~= keepHiddenWorld then
             restoreOverlays(); keepHiddenWorld = nil
         end
         if bgmSaved then restoreDeathEffects() end
@@ -524,7 +544,7 @@ local lastReset, groupRestErr
 -- true once per host rest: the EnemyLevelResetByCheckPoint channel just closed (host only, not in boss fights)
 local function restEdge()
     local sm = FindFirstOf("AppSessionManager")
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not (valid(sm) and valid(gs)) then return false end
     if try(function() return gs.Role end) ~= 3 then return false end           -- host (authority) only
     local open = try(function() return sm:ExpectsBeOpenRaw(ENEMYRESET) end)
@@ -592,7 +612,7 @@ function bossKillRevive()
     bossReviveDue = false
     if os.clock() < bossReviveDoneUntil then return end   -- the rewards hook arms it a second time for the same kill
     bossReviveDoneUntil = os.clock() + 15
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local alive
@@ -647,7 +667,7 @@ bossMark, bossMarkAt = nil, -1000
 function bossDeadMark()
     if os.clock() - bossMarkAt < 1 then return end
     bossMarkAt = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     local now
     if try(function() return gs.BossAreaState end) == 2 then
@@ -692,7 +712,7 @@ local function respawnGuest(helper, deadPawn, hostPawn, withAppear, atMistle)
 end
 local function groupRespawn(rested)
     if not iniHas("group_respawn=1") then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     if try(function() return gs.BossAreaState end) == 2 then downed = {}; return end
     local pc = localPC()
@@ -718,7 +738,19 @@ local function groupRespawn(rested)
                 downed[n] = d
                 log("group respawn: " .. n .. " died in the field -> respawns " .. (lastMistle and "at the last Mistle" or "next to the host (no Mistle used yet)") .. " after " .. RESPAWN_DELAY .. " s")
             end
-            if os.clock() - d.at >= RESPAWN_DELAY and not d.done then d.done = true; respawnGuest(helper, p, hostPawn, true, lastMistle) end   -- one try per death
+            -- (11-27) chain_follow: not while we have no control (he was put next to our hidden cutscene character at a spot without
+            -- floor and died again); the last Mistle only when it is near us (the story may have taken us elsewhere)
+            local cfWait = iniHas("chain_follow=1") and (not hostInControl(1.0) or gtPending == true)
+            if cfWait and not d.waitLogged then d.waitLogged = true; log("group respawn: " .. n .. " waits until we have control of our character") end
+            if os.clock() - d.at >= RESPAWN_DELAY and not d.done and not cfWait then
+                d.done = true
+                local m = lastMistle
+                if m and iniHas("chain_follow=1") then
+                    local hl = try(function() return hostPawn:K2_GetActorLocation() end)
+                    if not hl or ((hl.X - m.X) ^ 2 + (hl.Y - m.Y) ^ 2 + (hl.Z - m.Z) ^ 2) > 20000 * 20000 then m = nil end
+                end
+                respawnGuest(helper, p, hostPawn, true, m)
+            end   -- one try per death
         end
     end
     for n in pairs(downed) do if not seen[n] then downed[n] = nil end end
@@ -863,7 +895,12 @@ pcall(function()
             log("teleport vote: over, " .. (ok and "everyone agreed" or "cancelled"))
             voteCloseDialog()
             local reason = text:match("^CoopVoteEnd:0,(.+)$")
-            if not ok and memHeld then memSkipHeld("vote cancelled"); votePopup("Memory cancelled" .. (reason and (": " .. reason) or ""))
+            if rvMine then
+                local a = rvMine.addr
+                rvMine = nil
+                pcall(rvDecide, a, ok, reason)
+                reason = nil
+            elseif not ok and memHeld then memSkipHeld("vote cancelled"); votePopup("Memory cancelled" .. (reason and (": " .. reason) or ""))
             elseif not ok and voteMineAt and os.clock() - voteMineAt < 40 then voteLiftOwnFade(); votePopup("Teleport cancelled" .. (reason and (": " .. reason) or "")) end
             voteMineAt = nil
         elseif text and text:find("^CoopItemGate:") then
@@ -885,7 +922,7 @@ pcall(function()
                 if gwWant[wn] ~= (wv == "1") then log("fog: the host's game wall " .. wn .. " is " .. (wv == "1" and "on" or "off")) end
                 gwWant[wn] = (wv == "1")
             end
-        elseif text and text:find("^CoopCmd:") then
+        elseif text and text:find("^CoopCmd:") and iniHas("test_commands=1") then
             local cmd = text:sub(9)
             local native = cmd:match("^native (.+)$")
             local fc = io.open(WIN64 .. "\\plugins\\" .. (native and "CoopNative.cmd" or "CoopProbe.cmd"), "a")
@@ -1223,7 +1260,7 @@ function hbWatch()
         end
         -- 11-06: his ground streams away with the host's departure; twice he was already falling when the host moved him, and then the move
         -- did not stop him (the 08:49 run just won that race). So he is held in the air from the very start.
-        local gss = FindFirstOf("BP_AppGameState_C")
+        local gss = appGS()
         if f and valid(gss) and try(function() return gss.Role end) == 3 then
             hbHostHold, hbRelease = true, nil
             hbHoldFrom = os.clock() + 1.2
@@ -1418,14 +1455,14 @@ function hbWatch()
         hbRescueUntil = now + 20
         if hbEntryFade then hbEntryOffAt = now + 3 end   -- everything shown, a floor under us: the screen stays black 3 s more for the rest to come
         do
-            local gsr = FindFirstOf("BP_AppGameState_C")
+            local gsr = appGS()
             if hbLeave and valid(gsr) and try(function() return gsr.Role end) ~= 3 then
                 fsToHost(13, 0)
                 log("hb: told the host our floor is there")
             end
         end
         log("hb: the geometry is there after " .. string.format("%.1f", now - hbAt) .. " s -> walking, the guests can follow")
-        local gsb = FindFirstOf("BP_AppGameState_C")
+        local gsb = appGS()
         if not hbLeave and iniHas("hb_base_mode=1") and valid(mine) and valid(gsb) and try(function() return gsb.Role end) ~= 3 then
             local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
             local ok, e = pcall(function() hlp:SetRestrictedActionInBaseInfo(mine, hbBaseInfo()) end)
@@ -1483,7 +1520,7 @@ local tpTouchAt = -1000
 local function sendTpInfo()
     if os.clock() - tpInfoAt < 2 then return end
     tpInfoAt = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     -- 2026-10-31: a guest must not have a tpinfo (an old one made his CoopNative act as host)
     if valid(gs) and try(function() return gs.Role end) ~= 3 then
         os.remove(WIN64 .. "\\plugins\\CoopNative.tpinfo"); lastTpInfo = nil
@@ -1522,7 +1559,7 @@ local function sendTpInfo()
     for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
         if valid(c) and not try(function() return c:IsLocalController() end) then
             local a = try(function() return c:GetAddress() end)
-            if a then lines[#lines + 1] = string.format("guest %X", a) end
+            if a then lines[#lines + 1] = string.format("guest %X", a); lines[#lines + 1] = string.format("gpc %X", a) end
             local p = try(function() return c.Pawn end)
             local pa = valid(p) and try(function() return p:GetAddress() end)
             if pa then lines[#lines + 1] = string.format("guest %X", pa); lines[#lines + 1] = string.format("gpawn %X", pa) end
@@ -1738,14 +1775,14 @@ end
 function voteSendAll(msg)
     for _, c in ipairs(voteGuests()) do pcall(function() c:ClientMessage(msg, FName("None"), 0) end) end
 end
-function votePopup(msg)
+function votePopup(msg, secs)
     local fc = FindFirstOf("BP_FieldIndicatorUIComponent_C")
     local uih = StaticFindObject("/Script/Extensions.Default__UIHelper")
     local wc = localPC()
     local ok, e = false, "no UIHelper / world context"
-    if valid(uih) and valid(wc) then ok, e = pcall(function() uih:ShowPopupMessage(wc, FText(msg), 4.0, true) end) end
+    if valid(uih) and valid(wc) then ok, e = pcall(function() uih:ShowPopupMessage(wc, FText(msg), secs or 4.0, true) end) end
     if not ok and valid(fc) then
-        local ok2, e2 = pcall(function() fc:ShowPopupMessage(FText(msg), 4.0, true) end)
+        local ok2, e2 = pcall(function() fc:ShowPopupMessage(FText(msg), secs or 4.0, true) end)
         if ok2 then ok = true else e = tostring(e) .. " / " .. tostring(e2) end
     end
     log("teleport vote: popup '" .. msg .. "' " .. tostring(ok) .. (ok and "" or (" (" .. tostring(e):sub(1, 120) .. ")")))
@@ -1992,33 +2029,38 @@ end
 function votePass()
     local v = voteState
     v.passAt = os.clock()
-    if not v.mem and not v.vmem then
+    if not v.mem and not v.vmem and not v.rvote and not v.pvote then
         local c = io.open(WIN64 .. "\\plugins\\CoopNative.cmd", "a")
         if c then c:write("votepass\n"); c:close() end
     end
     if v.vmem then vmemRelease("everyone agreed") end
+    if v.pvote then pcall(pvApply, v.ptype, v.pstory) end
     voteSendAll("CoopVoteEnd:1")
-    log((v.mem or v.vmem) and "memory vote: everyone agreed -> the memory starts in a moment" or "teleport vote: everyone agreed -> teleport in a moment")
+    if v.rvote and not v.fromGuest and rvMine then local a = rvMine.addr; rvMine = nil; rvDecide(a, true) end
+    log(v.pvote and "partner vote: everyone agreed" or (v.mem or v.vmem or v.rvote) and "memory vote: everyone agreed -> the memory starts in a moment" or "teleport vote: everyone agreed -> teleport in a moment")
 end
 function voteEnd(why, selfDeclined)
     local v = voteState
     local reason = why
     if selfDeclined then reason = (votePlayerName(localPC()) or "The host") .. " declined" end
     voteSendAll("CoopVoteEnd:0," .. reason)
-    local what = (v and v.mem) and "Memory cancelled" or (v and v.vmem) and "Memory skipped" or "Teleport cancelled"
-    if not selfDeclined then votePopup(what .. ": " .. why) end
-    log(((v and (v.mem or v.vmem)) and "memory vote" or "teleport vote") .. ": cancelled (" .. why .. ")")
-    if v and v.vmem then
+    local what = (v and v.pvote) and "Partner change cancelled" or (v and v.mem) and "Memory cancelled" or (v and v.vmem) and "Memory skipped" or (v and v.rvote) and "Restoration cancelled" or "Teleport cancelled"
+    if not selfDeclined and not (v and v.rvote and not v.fromGuest) then votePopup(what .. ": " .. why) end
+    log(((v and v.pvote) and "partner vote" or (v and (v.mem or v.vmem or v.rvote)) and "memory vote" or "teleport vote") .. ": cancelled (" .. why .. ")")
+    if v and v.rvote then
+        if not v.fromGuest and rvMine then local a = rvMine.addr; rvMine = nil; rvDecide(a, false, why) end
+    elseif v and v.vmem then
         vmemRelease("vote: " .. why)
         if vmem and why ~= "not a memory" then vmem.skipAt = os.clock() + 8 end
     elseif v and v.mem then memSkipHeld("vote cancelled: " .. why)
+    elseif v and v.pvote then -- nothing was changed: the partner stays
     elseif v and not v.fromGuest then voteLiftOwnFade() end
     voteCloseDialog()
     voteState = nil
 end
 function voteTick()
     if not iniHas("teleport_vote=1") then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local host = valid(gs) and try(function() return gs.Role end) == 3
     local f = io.open(WIN64 .. "\\plugins\\CoopNative.votereq", "r")
     if f then
@@ -2041,7 +2083,7 @@ function voteTick()
     pcall(voteDialogTick, host)
     local v = voteState
     if host and v then
-        if v.passAt and v.vmem then
+        if v.passAt and (v.vmem or v.rvote or v.pvote) then
             voteState = nil
         elseif v.passAt and os.clock() - v.passAt > 1.0 and v.mem then
             voteState = nil
@@ -2186,7 +2228,7 @@ function enemyStateTick()
     if not iniHas("rest_census=1") then return end
     -- host only (2026-11-21): on a guest this probe reads every enemy right after a reload, while his game is still re-attaching them to
     -- the host's; his scripting layer crashed both times it ran there (11-20 09:50 teleport arrival, 11-21 10:34 rest reload, UE4SS+0xC77370)
-    local gsx = FindFirstOf("BP_AppGameState_C")
+    local gsx = appGS()
     if not (valid(gsx) and try(function() return gsx.Role end) == 3) then return end
     local now = os.clock()
     if now - esAt < 1 then return end
@@ -2341,12 +2383,12 @@ end
 function restReloadTick()
     if not iniHas("rest_reload=1") then return end
     local now = os.clock()
-    local gsr = FindFirstOf("BP_AppGameState_C")
+    local gsr = appGS()
     local roler = valid(gsr) and try(function() return gsr.Role end) or nil
     if roler ~= nil and roler ~= 3 then pcall(restReloadGuestTick, now); return end
     if not rrState then
         local ok, why = false, "not the host"
-        local gs = FindFirstOf("BP_AppGameState_C")
+        local gs = appGS()
         if valid(gs) and try(function() return gs.Role end) == 3 then
             local pc = localPC()
             local me = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -2454,7 +2496,7 @@ function mapCensusTick()
     if now - mcAt < 30 then return end
     if not streamSettled(now) or tpfOnAt ~= nil then return end
     mcAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local role = (valid(gs) and try(function() return gs.Role end) == 3) and "host" or "guest"
     local rows, sums, seen = {}, {}, {}
     for _, k in ipairs(MC_CLASSES) do
@@ -2527,7 +2569,7 @@ function mapMirrorHostTick()
     if now - mmHostAt < 2 then return end
     if not streamSettled(now) or tpfOnAt ~= nil then return end
     mmHostAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not (valid(gs) and try(function() return gs.Role end) == 3) then return end
     local guests = voteGuests()
     if #guests == 0 then mmSent, mmGuestKey = {}, nil; return end
@@ -2576,7 +2618,7 @@ function mapMirrorGuestTick()
     if now - mmGuestAt < 2 then return end
     if not streamSettled(now) or tpfOnAt ~= nil or not worldSettledAfterTravel(now) then return end
     mmGuestAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if valid(gs) and try(function() return gs.Role end) == 3 then return end
     local on, have, copiesOn = 0, 0, 0
     local itemsOwn = iniHas("item_own=1")
@@ -2586,7 +2628,7 @@ function mapMirrorGuestTick()
             local ck = ioCopies and ioCopies[a]
             if ck then
                 if mmWant[ck] and try(function() return o.bShouldBeVisible end) ~= true and pcall(function() o.bShouldBeVisible = true end) then copiesOn = copiesOn + 1 end
-            elseif itemsOwn and try(function() return o.ItemCount end) ~= nil then
+            elseif itemsOwn and try(function() return o.ItemCount end) ~= nil and isPickup(o) then
                 if try(function() return o.bShouldBeVisible end) == true then pcall(function() o.bShouldBeVisible = false end) end
             else
                 local k = mmKey(o)
@@ -2809,7 +2851,7 @@ function itemMirrorHostTick()
     if now - imHostAt < 2 then return end
     if not streamSettled(now) or tpfOnAt ~= nil then return end
     imHostAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not (valid(gs) and try(function() return gs.Role end) == 3) then return end
     local guests = voteGuests()
     if #guests == 0 then imSent, imGuestKey = {}, nil; return end
@@ -2857,7 +2899,7 @@ function itemMirrorGuestTick()
     if now - imGuestAt < 1 then return end
     if not streamSettled(now) or tpfOnAt ~= nil then return end
     imGuestAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if valid(gs) and try(function() return gs.Role end) == 3 then return end
     local pc = localPC()
     local me = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -2908,7 +2950,7 @@ function itemGateHostTick()
     if now - igAt < 2 then return end
     if not streamSettled(now) or tpfOnAt ~= nil then return end
     igAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not (valid(gs) and try(function() return gs.Role end) == 3) then return end
     local guests = voteGuests()
     if #guests == 0 then igSent, igGuestKey = nil, nil; return end
@@ -2916,7 +2958,7 @@ function itemGateHostTick()
     for _, c in ipairs(guests) do gk[#gk + 1] = tostring(try(function() return c:GetAddress() end)) end
     gk = table.concat(gk, ",")
     for _, it in ipairs(FindAllOf("FieldTriggerItemBase") or {}) do
-        if valid(it) and not name(it):find("LostExp", 1, true) then
+        if valid(it) and isPickup(it) then
             local k = mmKey(it)
             local hs = try(function() return it.HoldState end)
             local fname = try(function() return it.HoldStateFlagName:ToString() end) or "State"
@@ -2949,6 +2991,23 @@ function itemGateReceive(text)
     if (first or changed) and igLines < 60 then igLines = igLines + 1; log("item gate: the host holds back " .. n .. " level item(s) for its story" .. (n > 0 and (" (" .. (text:match("^[^;]+") or "") .. (n > 1 and " ..." or "") .. ")") or "")) end
 end
 ioSeenAt = {}
+-- (11-29 14:00) what is a level item for item_own: a field trigger that CARRIES an item (ItemArticle set), the game's own definition.
+-- Seats, message boards and story boards (BP_FieldTriggerMessage_C, BP_NextGoalItem_C) share the item base class
+-- (BP_FieldTriggerItemBase_C) but carry no item: item_own hid the guest's level seats and spawned class-default copies without their
+-- seat camera links (radius 200 / scale 1 instead of the level's 20 / 0.5); his presses bound him to a copy, the sit never ran and every
+-- other action stayed locked (hb5 11:16:05 "own copies: 30 spawned, level items hidden: 19"; seat triggers 21 -> 40; worked on 11-09,
+-- before item_own). Leftover: the dropped haze (LostExp) is never an item copy.
+ioSkipLogged = {}
+function isPickup(it)
+    if name(it):find("LostExp", 1, true) then return false end
+    if valid(try(function() return it.ItemArticle end)) then return true end
+    local cn = try(function() return name(it:GetClass()) end) or "?"
+    if not ioSkipLogged[cn] then
+        ioSkipLogged[cn] = true
+        log("items (own save): " .. cn .. " carries no item (seat, message or story board) -> left to the game, never copied or hidden")
+    end
+    return false
+end
 -- Items per player (item_own=1, guest; owner 2026-11-24: "ideally it works similar to the chests, where if the item has already been
 -- picked up in singleplayer, it doesnt show on his end. if i pick up an item, it should still be visible on his end"; then "can't we use
 -- the same function [as for enemy drops]?" -> "lets take the button override out and build the new approach").
@@ -2969,7 +3028,7 @@ function itemOwnTick()
     if now - ioAt < 2 then return end
     if not streamSettled(now) or tpfOnAt ~= nil or not worldSettledAfterTravel(now) then return end
     ioAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end
     if not igGatedSeen then return end   -- no copies before the host's list of story-gated items
     local gps = StaticFindObject("/Script/Engine.Default__GameplayStatics")
@@ -2978,7 +3037,7 @@ function itemOwnTick()
         local ad = valid(it) and try(function() return it:GetAddress() end)
         if ad then
             objs[ad] = it
-            if not ioCopies[ad] and not name(it):find("LostExp", 1, true) then level[#level + 1] = it end
+            if not ioCopies[ad] and isPickup(it) then level[#level + 1] = it end
         end
     end
     local spawned, hiddenNow, picked, removed, freeN, pickedN, errs = 0, 0, 0, 0, 0, 0, nil
@@ -3077,7 +3136,7 @@ function mapOwnTick()
     if now - moAt < 2 then return end
     if not streamSettled(now) or tpfOnAt ~= nil or not worldSettledAfterTravel(now) then return end
     moAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end
     local pc = localPC()
     local me = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -3150,7 +3209,7 @@ function vestigeRelayGuestTick()
     local held = (f:read("*l") or ""):match("^hold (%x+)")
     f:close(); os.remove(path)
     if sym == "" then vrLog("our restoration started a memory, but its name was unreadable"); return end
-    local gsv = FindFirstOf("BP_AppGameState_C")
+    local gsv = appGS()
     local isHost = valid(gsv) and try(function() return gsv.Role end) == 3
     if held then
         memHeld = { sym = sym, actor = tonumber(held, 16), at = os.clock() }
@@ -3188,7 +3247,7 @@ function vestigeRelayPlay(sym, who)
     if os.clock() - vrPlayedAt < 30 then vrLog(who .. " asked for memory '" .. sym .. "' again within 30 s -> ignored"); return end
     vrPlayedAt = os.clock()
     local smc = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local ctx = valid(gs) and gs or localPC()
     local ok, e = pcall(function() smc:PlayMemoryResidue(ctx, sym) end)
     vrLog(who .. " restored a vestige: our game plays memory '" .. sym .. "' too -> " .. (ok and "started" or ("ERROR " .. tostring(e):sub(1, 120))))
@@ -3319,7 +3378,7 @@ function vmemRelease(why)
     vmLog("our teleport released (" .. why .. ") -> " .. (ok and "pause token withdrawn" or "token not reachable: CoopNative frees its key"))
 end
 function vmemSkip()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local mm = StaticFindObject("/Script/Extensions.Default__MuseumUtilityManager")
     local ok, e = false, "no MuseumUtilityManager"
     if valid(mm) and valid(gs) then ok, e = pcall(function() mm:SkipCurrentMuseum(gs) end) end
@@ -3352,7 +3411,12 @@ function vmemTick()
     local rp = WIN64 .. "\\plugins\\CoopNative.restseen"
     local rf = io.open(rp, "r")
     if rf then
+        local armed = (rf:read("*a") or ""):find("armed", 1, true) ~= nil
         rf:close(); os.remove(rp)
+        if armed and not (vmem and vmem.on) then
+            vmem = { on = true, at = now, armed = true }
+            vmLog("CoopNative armed the memory start at our restoration (before its teleport): guests follow like a group teleport")
+        end
         if not vmRestAt or now - vmRestAt > 90 then vmLog("the restoration screen is in use -> watching our teleport driver for 90 s") end
         vmRestAt = now
     end
@@ -3386,7 +3450,7 @@ function vmemTick()
         end
     end
     if not (vmem and vmem.on) and not (vmRestAt and now - vmRestAt < 90) then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local isHost = valid(gs) and try(function() return gs.Role end) == 3
     local pc = localPC()
     local me = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -3403,14 +3467,17 @@ function vmemTick()
                 if not isHost then
                     vmLog(string.format("our own restoration teleports us (driver %X) to %s at %s (guest: logged only)", da, tostring(pkg or "level unknown"), at))
                     vmRestAt = nil
-                elseif not (vmem and vmem.on) then
+                elseif vmem and vmem.on and vmem.armed and not vmem.entrySeen then
                     vmRestAt = nil
-                    vmem = { on = true, at = now, pend = { d = d, at = now, entry = true } }
-                    local guests = #voteGuests()
-                    local vote = iniHas("memory_vote=1") and guests > 0 and not voteState
-                    vmCmd(vote and "vmem start nofade" or "vmem start")
-                    vmLog(string.format("our restoration teleports us into the memory (driver %X, %d guest(s)) -> memory state on, guests follow", da, guests))
-                    if vote then pcall(vmemVoteStart, d, pc) end
+                    vmem.entrySeen = true
+                    vmem.pend = { d = d, at = now, entry = true }
+                    vmLog(string.format("our restoration teleports us into the memory (driver %X; the start was armed before it)", da))
+                elseif not (vmem and vmem.on) then
+                    -- fallback: CoopNative did not arm it (e.g. the list flag was late)
+                    vmRestAt = nil
+                    vmem = { on = true, at = now, entrySeen = true, pend = { d = d, at = now, entry = true } }
+                    vmCmd("vmem start")
+                    vmLog(string.format("our restoration teleports us into the memory (driver %X, not armed before) -> memory state on, guests follow", da))
                 else
                     vmCmd("vmem tp")
                     vmem.pend = { d = d, at = now }
@@ -3419,6 +3486,595 @@ function vmemTick()
             end
         end
     end
+end
+-- Memory vote at the restoration's confirm (kit 253; owner 11-25: "the vote comes through but it starts anyway. it should call the function
+-- to start the memory only after a decision has been made"; the driver's pause token did not take: IsKept false). While the
+-- restoration list (WDT_RestorationList_C) is open with other players around, CoopNative holds the confirm's Yes and writes
+-- CoopNative.memvotereq (the dialog); the vote runs on the host (the restorer's dialog stays open); agreed -> the restorer repeats the
+-- Yes (CoopNative.memvotepass lets it through), declined / no answer -> the restorer answers No (EN_Dialog_Option No = 3): nothing is
+-- restored. On the host the restoration's own session check then arms the memory start before its teleport (CoopNative).
+ruAt, ruOpen, rvMine, coopFlagAt, coopFlagLast = -1000, false, nil, -1000, nil
+function restUiTick()
+    if not iniHas("memory_vote=1") and not iniHas("vestige_relay=1") then return end
+    local now = os.clock()
+    if now - ruAt < 0.5 then return end
+    ruAt = now
+    local gs = appGS()
+    local sm = FindFirstOf("AppSessionManager")
+    local multi = valid(gs) and valid(sm) and try(function() return sm:IsOnlineMultiplay(gs) end) == true
+    local isHost = valid(gs) and try(function() return gs.Role end) == 3
+    local cf = multi and ("coop 1 " .. (isHost and "host" or "guest")) or "coop 0"
+    if cf ~= coopFlagLast or now - coopFlagAt > 2 then vmCmd(cf); coopFlagLast, coopFlagAt = cf, now end
+    if not streamSettled(now) or not worldSettledAfterTravel(now) then return end
+    local open = false
+    local info = ""
+    if multi and not voteDialog then
+        -- the restoration screen's UI component exists while the screen is up (a destroyed one is left out by the load guard);
+        -- its list widget must be shown too (a child widget is never "in the viewport" itself)
+        local comp = FindFirstOf("BP_BCRestorationUIComponent_C")
+        local w = valid(comp) and FindFirstOf("WDT_RestorationList_C") or nil
+        local inVp = valid(w) and try(function() return w:IsInViewport() end) == true
+        local vis = valid(w) and try(function() return w:IsVisible() end) == true
+        open = valid(comp) and (inVp or vis)
+        info = string.format(" (screen component %s, list %s, in viewport %s, visible %s)", tostring(valid(comp)), tostring(valid(w)), tostring(inVp), tostring(vis))
+    end
+    if open ~= ruOpen then vmLog("restoration list " .. (open and "open" or "closed") .. info) end
+    if open then
+        vmCmd("restui 1 " .. (isHost and "host" or "guest"))
+    elseif ruOpen then vmCmd("restui 0") end
+    ruOpen = open
+end
+function rvFindDialog(addr)
+    for _, cn in ipairs({ "WDT_YesNoDialog_C", "WDT_CommonDialog_C", "DialogBase" }) do
+        for _, w in ipairs(FindAllOf(cn) or {}) do
+            if valid(w) and try(function() return w:GetAddress() end) == addr then return w end
+        end
+    end
+    return nil
+end
+function rvDecide(addr, yes, why)
+    -- (kit 254) the vote runs when "Restore vestiges" is chosen in a companion's menu; agreed -> CoopNative.memvotepass lets the next
+    -- choice open the restoration (2 minutes), declined -> nothing is restored
+    if yes then
+        local f = io.open(WIN64 .. "\\plugins\\CoopNative.memvotepass", "w")
+        if f then f:write("1"); f:close() end
+        vmLog("vote passed -> choosing Restore vestiges again opens the restoration (2 minutes)")
+        votePopup("Everyone agreed: choose Restore vestiges again")
+    else
+        os.remove(WIN64 .. "\\plugins\\CoopNative.memvotepass")
+        vmLog("vote failed (" .. tostring(why) .. ") -> no restoration")
+        votePopup("Restoring a vestige is not possible now" .. (why and (": " .. why) or ""))
+    end
+end
+function rvStart(addr, fromGuest)
+    local guests = voteGuests()
+    voteState = { rvote = true, fromGuest = fromGuest, dlg = addr, at = os.clock(), yes = 0, need = #guests }
+    local who = fromGuest and votePlayerName(guests[1]) or votePlayerName(localPC())
+    local text = (who or "Your partner") .. " wants to restore a vestige and watch its memory together."
+    -- (the restorer's own menu shows the game's "unavailable in multiplayer" notice once while the others are asked)
+    log("memory vote: " .. (fromGuest and "the guest wants" or "we want") .. " to restore a vestige; " .. #guests .. " answer(s) needed")
+    if #guests == 0 then votePass(); return end
+    voteSendAll(string.format("CoopVote:-1,-1,%d,%s", fromGuest and 1 or 0, text))
+    if fromGuest then voteOpenDialog(text) else votePopup("Waiting for your partner to agree to watch the memory") end
+end
+function rvTick()
+    local path = WIN64 .. "\\plugins\\CoopNative.memvotereq"
+    local f = io.open(path, "r")
+    if not f then return end
+    local s = f:read("*l") or ""; f:close(); os.remove(path)
+    local gs = appGS()
+    local isHost = valid(gs) and try(function() return gs.Role end) == 3
+    if rvMine and os.clock() - rvMine.at < 35 then return end   -- already asking
+    if isHost then
+        if voteState then vmLog("Restore vestiges chosen while another vote runs -> not now"); rvDecide(nil, false, "another vote is running"); return end
+        rvMine = { at = os.clock() }
+        vmLog("Restore vestiges chosen -> everyone is asked first")
+        rvStart(nil, false)
+    else
+        rvMine = { at = os.clock() }
+        voteMineAt = os.clock()
+        vmLog("Restore vestiges chosen -> the host asks everyone first (" .. tostring(fsToHost(23, 1)) .. ")")
+        votePopup("Waiting for the others to agree to watch the memory")
+    end
+end
+-- Partner vote (partner_vote=1; owner 11-26, one shared partner: "x player wants to switch to x partner" and the others accept, like the
+-- teleport vote). CoopNative keeps a chosen partner change (a dialog choice or the partner menu) from running and writes
+-- CoopNative.partnerreq "<type> <1 = we are a guest>"; the host asks everyone; on yes the host's game does the change the way its own
+-- talk with Louis did (11-26 19:18:43): SetBuddy(our character, type) -> BuddyInstanceDestroy -> RemoveBuddyVolatileSave -> BuddySpawn.
+-- Forced story changes are not held. Guests send their wish as kind 28 (type).
+PARTNER_NAMES = { [0] = "Louis", "Yakumo", "Io", "Mia", "Jack", "Eva", "Oliver", "Mia", "Jack", "Louis", "Louis", "Louis" }
+pvAt, pvMenuAt = -1000, -1000
+function partnerName(ty) return PARTNER_NAMES[ty] or ("partner " .. tostring(ty)) end
+function pvStart(ty, fromGuest, story)
+    local guests = voteGuests()
+    voteState = { pvote = true, ptype = ty, pstory = story, fromGuest = fromGuest, at = os.clock(), yes = 0, need = #guests }
+    local who = fromGuest and votePlayerName(guests[1]) or votePlayerName(localPC())
+    local text = (who or "Your partner") .. " wants " .. partnerName(ty) .. " as the partner."
+    log("partner vote: " .. (fromGuest and "the guest wants " or "we want ") .. partnerName(ty) .. " (type " .. ty .. "); " .. #guests .. " answer(s) needed")
+    if #guests == 0 then votePass(); return end
+    voteSendAll(string.format("CoopVote:-1,-1,%d,%s", fromGuest and 1 or 0, text))
+    if fromGuest then voteOpenDialog(text) else votePopup("Waiting for your partner to agree to " .. partnerName(ty) .. " as the partner") end
+end
+-- (11-26 19:43) the chooser's own scene stops right after SetBuddy (the guest's screen stayed black; on the host it would go on and set
+-- the story flag even when the others say no). So the scene that asked is ended with the game's own abort (ScenarioActor:SetAbortOnce
+-- CancelButton; ScenarioManager:FinishScenario 2 s later if it still runs), and on yes the host's world gets the whole outcome: the
+-- swap, the scene's flag DecideBuddy (the only flag the host's own Louis scene changed, 19:44:10) and a story reload, so the
+-- "Stranger" leaves too. On no nothing changes and the offer stays.
+pvScene = nil
+function pvAbortScene(addr)
+    local sa = findByAddress("ScenarioActor", addr)
+    if not sa then return false end
+    local ok, e = pcall(function() sa:SetAbortOnce(0) end)
+    pvScene = { sa = sa, addr = addr, at = os.clock() }
+    log("partner vote: the scene that asked (" .. name(sa) .. ") ended with SetAbortOnce(CancelButton) " .. (ok and "ok" or tostring(e):sub(1, 60)))
+    return true
+end
+function pvSceneTick()
+    local s = pvScene
+    if not s or os.clock() - s.at < 2 then return end
+    pvScene = nil
+    -- (11-26 20:22) the scene raised a loading screen before SetBuddy that only its own end (after the spawn) lifts: lift it
+    local me = try(function() return localPC().Pawn end)
+    local ma = valid(me) and try(function() return me:GetAddress() end)
+    if ma then vmCmd(string.format("partnerunfade %X %X", ma, s.addr or 0)); log("partner vote: our loading screen is lifted (the scene that raised it was ended)") end
+    -- (11-26 20:32) the scene had also locked our input right before SetBuddy (SetTemporaryInputMask); its own end would have cleared it
+    local pc = localPC()
+    local okm, em = pcall(function() pc:ClearAllTemporaryInputMask() end)
+    log("partner vote: the scene's input lock cleared (ClearAllTemporaryInputMask) " .. (okm and "ok" or tostring(em):sub(1, 80)))
+    if not valid(s.sa) then log("partner vote: the scene is gone"); return end
+    -- (11-27 08:20) after ChangeBuddy the Louis talk ends only from the host's spawn event (OnSpawnPlayer -> JumpToSequence Complete),
+    -- so nothing read its abort flag again: the scene stayed alive, its End (ClearTemporaryInputMask Scenario + FinishScenario) never
+    -- ran, and the game still counted a scene as playing (the guest could open doors and chests through our prompts, but no longer
+    -- rest at a Mistle). It is now ended the game's own way: JumpToSequence("Abort") runs its Abort -> End sequences; if a scene still
+    -- counts as playing 1 s later, ScenarioManager:FinishScenario(the scene), as its End does.
+    local ab = try(function() return s.sa:IsAborted() end)
+    local okj, ej = pcall(function() s.sa:JumpToSequence(FName("Abort")) end)
+    log("partner vote: the scene is still there (aborted " .. tostring(ab) .. ") -> its own Abort sequence (JumpToSequence) " .. (okj and "ok" or tostring(ej):sub(1, 60)))
+    pvSceneEnd = { sa = s.sa, at = os.clock() }
+end
+pvSceneEnd = nil
+function pvSceneEndTick()
+    local e = pvSceneEnd
+    if not e or os.clock() - e.at < 1 then return end
+    pvSceneEnd = nil
+    local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+    local ctx = valid(e.sa) and e.sa or appGS()
+    local playing = try(function() return sm:IsScenarioPlaying(ctx) end)
+    if playing ~= true then log("partner vote: the scene has ended (its own End ran; scene playing " .. tostring(playing) .. ")"); return end
+    local ok, r = pcall(function() return sm:FinishScenario(ctx) end)
+    log("partner vote: a scene still counts as playing 1 s after the Abort sequence -> FinishScenario " .. (ok and tostring(r) or tostring(r):sub(1, 60)) ..
+        ", now playing " .. tostring(try(function() return sm:IsScenarioPlaying(ctx) end)))
+end
+function pvStoryOutcome(me)
+    local sm = StaticFindObject("/Script/Extensions.Default__AppSaveManager")
+    local was = try(function() return sm:CheckGameProgress("DecideBuddy", me) end)
+    local ok = was == true or pcall(function() sm:SetGameProgress("DecideBuddy", me, true) end)
+    local n = 0
+    for _, l in ipairs(FindAllOf("ScenarioProgressLoader") or {}) do if valid(l) and pcall(function() l:ReloadProgress() end) then n = n + 1 end end
+    log("partner vote: story outcome in our world: DecideBuddy " .. (was == true and "was already set" or (ok and "set" or "FAILED")) .. ", " .. n .. " story loader(s) reloaded")
+end
+-- (11-26 20:22: "two louis") the host's own scene hides the NPC who joins (BP_ScenarioChara_St02_Louis_172 went to V0 at 18:48:17, its
+-- progress visibility); the same here for the visible story characters named like the new partner within 60 m of a player. The
+-- visibility mirror passes it to the guests.
+function pvHideJoiner(ty)
+    local pn = partnerName(ty)
+    local pls = {}
+    for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do local l = valid(p) and try(function() return p:K2_GetActorLocation() end); if l then pls[#pls + 1] = l end end
+    local hid = {}
+    for _, q in ipairs(FindAllOf("Character") or {}) do
+        local n = valid(q) and name(q) or ""
+        if n:find("ScenarioChara", 1, true) and n:find(pn, 1, true) and try(function() return q.bProgressVisibility end) == true then
+            local l = try(function() return q:K2_GetActorLocation() end)
+            local near = false
+            for _, pl in ipairs(pls) do if l and (l.X - pl.X) ^ 2 + (l.Y - pl.Y) ^ 2 + (l.Z - pl.Z) ^ 2 < 6000 * 6000 then near = true end end
+            if near and pcall(function() q:SetProgressVisibility(false) end) then hid[#hid + 1] = n end
+        end
+    end
+    log("partner vote: " .. pn .. "'s story character in our world hidden as its scene does: " .. (#hid > 0 and table.concat(hid, ", ") or "none found near"))
+end
+function pvApply(ty, story)
+    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local me = try(function() return localPC().Pawn end)
+    if not valid(me) or not valid(helper) then log("partner vote: no character, nothing changed"); return end
+    local a, ea = pcall(function() helper:SetBuddy(me, ty) end)
+    local b, eb = pcall(function() helper:BuddyInstanceDestroy(me) end)
+    local c, ec = pcall(function() helper:RemoveBuddyVolatileSave(me) end)
+    local d, ed = pcall(function() helper:BuddySpawn(me) end)
+    local function r(ok, e) return ok and "ok" or ("FAILED " .. tostring(e):sub(1, 60)) end
+    log("partner vote: " .. partnerName(ty) .. " becomes the partner: SetBuddy " .. r(a, ea) .. ", BuddyInstanceDestroy " .. r(b, eb) ..
+        ", RemoveBuddyVolatileSave " .. r(c, ec) .. ", BuddySpawn " .. r(d, ed) .. ", now " .. tostring(try(function() return helper:GetBuddy(me) end)))
+    if story then pcall(pvStoryOutcome, me); pcall(pvHideJoiner, ty) end
+    votePopup(partnerName(ty) .. " is the partner now")
+end
+-- Story audit (11-27): Memory_e01900 (the vestige after Oliver Collins) is the only memory with this intro. Every frame until it passes,
+-- its ReceiveTick calls CheckPlayer = CharacterHelper:GetHostActor -> ScenarioCharacterIF:IsPrepared (the HOST's character), then
+-- BindPlayer binds the LOCAL pawn into the "ex" sequence (capsule collision off, animation mode 2, movement mode saved and restored
+-- by UnbindPlayer when the sequence stops). On the guest the check reads his copy of the host's character, which the memory start
+-- re-spawns (11-26 20:37:24 crash in CheckPlayer -> IsPrepared, bad pointer), and the binding moves his server-owned character
+-- ("stuck in the air"). guest_memory_intro_skip=1: while his memory window is open, the guest marks the check as passed
+-- (bPlayerValidity = true) so CheckPlayer, BindPlayer and the intro sequence never run there; the memory goes on as after the intro.
+-- If the binding already happened, UnbindPlayer restores his character first.
+mintroDone = {}
+function memIntroGuestTick()
+    if not iniHas("guest_memory_intro_skip=1") then return end
+    local gs = appGS()
+    if not valid(gs) or try(function() return gs.Role end) == 3 then return end
+    local f = io.open(WIN64 .. "\\plugins\\CoopNative.guestmem", "r"); if not f then return end
+    local w = f:read("*l"); f:close()
+    if w ~= "1" then return end
+    for _, m in ipairs(FindAllOf("Memory_e01900_C") or {}) do
+        local a = valid(m) and try(function() return m:GetAddress() end)
+        if a and not mintroDone[a] then
+            mintroDone[a] = true
+            local was = try(function() return m.bPlayerValidity end)
+            local bound = try(function() return m.bBinding end)
+            local un = bound == true and pcall(function() m:UnbindPlayer() end)
+            if bound == true then pcall(function() m.bBinding = false end) end
+            -- (11-27 08:25) UnbindPlayer has no guard: when the intro sequence stops (its OnStop -> OnExStopped, e.g. at a skip) it
+            -- writes back what BindPlayer saved. With the binding skipped nothing was saved, so it would give his character a zero
+            -- mesh transform (scale 0), no collision and movement "None". The saved values are filled from his character now, so
+            -- that write-back changes nothing: mesh transform and animation mode as they are, collision as it is (query and physics
+            -- if off), movement Walking.
+            local pawn = try(function() return localPC().Pawn end)
+            local mesh = valid(pawn) and try(function() return pawn.Mesh end)
+            local cap = valid(pawn) and try(function() return pawn.CapsuleComponent end)
+            local filled = {}
+            if valid(mesh) then
+                local tr = try(function() return mesh:GetRelativeTransform() end)
+                if tr and pcall(function() m.MeshTransform = tr end) then filled[#filled + 1] = "mesh transform" end
+                local am = try(function() return mesh:GetAnimationMode() end)
+                if am and pcall(function() m.AnimationMode = am end) then filled[#filled + 1] = "animation mode " .. tostring(am) end
+            end
+            local ce = valid(cap) and try(function() return cap:GetCollisionEnabled() end) or nil
+            if ce == nil or ce == 0 then ce = 3 end
+            if pcall(function() m.CollisionEnabled = ce end) then filled[#filled + 1] = "collision " .. tostring(ce) end
+            if pcall(function() m.MovementMode = 1 end) then filled[#filled + 1] = "movement Walking" end
+            local sc = try(function() return m.MeshTransform.Scale3D.X end)
+            local ok = pcall(function() m.bPlayerValidity = true end)
+            log("memory intro (guest): " .. name(m) .. " host-character check " .. (was == true and "had already passed" or "marked as passed") ..
+                (bound == true and (", binding undone " .. tostring(un)) or ", not bound") .. " (" .. tostring(ok) .. "); unbind values filled: " ..
+                (#filled > 0 and table.concat(filled, ", ") or "none") .. " (mesh scale now " .. tostring(sc) .. ")")
+        end
+    end
+end
+-- (11-27) e01803 (after Oliver Collins) puts every PC into walk-only (no dash / attack / step / field menu) and only e01806 (the
+-- vestige scene) lifts it, right before its PlayMemoryResidue. A guest whose own vestige scene does not run kept it. With
+-- guest_walk_release=1 the guest lifts it the same way when the host's memory starts (relay CoopMemoryStart).
+function guestWalkRelease()
+    if not iniHas("guest_walk_release=1") then return end
+    local mine = try(function() return localPC().Pawn end)
+    local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    if not valid(mine) or not valid(hlp) then log("walk release (guest): no character / helper"); return end
+    local ok, e = pcall(function() hlp:ClearRestrictedActionInBaseInfo(mine) end)
+    log("walk release (guest): the host's memory started -> action limits lifted as the vestige scene does (" .. (ok and "ok" or tostring(e):sub(1, 80)) .. ")")
+end
+-- (11-27) blood-code prompt sync (scene_busy_wait=1): while our blood-code scene runs (BP_ScenarioGetBC, the black screen with the
+-- "blood code acquired" prompt that goes on only when this player presses continue), the other player's game is told every second
+-- (guest -> host: kind 30; host -> guests: ClientMessage CoopBusy:1), once more with 0 when it ends. Its CoopNative then keeps the
+-- next cutscene's start waiting (the game's own "both ready" sync) until we are through. CoopNative.waiting -> a message here.
+-- (11-27, coop_keep=1) our character died: CoopNative blocks the game's death end of co-op for 60 s (the group respawn brings us back)
+mdLast = nil
+function myDeathTick()
+    if not iniHas("coop_keep=1") then return end
+    local p = try(function() return localPC().Pawn end)
+    if not valid(p) then return end
+    local a = try(function() return p:GetAddress() end)
+    local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    if a and a ~= mdLast and try(function() return h:IsDeath(p) end) == true then
+        mdLast, mdAt = a, os.clock()
+        vmCmd("mydeath")
+        log("coop keep: our character died -> the game's death end of co-op is blocked for 60 s")
+    end
+end
+busyAt, busySent, waitShown = -1000, nil, nil
+os.remove(WIN64 .. "\\plugins\\CoopNative.waiting")   -- (11-27) a file from the last run showed the message at the title
+function busyTick()
+    if not iniHas("scene_busy_wait=1") then return end
+    local now = os.clock()
+    if now - busyAt < 1 then return end
+    busyAt = now
+    local gs = appGS()
+    if not valid(gs) then return end
+    local isHost = try(function() return gs.Role end) == 3
+    local mine = false
+    -- (11-27 09:50) only our OWN blood-code scene (Role 3): his game also has a network copy of the host's (Role 1), which made
+    -- the host wait for its own scene
+    for _, s in ipairs(FindAllOf("BP_ScenarioGetBC_C") or {}) do if valid(s) and try(function() return s.Role end) == 3 then mine = true; break end end
+    if mine or busySent == true then
+        local v = mine and 1 or 0
+        -- (11-28) our blood code screen is closed and CoopNative holds its closing fade for the other player's: report 2 (not busy)
+        if mine then local bf = io.open(WIN64 .. "\\plugins\\CoopNative.bcend", "r"); if bf then bf:close(); v = 2 end end
+        if isHost then
+            for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+                if valid(c) and not try(function() return c:IsLocalController() end) then pcall(function() c:ClientMessage("CoopBusy:" .. v, FName("None"), 0) end) end
+            end
+        else
+            pcall(fsToHost, 30, v)
+        end
+        if busySent ~= mine then log("blood-code sync: our blood-code scene " .. (mine and "runs -> the other player's next cutscene waits for us" or "has ended -> told the other player")) end
+        if mine then busyEndAt, guestWaitLogged = nil, nil elseif busySent == true then busyEndAt = now end
+        busySent = mine
+    end
+    -- (11-29 20:12, owner: "guest still doesnt get the waiting for other players when pressing ok on the blood code prompt") only the
+    -- host's game holds (its closing fade, detour_fw_update v2); his stands after his own prompt until the host's next cutscene. While
+    -- the host's reports (CoopBusy:1, every second) say its prompt is still open, the same message shows here, again every 2 s
+    if not isHost and busyEndAt then
+        local hostOpen = hostBusyV == 1 and now - (hostBusyAt or -1000) < 2.5
+        if hostOpen and now - busyEndAt < 180 then
+            if now - (guestWaitShownAt or -1000) >= 2 then
+                guestWaitShownAt = now
+                votePopup("Waiting for the other player to continue", 2.0)
+                if not guestWaitLogged then guestWaitLogged = true; log("blood-code sync: our prompt is closed, the host's is still open -> 'Waiting for the other player' shown here") end
+            end
+        else
+            if guestWaitLogged then log("blood-code sync: the host's prompt is closed too -> our message ends") end
+            busyEndAt, guestWaitLogged = nil, nil
+        end
+    end
+    local f = io.open(WIN64 .. "\\plugins\\CoopNative.waiting", "r")
+    if f then
+        local w = f:read("*l") or ""; f:close()
+        if w ~= waitShown then waitShown = w; votePopup("Waiting for the other player to continue"); log("blood-code sync: waiting for the other player (message shown)") end
+    end
+end
+ptsAt, ptsLast = -1000, nil
+stTalkDone = {}
+-- (11-29 10:30, owner: the notice "appears at the very start and is still in the middle instead of on the top left ... it really
+-- should just be like how 'sending distress signal' is placed") the notice comes when the story conversation is over (its scene actor
+-- is gone), as the game's active-user message (WDT_NetworkIndicator's WDT_ActiveUserMessage, the top-left line); ShowNetworkMessage
+-- (WDT_Message) drew the box in the middle
+stTalkOpen = {}
+function stFlag(sym)
+    local sa = StaticFindObject("/Script/Extensions.Default__ScenarioActor")
+    local pc = localPC()
+    if not (valid(sa) and valid(pc)) then return nil end
+    return try(function() return sa:GetProgressFlag(pc, sym) end)
+end
+stFlagsSet, stNoticed = {}, {}
+-- (11-29 14:30) the story points of story conversations HE started (io_talk_e02150 -> e02150); only these can bring the notice
+stTalkSyms = {}
+-- (11-29 13:40, after the solo study) the story notice, v3. The game keeps its main story as 195 ordered symbols (DT_ProgressSymbol,
+-- CoopProgress's main_progress.txt); each story conversation sets its own symbol at its end (solo: io_talk_e02150 -> SetProgressFlag
+-- "e02150" 13:36:17, Louis's next talk unlocked 4 s later). In co-op the story is the host's: on the guest that call changes nothing
+-- (11:16:28 his set, his flag came only with the host's at 11:17:09) and his flags mirror the host's. So: when his game sets a MAIN story
+-- symbol (CoopNative.flagset, the game's own call) that is not set on his PC (= the host has not reached it), the host continues the story
+-- from here. Shown at that moment, once per symbol, in the multiplayer indicator's line (hudNotice), never as a box.
+stMain, stMainN = nil, 0
+function stMainLoad()
+    if stMain then return end
+    stMain = {}
+    local f = io.open(WIN64 .. "\\ue4ss\\Mods\\CoopProgress\\main_progress.txt", "r")
+    if not f then log("story notice: main_progress.txt not found (CoopProgress) -> no main story list") return end
+    for line in f:lines() do
+        local sym = line:match("^[^#][^\t]*\t([^\t\r\n]+)")
+        if sym then stMainN = stMainN + 1; stMain[sym] = stMainN end
+    end
+    f:close()
+    log("story notice: " .. stMainN .. " main story symbols known")
+end
+-- the multiplayer indicator's line (where "Sending a distress signal..." shows): our text for a few seconds, then what was there before
+hudNoticeState = nil
+function hudNotice(msg, secs)
+    local pick
+    for _, w in ipairs(FindAllOf("WDT_MultiplayIndicator_C") or {}) do
+        if valid(w) and not name(w):find("Default__", 1, true) and valid(try(function() return w.NetworkStateText end)) then
+            if try(function() return w:IsVisible() end) then pick = w; break end
+            pick = pick or w
+        end
+    end
+    if not pick then log("story notice: no multiplayer indicator here -> notice not shown") return false end
+    local tb = pick.NetworkStateText
+    local st = { w = pick, tb = tb, until_ = os.clock() + (secs or 6), msg = msg,
+        text = try(function() return tb:GetText():ToString() end) or "", tvis = try(function() return tb:GetVisibility() end), wvis = try(function() return pick:GetVisibility() end) }
+    local ok1 = pcall(function() tb:SetText(FText(msg)) end)
+    pcall(function() tb:SetVisibility(4) end)
+    if not try(function() return pick:IsVisible() end) then pcall(function() pick:SetVisibility(4) end) end
+    hudNoticeState = st
+    log(string.format("story notice: '%s' in the multiplayer indicator %s (set %s, now shown %s; was '%s')", msg, name(pick), tostring(ok1),
+        tostring(try(function() return pick:IsVisible() end)), st.text))
+    return ok1
+end
+function hudNoticeTick()
+    local st = hudNoticeState
+    if not st or os.clock() < st.until_ then return end
+    hudNoticeState = nil
+    if valid(st.tb) and try(function() return st.tb:GetText():ToString() end) == st.msg then
+        pcall(function() st.tb:SetText(FText(st.text)) end)
+        if st.tvis then pcall(function() st.tb:SetVisibility(st.tvis) end) end
+    end
+    if valid(st.w) and st.wvis then pcall(function() st.w:SetVisibility(st.wvis) end) end
+    log("story notice: the multiplayer indicator has its own text again")
+end
+-- his latest main story position from CoopProgress's journal (on the guest it follows the host's synced symbols)
+function stJournalPos()
+    local f = io.open(WIN64 .. "\\ue4ss\\Mods\\CoopProgress\\journal.txt", "rb")
+    if not f then return nil end
+    local size = f:seek("end") or 0
+    f:seek("set", math.max(0, size - 16384))
+    local tail = f:read("*a") or ""
+    f:close()
+    local pos
+    for n in tail:gmatch("\tPOSITION\t(%d+)/") do pos = tonumber(n) end
+    return pos
+end
+function stTalkEndTick()
+    pcall(hudNoticeTick)
+    local ff = io.open(WIN64 .. "\\plugins\\CoopNative.flagset", "r")
+    if not ff then return end
+    local txt = ff:read("*a") or ""
+    ff:close(); os.remove(WIN64 .. "\\plugins\\CoopNative.flagset")
+    if grRoleNow() == 3 or not iniHas("guest_story_talk_host=1") then return end
+    stMainLoad()
+    for fl in txt:gmatch("[^\r\n]+") do
+        stFlagsSet[fl] = os.clock()
+        local idx = stMain and stMain[fl]
+        if idx and not stNoticed[fl] and not stTalkSyms[fl] then
+            log(string.format("story notice: main story point %d/%d (%s) set by the game here, not by a conversation of ours -> no notice", idx, stMainN, fl))
+            stNoticed[fl] = true
+        end
+        if idx and not stNoticed[fl] then
+            local have = stFlag(fl)
+            local pos = stJournalPos()
+            local reached = (pos ~= nil and idx <= pos) or (pos == nil and have == true)
+            if not reached then
+                stNoticed[fl] = true
+                log(string.format("story notice: our game set main story point %d/%d (%s); our position %s, flag read %s -> not reached by the host -> notice", idx, stMainN, fl, tostring(pos), tostring(have)))
+                pcall(hudNotice, "The host continues the story from here", 6)
+            else
+                log(string.format("story notice: main story point %d/%d (%s) set here, the host has it already (position %s, flag read %s) -> no notice", idx, stMainN, fl, tostring(pos), tostring(have)))
+            end
+        end
+    end
+end
+function partnerTalkScenes(now)
+    if now - ptsAt < 0.5 then return end
+    ptsAt = now
+    pcall(stTalkEndTick)
+    local parts = {}
+    for _, sa in ipairs(FindAllOf("ScenarioActor") or {}) do
+        local cls = valid(sa) and try(function() return sa:GetClass():GetFName():ToString() end) or ""
+        local lc = cls:lower()
+        if (lc:find("_talk", 1, true) or lc:find("_menu", 1, true)) and #parts < 16 then
+            parts[#parts + 1] = string.format("%X", try(function() return sa:GetAddress() end) or 0)
+        end
+        -- (11-28, owner chose "option 2": story conversations stay with the host) on a guest, a talk scene that moves the story on
+        -- (BP_Scenario_<npc>_talk_e<number>, e.g. io_talk_e02150, which sets the story flag e02150 on his PC only, so the host's Louis
+        -- never got his next lines) is ended at once with a message; everyday talks (_talk_normalNN) stay his
+        if lc:find("_talk_e%d") and iniHas("guest_story_talk_host=1") and grRoleNow() and grRoleNow() ~= 3 then
+            local a = try(function() return sa:GetAddress() end)
+            if a and not stTalkDone[a] then
+                stTalkDone[a] = true
+                if iniHas("guest_story_talk_end=1") then
+                    -- (the 11-28 first version, now only with guest_story_talk_end=1) the conversation is ended at once
+                    local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+                    local ok, e = pcall(function() sm:FinishScenario(sa) end)
+                    local pc = localPC()
+                    if valid(pc) then pcall(function() pc:ClearAllTemporaryInputMask() end) end
+                    pcall(votePopup, "The host continues the story here")
+                    log("story talk: " .. cls .. " is a story conversation -> left to the host (FinishScenario " .. (ok and "ok" or tostring(e):sub(1, 80)) .. ")")
+                else
+                    -- (11-29, owner: "just one line of dialogue ... causes the pop up to appear ... i think its better if you just let the guest
+                    -- do whatever they want but make a message appear on the top left of the screen (same place/text/font as the sending
+                    -- distress signal) that says that the host will have to continue from there") the conversation runs; the game's network
+                    -- message (top left, like the distress signal's) says that the host continues the story
+                    -- (11-29 10:30) the notice comes when the conversation is over (stTalkEndTick)
+                    -- (11-29 10:35, owner: "what is your indicator ... this has to be reproducible") the story flag in the scene's name
+                    -- (io_talk_e02150 -> e02150, which its end sets with SetProgressFlag): read before and after the conversation; the notice
+                    -- comes only when the conversation set it new on our PC (our story moved on without the host); a repeat talk does not
+                    -- (11-29 11:05) GetProgressFlag gave false before and after on his PC; the game's own SetProgressFlag calls (CoopNative.flagset)
+                    -- tell whether this conversation set its flag; once per flag per session
+                    local sym = lc:match("_talk_(e%d+)")
+                    if sym and not stTalkSyms[sym] then
+                        stTalkSyms[sym] = true
+                        log("story talk: " .. cls .. " is a story conversation -> it runs (story point " .. tostring(sym) .. " at its end)")
+                    end
+                end
+            end
+        end
+    end
+    local line = "talkscenes " .. table.concat(parts, " ")
+    if line ~= ptsLast then ptsLast = line; vmCmd(line) end
+end
+function partnerTick()
+    local now = os.clock()
+    pcall(pvSceneTick)
+    pcall(pvSceneEndTick)
+    pcall(partnerTalkScenes, now)
+    -- the Mistle's partner menu: a change there is a choice (CoopNative holds it for the vote)
+    if iniHas("partner_vote=1") and now - pvMenuAt > 1 then
+        pvMenuAt = now
+        local m = FindFirstOf("WDT_BuddySelectMenu_C")
+        if valid(m) and try(function() return m:IsMenuVisible() end) then vmCmd("buddymenu") end
+    end
+    local path = WIN64 .. "\\plugins\\CoopNative.partnerreq"
+    local f = io.open(path, "r")
+    if not f then return end
+    local s = f:read("*a") or ""; f:close(); os.remove(path)
+    local ty, _, caller = s:match("^(%d+)%s+(%d+)%s*(%x*)")
+    ty = tonumber(ty)
+    if not ty then return end
+    local story = caller and caller ~= "" and pvAbortScene(tonumber(caller, 16)) or false
+    local gs = appGS()
+    local isHost = valid(gs) and try(function() return gs.Role end) == 3
+    if isHost then
+        if voteState then log("partner vote: " .. partnerName(ty) .. " chosen while another vote runs -> not now"); votePopup("Changing the partner is not possible now: another vote is running"); return end
+        pvStart(ty, false, story)
+    else
+        voteMineAt = os.clock()
+        log("partner vote: we chose " .. partnerName(ty) .. (story and " in a scene" or "") .. " -> the host asks everyone (" .. tostring(fsToHost(28, ty + (story and 256 or 0))) .. ")")
+        votePopup("Waiting for the others to agree to " .. partnerName(ty) .. " as the partner")
+    end
+end
+-- names from CoopNative (FName indices) as text: who starts a deferred teleport
+function namesTick()
+    local path = WIN64 .. "\\plugins\\CoopNative.names"
+    local f = io.open(path, "r")
+    if not f then return end
+    local lines = {}
+    for l in f:lines() do lines[#lines + 1] = l end
+    f:close(); os.remove(path)
+    local function nm(i, n)
+        local ok, s = pcall(function() return FName(tonumber(i)):ToString() end)
+        s = ok and s or ("#" .. tostring(i))
+        if n and tonumber(n) and tonumber(n) > 0 then s = s .. "_" .. (tonumber(n) - 1) end
+        return s
+    end
+    for _, l in ipairs(lines) do
+        -- (11-27) story trace lines: as the trigger trace, plus the call's first literal argument (an FName index or a string)
+        local sl, soi, son, sci, sfi, sui, sun, sni, sarg = l:match("^STORY:(%S+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) (.*)$")
+        if sl then
+            log("story: " .. sl .. " on " .. nm(soi, son) .. " (" .. nm(sci) .. ") of " .. nm(sui, sun) .. (sfi ~= "0" and (" from " .. nm(sfi)) or "") ..
+                (sarg ~= "-" and (' arg "' .. sarg .. '"') or ""))   -- (11-27) no FName(index) for the guessed name argument: an invalid index asserts
+            goto continue
+        end
+        -- (11-26) trigger trace lines carry the object a function ran on, its class, its owner and the calling script function
+        local tl, toi, ton, tci, tfi, tui, tun = l:match("^(%S+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+)$")
+        local label, oi, on, ci, fi = l:match("^(%S+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+)")
+        if tl then log("trace: " .. tl .. " on " .. nm(toi, ton) .. " (" .. nm(tci) .. ") of " .. nm(tui, tun) .. " from " .. nm(tfi))
+        elseif label then log("trace: " .. label .. " called by " .. nm(oi, on) .. " (" .. nm(ci) .. ") in " .. nm(fi)) end
+        ::continue::
+    end
+end
+-- (11-27) story timeline (story_trace=1): every 0.5 s one line when something changed: our character (name, place in metres,
+-- movement mode, hidden), the player characters, the story actors alive (flow diagrams, scenes, memory actors), whether a scene
+-- counts as playing, and how many streamed levels are loaded / visible. Read with the native "ST" lines for the whole chain.
+stlAt, stlLast = -1000, nil
+function storyTimelineTick()
+    if not iniHas("story_trace=1") then return end
+    local now = os.clock()
+    if now - stlAt < 0.5 then return end
+    stlAt = now
+    local pc = localPC()
+    local me = valid(pc) and try(function() return pc.Pawn end) or nil
+    local mine = "none"
+    if valid(me) then
+        local l = try(function() return me:K2_GetActorLocation() end)
+        local cm = try(function() return me.CharacterMovement end)
+        mine = name(me) .. (l and string.format(" at %d,%d,%d", math.floor(l.X / 100), math.floor(l.Y / 100), math.floor(l.Z / 100)) or "") ..
+            " mode " .. tostring(valid(cm) and try(function() return cm.MovementMode end)) .. (try(function() return me.bHidden end) == true and " hidden" or "")
+    end
+    local players = {}
+    for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do if valid(p) then players[#players + 1] = name(p) end end
+    local story = {}
+    for _, sa in ipairs(FindAllOf("ScenarioActor") or {}) do
+        if valid(sa) and #story < 8 then story[#story + 1] = name(sa) .. "(r" .. tostring(try(function() return sa.Role end)) .. ")" end
+    end
+    local mus = {}
+    for _, m in ipairs(FindAllOf("MuseumUtilityActor") or {}) do if valid(m) then mus[#mus + 1] = name(m) end end
+    local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+    local playing = valid(me) and try(function() return sm:IsScenarioPlaying(me) end)
+    local ld, vis = 0, 0
+    for _, ls in ipairs(FindAllOf("LevelStreamingKismet") or {}) do
+        if valid(ls) then
+            if try(function() return ls:IsLevelLoaded() end) == true then ld = ld + 1 end
+            if try(function() return ls:IsLevelVisible() end) == true then vis = vis + 1 end
+        end
+    end
+    local line = "us " .. mine .. " | players " .. table.concat(players, ",") .. " | scenes " .. (#story > 0 and table.concat(story, ",") or "none") ..
+        (#mus > 0 and (" | memory " .. table.concat(mus, ",")) or "") .. " | playing " .. tostring(playing) .. " | levels " .. ld .. " loaded " .. vis .. " visible"
+    -- the place changes all the time while walking: compare without it
+    local key = line:gsub(" at %-?%d+,%-?%d+,%-?%d+", "")
+    if key ~= stlLast then stlLast = key; log("story timeline: " .. line) end
 end
 rcState = nil
 function restCensusSnap(tag)
@@ -3496,7 +4152,7 @@ function chestBtnTick()
     local now = os.clock()
     if now - cbAt < 2 then return end
     cbAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end
     local pc = localPC()
     local me = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -3538,9 +4194,487 @@ function chestNear(actorName, range)
     end
     return false, nil
 end
+-- Doors and Mistles for the guest (2026-11-26; owner 11-25: "guest should be able to open the doors. the prompt to open was greyed
+-- out for me"; "the guest should be able to activate mistles for the host's world just like it was his").
+-- Guest (guest_doors=1 / guest_mistles=1, only while in a host's world): every second the closed doors (DoorState Wait 0 / Closed 4)
+-- and the Mistles that are not open (CheckPointState != Opened 2) within 25 m go to CoopNative ("trigbtn"), which switches their
+-- greyed prompt on and notes his presses on those doors (CoopNative.triginput). A press goes to the host (kind 24: name hash +
+-- input type); when his own game opened the door after his press, that goes too (kind 26). A press at a Mistle that is not open is
+-- not run on his PC (CoopNative.mistlereq) and goes to the host as kind 25.
+-- Host: kind 24 -> the door's own input for his character (ProcessInputButtonEvent(type, his character, true)), so the game's own
+-- checks, animation, sound and save run; the answers of its checks for him are logged. Kind 26 while the host's door is still closed
+-- 2 s later -> OpenImmediate. Once the door is open here, its save event runs (HoldStateEvent_OnNotifySave, as for chests). Kind 25 ->
+-- the Mistle is opened in the host's world (OpenImmediate, Multicast_InitState(true) for every PC, its save event). The guest's own
+-- world gets doors and Mistles opened in co-op through the progress mirror below.
+function nameHash22(s)
+    local h = 2166136261
+    for i = 1, #s do h = ((h ~ s:byte(i)) * 16777619) & 0xFFFFFFFF end
+    return h & 0x3FFFFF
+end
+function findByHash(cls, hash)
+    for _, o in ipairs(FindAllOf(cls) or {}) do
+        if valid(o) and nameHash22(name(o)) == hash then return o end
+    end
+    return nil
+end
+function findByAddress(cls, addr)
+    for _, o in ipairs(FindAllOf(cls) or {}) do
+        if valid(o) and try(function() return o:GetAddress() end) == addr then return o end
+    end
+    return nil
+end
+-- Keys (owner 11-26: "can you guarantee that doors that cant be opened by the host (because of having no keys) can't be opened by
+-- the guest who has no keys either?"): a door's keys are its own fields KeyItem + AdditionalKeyItems (FieldTriggerBase). Before a
+-- press goes to the host, the guest's own inventory must hold every one of them (CharacterHelper:GetItemCount on his character);
+-- otherwise nothing is sent (his own game shows its key message) and the fallback cannot fire either (it needs a sent press).
+-- Interlocked doors (opened by a lever elsewhere) and story-locked doors (bChangeInLockProgress) are not offered to the guest at all.
+function doorKeys(d)
+    local keys = {}
+    local k = try(function() return d.KeyItem end)
+    if valid(k) then keys[#keys + 1] = k end
+    pcall(function()
+        d.AdditionalKeyItems:ForEach(function(_, e)
+            local o = try(function() return e:get() end)
+            if valid(o) then keys[#keys + 1] = o end
+        end)
+    end)
+    return keys
+end
+function doorKeysMissing(d, me)
+    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local missing = {}
+    for _, k in ipairs(doorKeys(d)) do
+        local n = try(function() return helper:GetItemCount(me, k) end)
+        if type(n) ~= "number" or n < 1 then missing[#missing + 1] = name(k) .. "=" .. tostring(n) end
+    end
+    return missing, #doorKeys(d)
+end
+function doorLeftToHost(d)
+    if try(function() return d.bInterlocked end) == true then return "interlocked" end
+    if try(function() return d.bChangeInLockProgress end) == true then return "story lock " .. tostring(try(function() return d.CheckSymbolInLockProgress:ToString() end)) end
+    return nil
+end
+-- The game's own path for a guest (11-26 19:20 recording): when the guest opened a chest, his game sent
+-- RPCServer_SetBindCharacter(chest, his character) and Server_SetBindTrigger(chest) from his own FieldTriggerActionComponent, and the
+-- host's game ran the chest's whole interaction for him there (bound through SetInputEventParam) - the same steps the host's own
+-- presses take. Doors, Mistles and rotten Mistles get exactly those two calls from us (their local input does not run on his PC: it
+-- crashed on a pull door / runs host-only parts at a Mistle), so the host's game plays its own sequence (his animation, the effects,
+-- the text) on every PC. If the game has not done it 10-12 s later, the older host-side opening is the fallback (kinds 24/25/27).
+function guestBindOnHost(trigger, me)
+    local cls = StaticFindObject("/Script/Extensions.FieldTriggerActionComponent")
+    local comp = valid(cls) and valid(me) and try(function() return me:GetComponentByClass(cls) end) or nil
+    if not valid(comp) then return "no FieldTriggerActionComponent on our character" end
+    local a, ea = pcall(function() comp:RPCServer_SetBindCharacter(trigger, me) end)
+    local b, eb = pcall(function() comp:Server_SetBindTrigger(trigger) end)
+    return "RPCServer_SetBindCharacter " .. (a and "sent" or ("FAILED " .. tostring(ea):sub(1, 60))) .. ", Server_SetBindTrigger " .. (b and "sent" or ("FAILED " .. tostring(eb):sub(1, 60)))
+end
+-- (11-26 19:42) the Mistle opened as far as "opening" on the host after the binding calls, then stalled: the activation finishes on the
+-- character's interaction animation (its cues), and his own input, which would play it, no longer runs on his PC. So the trigger's own
+-- montage (TriggerActionMontage) is requested through his FieldTriggerActionComponent:RequestPlayAnimation - on his PC, and by the host on
+-- its copy of his character (kind 29: name hash + class 0 door / 1 Mistle / 2 rotten Mistle), so the cues fire on both PCs.
+-- (In this game Character:PlayAnimMontage has a 4th parameter, BlendInTime: the old 3-argument call could never work.)
+function playInteraction(trigger, ch)
+    local mont = try(function() return trigger.TriggerActionMontage end)
+    if not valid(mont) then return "no TriggerActionMontage" end
+    local cls = StaticFindObject("/Script/Extensions.FieldTriggerActionComponent")
+    local comp = valid(cls) and valid(ch) and try(function() return ch:GetComponentByClass(cls) end) or nil
+    local ok, r = false, nil
+    if valid(comp) then ok, r = pcall(function() return comp:RequestPlayAnimation(mont) end) end
+    if ok and r then return name(mont) .. " via RequestPlayAnimation" end
+    local ok2, r2 = pcall(function() return ch:PlayAnimMontage(mont, 1.0, FName("None"), 0.2) end)
+    return name(mont) .. ": RequestPlayAnimation " .. (ok and tostring(r) or ("FAILED " .. tostring(r):sub(1, 50))) .. ", PlayAnimMontage " .. (ok2 and ("length " .. tostring(r2)) or ("FAILED " .. tostring(r2):sub(1, 50)))
+end
+TRIG_CLASSES = { [0] = "DoorBase", "CheckPointBase", "RadarMapReleaser" }
+function guestInteract(trigger, me, clsCode)
+    local s = guestBindOnHost(trigger, me) .. "; our animation: " .. playInteraction(trigger, me)
+    s = s .. "; host's copy asked " .. tostring(fsToHost(29, nameHash22(name(trigger)) + clsCode * 4194304))
+    return s
+end
+tgFallback, tgFbLines = {}, 0
+function guestFallbackTick(now)
+    for n, f in pairs(tgFallback) do
+        local done = try(f.done)
+        if done then
+            tgFbLines = tgFbLines + 1
+            if tgFbLines <= 60 then log(f.what .. ": " .. n .. " done by the game's own path " .. string.format("%.1f s", now - f.at) .. " after our press") end
+            tgFallback[n] = nil
+        elseif now - f.at > f.wait then
+            tgFbLines = tgFbLines + 1
+            if tgFbLines <= 60 then log(f.what .. ": " .. n .. " not done " .. f.wait .. " s after our press -> the host's fallback (" .. tostring(fsToHost(f.kind, f.data)) .. ")") end
+            tgFallback[n] = nil
+        end
+    end
+end
+tgAt, tgLast, tgPressAt, tgDoorSt, tgSent, tgLines, tgLeft = -1000, nil, {}, {}, {}, 0, {}
+function trigGuestTick()
+    local wantDoors, wantMistles, wantReleasers = iniHas("guest_doors=1"), iniHas("guest_mistles=1"), iniHas("guest_releasers=1")
+    if not wantDoors and not wantMistles and not wantReleasers then return end
+    local now = os.clock()
+    -- nothing is read from a world that is still loading or being torn down (the 11-24 join crash came from such reads)
+    if not streamSettled(now) or not worldSettledAfterTravel(now) then return end
+    local gs = appGS()
+    local asGuest = valid(gs) and tostring(try(function() return gs.Role end)) == "1"
+    local pc = localPC()
+    local me = valid(pc) and try(function() return pc.Pawn end) or nil
+    local meA = valid(me) and try(function() return me:GetAddress() end)
+    local function say(s) tgLines = tgLines + 1; if tgLines <= 120 then log(s) end end
+    -- presses noted by CoopNative
+    local f = io.open(WIN64 .. "\\plugins\\CoopNative.triginput", "r")
+    if f then
+        local s = f:read("*a") or ""
+        f:close(); os.remove(WIN64 .. "\\plugins\\CoopNative.triginput")
+        for a, ty, who in s:gmatch("(%x+) (%d+) (%x+)") do
+            -- (11-26) a rotten Mistle (RadarMapReleaser): the host releases the map for everyone, we play its animation
+            local rel = asGuest and wantReleasers and meA and tonumber(who, 16) == meA and findByAddress("RadarMapReleaser", tonumber(a, 16)) or nil
+            if rel then
+                local rn = name(rel)
+                if not tgSent[rn] or now - tgSent[rn] > 3 then
+                    tgSent[rn] = now
+                    say("rotten Mistle: we purified " .. rn .. " (input " .. ty .. ", released " .. tostring(try(function() return rel.bMapReleased end)) .. ") -> the game's own path on the host: " .. guestInteract(rel, me, 2))
+                    local relRef = rel
+                    -- (11-26 20:52) his animation plays on both PCs, but in co-op its cue does not release the map: the host releases it
+                    -- with the game's own MulticastReleaseMap right after the animation (3.7 s)
+                    tgFallback[rn] = { what = "rotten Mistle", at = now, wait = 4, kind = 27, data = nameHash22(rn), done = function() return relRef.bMapReleased == true end }
+                end
+            end
+            local d = (not rel) and asGuest and findByAddress("DoorBase", tonumber(a, 16)) or nil
+            if d and meA and tonumber(who, 16) == meA then
+                local n = name(d)
+                local key = n .. ":" .. ty
+                if not tgSent[key] or now - tgSent[key] > 1.5 then
+                    tgSent[key] = now
+                    local missing, nkeys = doorKeysMissing(d, me)
+                    local left = doorLeftToHost(d)
+                    local inArea = try(function() return d:IsAuthorization(me) end)
+                    if left then
+                        say("door: we pressed " .. n .. ", but it is " .. left .. " -> not sent (the host opens it)")
+                    elseif inArea == false then
+                        say("door: we pressed " .. n .. ", but we are not in its area (IsAuthorization false) -> not sent")
+                    elseif #missing > 0 then
+                        say("door: we pressed " .. n .. ", but we do not have its key(s) " .. table.concat(missing, ", ") .. " -> not sent (our game shows its own key message)")
+                    else
+                        tgPressAt[n] = now
+                        if not tgSent[n] or now - tgSent[n] > 1.5 then
+                            tgSent[n] = now
+                            say("door: we pressed " .. n .. " (input " .. ty .. ", state " .. tostring(try(function() return d.DoorState end)) .. ", " ..
+                                (nkeys > 0 and (nkeys .. " key(s), all ours") or "no key needed") .. ") -> the game's own path on the host: " .. guestInteract(d, me, 0))
+                            local dRef = d
+                            tgFallback[n] = { what = "door", at = now, wait = 10, kind = 24, data = nameHash22(n) + (tonumber(ty) % 4) * 4194304,
+                                              done = function() local s0 = dRef.DoorState; return s0 == 1 or s0 == 2 end }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    -- a Mistle press that CoopNative kept from running here
+    local mf = io.open(WIN64 .. "\\plugins\\CoopNative.mistlereq", "r")
+    if mf then
+        local s = mf:read("*a") or ""
+        mf:close(); os.remove(WIN64 .. "\\plugins\\CoopNative.mistlereq")
+        local a, st = s:match("(%x+) (%d+)")
+        local m = a and asGuest and findByAddress("CheckPointBase", tonumber(a, 16)) or nil
+        if m then
+            if not (tgSent[name(m)] and now - tgSent[name(m)] < 5) then
+                tgSent[name(m)] = now
+                say("Mistle: we activated " .. name(m) .. " (state " .. tostring(st) .. ") -> the game's own path on the host: " .. guestInteract(m, me, 1))
+            end
+            local mRef = m
+            tgFallback[name(m)] = { what = "Mistle", at = now, wait = 12, kind = 25, data = nameHash22(name(m)), done = function() return mRef.CheckPointState == 2 end }
+        elseif a then
+            say("Mistle: activation press at 0x" .. a .. ", but no Mistle with that address (or not in a host's world)")
+        end
+    end
+    pcall(guestFallbackTick, now)
+    if now - tgAt < 0.5 then return end
+    tgAt = now
+    if not asGuest or not valid(me) then
+        if tgLast ~= "trigbtn" then tgLast = "trigbtn"; vmCmd("trigbtn") end
+        return
+    end
+    local pl = try(function() return me:K2_GetActorLocation() end)
+    if not pl then return end
+    local rows = {}
+    local function consider(o, isDoor)
+        local l = try(function() return o:K2_GetActorLocation() end)
+        if not l then return end
+        local d2 = (l.X - pl.X) ^ 2 + (l.Y - pl.Y) ^ 2 + (l.Z - pl.Z) ^ 2
+        if d2 < 2500 * 2500 then rows[#rows + 1] = { o = o, d2 = d2, door = isDoor } end
+    end
+    if wantDoors then
+        for _, d in ipairs(FindAllOf("DoorBase") or {}) do
+            if valid(d) then
+                local n, st = name(d), try(function() return d.DoorState end)
+                -- his own game opened the door after his press (seen within 8 m, up to 5 s after the press)
+                local prev = tgDoorSt[n]
+                tgDoorSt[n] = st
+                if (prev == 0 or prev == 4) and (st == 1 or st == 2) and tgPressAt[n] and now - tgPressAt[n] < 5 then
+                    tgPressAt[n] = nil
+                    say("door: " .. n .. " opened on our side after our press (state " .. tostring(prev) .. " -> " .. tostring(st) .. ") -> told the host " .. tostring(fsToHost(26, nameHash22(n))))
+                end
+                local left = (st == 0 or st == 4) and doorLeftToHost(d) or nil
+                if not left and (st == 0 or st == 4) then
+                    local missing = doorKeysMissing(d, me)
+                    if #missing > 0 then left = "locked (we lack " .. table.concat(missing, ", ") .. ")" end
+                end
+                if left and not tgLeft[n] then tgLeft[n] = true; say("door: " .. n .. " is " .. left .. " -> its prompt stays the game's own for us") end
+                if (st == 0 or st == 4) and not left then consider(d, true) end
+            end
+        end
+    end
+    if wantMistles then
+        for _, m in ipairs(FindAllOf("CheckPointBase") or {}) do
+            if valid(m) and try(function() return m.CheckPointState end) ~= 2 then consider(m, false) end
+        end
+    end
+    if wantReleasers then
+        for _, m in ipairs(FindAllOf("RadarMapReleaser") or {}) do
+            if valid(m) and try(function() return m.bMapReleased end) == false then consider(m, false) end
+        end
+    end
+    table.sort(rows, function(x, y) return x.d2 < y.d2 end)
+    local parts = {}
+    for i = 1, math.min(16, #rows) do
+        local a = try(function() return rows[i].o:GetAddress() end)
+        if a then parts[#parts + 1] = string.format("%X", a) end
+    end
+    local line = "trigbtn " .. table.concat(parts, " ")
+    if line ~= tgLast then
+        tgLast = line
+        vmCmd(line)
+    end
+end
+-- Log only (trig_census=1; 2026-11-26, for the vestige after the first boss: on the guest his press started his own scene, which
+-- waited for the host; the host could use it only after the guest left). In co-op, every 2 s: the interactable triggers within 4 m of
+-- our character with class, state, visibility and the game's own button / authorization answer for us; a line when that changes.
+tcAt, tcLast, tcLines = -1000, nil, 0
+function trigCensusTick()
+    if not iniHas("trig_census=1") then return end
+    local now = os.clock()
+    if now - tcAt < 2 then return end
+    tcAt = now
+    if not streamSettled(now) or not worldSettledAfterTravel(now) then return end
+    local players = 0
+    for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do if valid(p) then players = players + 1 end end
+    if players < 2 then tcLast = nil; return end
+    local me = try(function() return localPC().Pawn end)
+    local pl = valid(me) and try(function() return me:K2_GetActorLocation() end)
+    if not pl then return end
+    local rows = {}
+    for _, t in ipairs(FindAllOf("FieldTriggerBase") or {}) do
+        local l = valid(t) and try(function() return t:K2_GetActorLocation() end)
+        if l then
+            local d = math.sqrt((l.X - pl.X) ^ 2 + (l.Y - pl.Y) ^ 2 + (l.Z - pl.Z) ^ 2) / 100
+            if d < 4 then rows[#rows + 1] = { t = t, d = d } end
+        end
+    end
+    table.sort(rows, function(a, b) return a.d < b.d end)
+    local parts = {}
+    for i = 1, math.min(6, #rows) do
+        local t = rows[i].t
+        local cls = try(function() return t:GetClass():GetFName():ToString() end) or "?"
+        parts[#parts + 1] = string.format("%s (%s) state %s visible %s button %s auth %s mistle %s door %s", name(t), cls, tostring(try(function() return t.State end)),
+            tostring(try(function() return t.bGimmickVisibility end)), tostring(try(function() return t:IsActionButtonActive(me) end)),
+            tostring(try(function() return t:IsAuthorization(me) end)), tostring(try(function() return t.CheckPointState end)), tostring(try(function() return t.DoorState end))) ..
+            (cls:find("RadarMapReleaser", 1, true) and (" released " .. tostring(try(function() return t.bMapReleased end))) or "")
+    end
+    local line = table.concat(parts, " | ")
+    if line ~= tcLast then
+        tcLast = line
+        tcLines = tcLines + 1
+        if tcLines <= 200 then log("trigger census: " .. (line ~= "" and line or "none within 4 m")) end
+    end
+end
+-- The vestige after the first boss (owner 11-26: "picking up the vestige from the boss is still not possible"): on the host its starter
+-- (BP_ScenarioPlayTrigger_e01806_Starter) was active and visible, but its button answered no while a guest was there (in vanilla a boss
+-- kill ends the session, so a host never meets it with a guest). host_vestige=1: in co-op the host's story starters within 25 m that are
+-- active (State 1) and visible go to CoopNative's trigger list, which turns only their "no" into a yes; their own input then runs as in
+-- single player, and the memory machinery takes the guests along.
+hvAt, hvLast = -1000, nil
+function hostVestigeTick()
+    if not iniHas("host_vestige=1") then return end
+    local now = os.clock()
+    if now - hvAt < 1 then return end
+    hvAt = now
+    local gs = appGS()
+    if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
+    if not streamSettled(now) or not worldSettledAfterTravel(now) then return end
+    local players = 0
+    for _, pc in ipairs(FindAllOf("ActionPlayerController_C") or {}) do if valid(pc) then players = players + 1 end end
+    local parts, names = {}, {}
+    local me = try(function() return localPC().Pawn end)
+    local pl = valid(me) and try(function() return me:K2_GetActorLocation() end)
+    if players >= 2 and pl then
+        for _, t in ipairs(FindAllOf("FieldTriggerBase") or {}) do
+            local cls = valid(t) and try(function() return t:GetClass():GetFName():ToString() end) or ""
+            if cls:find("ScenarioPlayTrigger", 1, true) and cls:find("Starter", 1, true) and try(function() return t.State end) == 1 and
+               try(function() return t.bGimmickVisibility end) == true then
+                local l = try(function() return t:K2_GetActorLocation() end)
+                if l and (l.X - pl.X) ^ 2 + (l.Y - pl.Y) ^ 2 + (l.Z - pl.Z) ^ 2 < 2500 * 2500 and #parts < 16 then
+                    parts[#parts + 1] = string.format("%X", try(function() return t:GetAddress() end) or 0)
+                    names[#names + 1] = name(t)
+                end
+            end
+        end
+    end
+    local line = "trigbtn " .. table.concat(parts, " ")
+    if line ~= hvLast then
+        hvLast = line
+        vmCmd(line)
+        log("vestige (host): story starter(s) open for us in co-op: " .. (#names > 0 and table.concat(names, ", ") or "none"))
+    end
+end
+-- (11-26 20:36) the guest's rotten Mistle: his animation played on the host's copy of him, but the host was far away and the engine
+-- does not tick a character nobody sees, so the animation's cue (which releases the map) never fired until the host came near. On the
+-- host the guests' character meshes therefore always tick their pose (MeshComponentUpdateFlag AlwaysTickPose 1; the cues fire).
+-- (11-29 15:00, owner: "he was phasing in the home base as well, but walking out of the host's line of sight fixed it") the guests' meshes
+-- start at 0 (AlwaysTickPoseAndRefreshBones); setting 1 LOWERED that to "refresh the bones only while rendered", on the host only (where
+-- the phasing shows), so his pose and bounds depended on the host's view after every new character / move. Now the flag is only ever
+-- raised to 0 (always tick and always refresh the bones), which still fires the cues.
+hgmAt, hgmDone = -1000, {}
+function hostGuestMeshTick()
+    local now = os.clock()
+    if now - hgmAt < 5 then return end
+    hgmAt = now
+    local gs = appGS()
+    if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
+    for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+        local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
+        local m = valid(g) and try(function() return g.Mesh end)
+        local uf = valid(m) and try(function() return m.MeshComponentUpdateFlag end)
+        if type(uf) == "number" and uf ~= 0 then
+            local before = uf
+            local ok = pcall(function() m.MeshComponentUpdateFlag = 0 end)
+            local n = name(g)
+            if not hgmDone[n] then hgmDone[n] = true; log("guest animation: " .. n .. "'s mesh always ticks and refreshes its bones, seen or not (update flag " .. tostring(before) .. " -> 0) " .. tostring(ok)) end
+        end
+    end
+end
+hdPending, hdLines = {}, 0
+function hostGuestPawnNear(l)
+    local best, bd
+    for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+        local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
+        local gl = valid(g) and try(function() return g:K2_GetActorLocation() end)
+        if gl then
+            local d2 = l and ((gl.X - l.X) ^ 2 + (gl.Y - l.Y) ^ 2 + (gl.Z - l.Z) ^ 2) or 0
+            if not bd or d2 < bd then best, bd = g, d2 end
+        end
+    end
+    return best, bd and math.sqrt(bd) / 100 or nil
+end
+function hostSay(s) hdLines = hdLines + 1; if hdLines <= 150 then log(s) end end
+function hostDoorIn(kind, data)
+    if kind == 24 then
+        local hash, ty = data % 4194304, data // 4194304
+        local d = findByHash("DoorBase", hash)
+        if not d then hostSay("door: the guest pressed a door that is not here (hash " .. hash .. ")"); return end
+        local n, st = name(d), try(function() return d.DoorState end)
+        if st == 1 or st == 2 then hostSay("door: the guest pressed " .. n .. ", already opening/open here (state " .. tostring(st) .. ")"); return end
+        -- (11-26) a lever door or a story-locked door is never opened from a guest's press, also checked here on the host
+        local left = doorLeftToHost(d)
+        if left then hostSay("door: the guest pressed " .. n .. ", but it is " .. left .. " -> refused (its lever / the story opens it)"); return end
+        local g, dist = hostGuestPawnNear(try(function() return d:K2_GetActorLocation() end))
+        if not valid(g) then hostSay("door: the guest pressed " .. n .. ", but his character is not here"); return end
+        if hdPending[n] then return end   -- press and release of one push: opened once
+        local act = try(function() return d:IsActionButtonActive(g) end)
+        local auth = try(function() return d:IsAuthorization(g) end)
+        local cond = try(function() return d:CheckExecuteCondition(d, g) end)
+        if auth == false or cond == false then
+            hostSay(string.format("door: the guest pressed %s (%.1f m away), but for him authorization %s, condition %s -> refused", n, dist or -1, tostring(auth), tostring(cond)))
+            return
+        end
+        -- 11-26 18:31 test: running the door's input for his character here left it closed (state 4 -> 4), and his own run of it crashed
+        -- his game. The door is set to its own "opening" state instead (replicated; OnRep_DoorState plays the opening on every PC);
+        -- if it is not open 4 s later, OpenImmediate.
+        local a, ea = pcall(function() d.DoorState = 1 end)
+        local b, eb = pcall(function() d:OnRep_DoorState() end)
+        hdPending[n] = { d = d, at = os.clock(), from = st }
+        hostSay(string.format("door: the guest pressed %s (input %d, %.1f m away; for him: button %s, authorization %s, condition %s) -> opening: state %s %s, OnRep %s, now %s",
+            n, ty, dist or -1, tostring(act), tostring(auth), tostring(cond), tostring(st), a and "-> 1" or ("FAILED " .. tostring(ea):sub(1, 60)),
+            b and "ok" or tostring(eb):sub(1, 60), tostring(try(function() return d.DoorState end))))
+    elseif kind == 26 then
+        local d = findByHash("DoorBase", data)
+        if not d then return end
+        local n = name(d)
+        hdPending[n] = hdPending[n] or { d = d, at = os.clock() }
+        hdPending[n].localAt = os.clock()
+        hostSay("door: " .. n .. " opened on the guest's side (state here " .. tostring(try(function() return d.DoorState end)) .. ")")
+    elseif kind == 29 then
+        local hash, clsCode = data % 4194304, data // 4194304
+        local tr = findByHash(TRIG_CLASSES[clsCode] or "DoorBase", hash)
+        if not tr then hostSay("interaction: the guest used a " .. tostring(TRIG_CLASSES[clsCode]) .. " that is not here (hash " .. hash .. ")"); return end
+        local g, dist = hostGuestPawnNear(try(function() return tr:K2_GetActorLocation() end))
+        if not valid(g) then hostSay("interaction: the guest's character is not here"); return end
+        hostSay(string.format("interaction: the guest uses %s (%.1f m away) -> his animation on our copy of him: %s", name(tr), dist or -1, playInteraction(tr, g)))
+        -- (11-27 08:23, owner: the map reveal came ~2 s after his animation) the game releases the map ~0.5 s after the press
+        -- (host's own purification 11-26 19:21:26.77 press -> 27.39 released and saved), not at the end of the animation: so the
+        -- host releases it 0.5 s after his interaction arrives; his 4-s fallback (kind 27) stays as the safety net
+        if clsCode == 2 then rmPending[hash] = os.clock() + 0.5 end
+    elseif kind == 27 then
+        -- (11-26) the guest purified a rotten Mistle: released here as the game does it after its animation (MulticastReleaseMap runs
+        -- on every PC; bMapReleased is replicated), then its save event; the guest's own world gets it through the progress mirror
+        local m = findByHash("RadarMapReleaser", data)
+        if not m then hostSay("rotten Mistle: the guest purified one that is not here (hash " .. data .. ")"); return end
+        local n, was = name(m), try(function() return m.bMapReleased end)
+        if was == true then hostSay("rotten Mistle: the guest purified " .. n .. ", already released here"); return end
+        local a, ea = pcall(function() m:MulticastReleaseMap() end)
+        local mid = try(function() return m.bMapReleased end)
+        local b, eb = true, nil
+        if mid ~= true then b, eb = pcall(function() m.bMapReleased = true; m:OnRepMapReleased() end) end
+        local c, ec = pcall(function() m:HoldStateEvent_OnNotifySave() end)
+        hostSay(string.format("rotten Mistle: the guest purified %s -> MulticastReleaseMap %s (released %s -> %s)%s, saved %s", n, a and "ok" or tostring(ea):sub(1, 60),
+            tostring(was), tostring(try(function() return m.bMapReleased end)), mid ~= true and (", flag set by us " .. (b and "ok" or tostring(eb):sub(1, 60))) or "",
+            c and "ok" or tostring(ec):sub(1, 60)))
+    elseif kind == 25 then
+        local m = findByHash("CheckPointBase", data)
+        if not m then hostSay("Mistle: the guest activated a Mistle that is not here (hash " .. data .. ")"); return end
+        local n, st = name(m), try(function() return m.CheckPointState end)
+        if st == 2 then hostSay("Mistle: the guest activated " .. n .. ", already open here"); return end
+        local a, ea = pcall(function() m:OpenImmediate() end)
+        local st2 = try(function() return m.CheckPointState end)
+        local b, eb = pcall(function() m:Multicast_InitState(true) end)
+        local c, ec = pcall(function() m:HoldStateEvent_OnNotifySave() end)
+        hostSay(string.format("Mistle: the guest activated %s -> opened in our world: OpenImmediate %s (state %s -> %s), every PC %s, saved %s (flag %s)", n,
+            a and "ok" or tostring(ea):sub(1, 60), tostring(st), tostring(st2), b and "ok" or tostring(eb):sub(1, 60), c and "ok" or tostring(ec):sub(1, 60),
+            tostring(try(function() return m.HoldStateFlagName:ToString() end))))
+    end
+end
+rmPending = {}
+function hostRottenTick()
+    local now = os.clock()
+    for h, at in pairs(rmPending) do
+        if now >= at then rmPending[h] = nil; pcall(hostDoorIn, 27, h) end
+    end
+end
+function hostDoorTick()
+    pcall(hostRottenTick)
+    local now = os.clock()
+    for n, p in pairs(hdPending) do
+        local st = valid(p.d) and try(function() return p.d.DoorState end)
+        if st == 2 then
+            local ok = pcall(function() p.d:HoldStateEvent_OnNotifySave() end)
+            hostSay("door: " .. n .. " is open in our world -> saved " .. tostring(ok) .. " (flag " .. tostring(try(function() return p.d.HoldStateFlagName:ToString() end)) .. ")")
+            hdPending[n] = nil
+        elseif st ~= 2 and now - p.at > 4 and not p.forced then
+            p.forced = true
+            local ok, er = pcall(function() p.d:OpenImmediate() end)
+            hostSay("door: " .. n .. " not open 4 s after the guest's press (state " .. tostring(st) .. ") -> OpenImmediate " .. (ok and "ok" or tostring(er):sub(1, 80)) ..
+                ", state " .. tostring(try(function() return p.d.DoorState end)))
+        elseif st ~= p.lastSt then
+            p.lastSt = st
+            hostSay("door: " .. n .. " state " .. tostring(st) .. " (" .. string.format("%.1f", now - p.at) .. " s after the guest's press)")
+        elseif not valid(p.d) or now - p.at > 20 then
+            if valid(p.d) then hostSay("door: " .. n .. " not opened within 20 s of the guest's press (state " .. tostring(st) .. ")") end
+            hdPending[n] = nil
+        end
+    end
+end
 PM_KINDS = {
     { cls = "ChestBase", field = "ChestState", done = 2, what = "chest" },
     { cls = "CheckPointBase", field = "CheckPointState", done = 2, what = "Mistle" },
+    { cls = "DoorBase", field = "DoorState", done = 2, what = "door" },
+    { cls = "RadarMapReleaser", field = "bMapReleased", done = true, what = "rotten Mistle" },
 }
 pmSeen, pmSaved, pmAt, pmLines = {}, {}, -1000, 0
 function progressMirrorTick()
@@ -3598,7 +4732,1696 @@ function hpRefillTick()
         end
     end
 end
+-- Chain follow (chain_follow=1, host; owner 11-27: "anytime my character is created and I get control of it, the guest should get to
+-- move his too"). Solo chain trace 11-27: during a story chain the host's game swaps its character for a PlayerSpawner placeholder
+-- at the target (no body, no physics), streams the target's levels and only then creates the new character (8 times from the
+-- boss kill to Home Base); the guest's game cannot create characters, so his body stayed where it was and fell when the levels
+-- under it went away (11-27 09:50:15 at the memory end), which also ended his own copy of the story chain.
+-- Now: when our character is replaced by a placeholder or a hidden cutscene double, the guests are parked (held in the air, hidden:
+-- the group-teleport hold, no fade, so their own copies of the cutscenes stay visible); once we have had control of our new
+-- character for 1 s (a player character, visible, walking, no scene playing, move input not ignored), each guest gets a short fade
+-- and a new character next to us (his arrival hold waits for his levels). The memory end follows the same rule.
+function hostInControlNow()
+    local pc = localPC()
+    local p = valid(pc) and try(function() return pc.Pawn end) or nil
+    if not valid(p) or not name(p):find("BP_Player_C", 1, true) then return false end
+    if try(function() return p.bHidden end) == true then return false end
+    local cm = try(function() return p.CharacterMovement end)
+    if not valid(cm) or try(function() return cm.MovementMode end) ~= 1 then return false end
+    local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+    if try(function() return sm:IsScenarioPlaying(p) end) == true then return false end
+    if try(function() return pc:IsMoveInputIgnored() end) == true then return false end
+    return true
+end
+hicSince = nil
+function hostInControl(sec) return hicSince ~= nil and os.clock() - hicSince >= (sec or 1.0) end
+cfArmed, cfLastCtl = true, nil
+-- Guest restore (11-27, guest_restore=1; CoopNative starts the game's own player move for his controller next to ours, see coopnative.c).
+-- Host: each controller listed in CoopNative.grestore gets a new character from that move; it is held still (flying, no gravity) and his
+-- PC is told (CoopRestoreWait); once his PC reports its levels loaded (kind 31), or after 20 s, it walks again. Guest: on CoopRestoreWait,
+-- reports (kind 31) when every streaming level that should be loaded and shown is, for 1 s, with a character of his own.
+-- Staged (default since the 11-27 21:08 guest crash; guest_restore_together=1 = the old same-call move): CoopNative only queues his move
+-- ("S" lines); his old character is held where it is, and his move (RequestPlayerSpawn without the appear effect, next to us) starts once
+-- our new character is here and his PC has reported (kind 31: levels loaded, our character there) or 20 s passed; up to 3 tries.
+-- (11-27 round 2) the place is the game's target for our move, and he is released only with a floor under him (else moved next to us).
+-- He fell off the blood code scene's small invisible floor (BlockingVolume_GetBC_Kyosenshi) from 1.2 m to our right: on this host the
+-- floor under him is asked of his movement (K2_FindFloor, as hbFloorOk); none -> he is put at spots 0.9 m around our character until one
+-- has a floor (then at ours); 40 s at most, then released anyway.
+function grFloorOk(p)
+    local cm = valid(p) and try(function() return p.CharacterMovement end) or nil
+    local loc = valid(p) and try(function() return p:K2_GetActorLocation() end) or nil
+    if not valid(cm) or not loc then return true, "no movement" end
+    local res = {}
+    local ok, er = pcall(function() cm:K2_FindFloor(loc, res) end)
+    if not ok or res.bBlockingHit == nil then return true, "floor check unavailable (" .. tostring(er):sub(1, 80) .. ")" end
+    local good = res.bBlockingHit == true and res.bWalkableFloor == true and type(res.FloorDist) == "number" and res.FloorDist < 200
+    return good, string.format("hit %s walkable %s dist %s at %.0f,%.0f,%.0f", tostring(res.bBlockingHit), tostring(res.bWalkableFloor), tostring(res.FloorDist), loc.X, loc.Y, loc.Z)
+end
+function grFloorGate(e)
+    local ok, info = grFloorOk(e.held)
+    if ok then
+        if e.floorLogged ~= "ok" then e.floorLogged = "ok"; log("guest restore: floor under " .. name(e.held) .. ": " .. info) end
+        return true
+    end
+    if os.clock() - e.heldAt > 40 then log("guest restore: still no floor under " .. name(e.held) .. " after 40 s (" .. info .. ") -> released anyway"); return true end
+    if e.floorTried then return false end
+    e.floorTried = true
+    local our = try(function() return localPC().Pawn end)
+    local ol = valid(our) and name(our):find("BP_Player_C", 1, true) and try(function() return our:K2_GetActorLocation() end) or nil
+    local yaw = valid(our) and try(function() return our:K2_GetActorRotation().Yaw end) or 0
+    if not ol then log("guest restore: no floor under " .. name(e.held) .. " (" .. info .. "), our character is not here to stand next to -> held"); e.floorTried = false; return false end
+    local r = { Pitch = 0, Yaw = yaw, Roll = 0 }
+    for _, a in ipairs({ 180, 90, -90, 0, 135, -135, 45, -45 }) do
+        local yr = math.rad(yaw + a)
+        local cand = { X = ol.X + math.cos(yr) * 90, Y = ol.Y + math.sin(yr) * 90, Z = ol.Z + 5 }
+        pcall(function() e.held:K2_TeleportTo(cand, r) end)
+        local ok2, info2 = grFloorOk(e.held)
+        if ok2 then log("guest restore: no floor under " .. name(e.held) .. " (" .. info .. ") -> moved " .. a .. " degrees from our facing, 0.9 m from us: " .. info2); return true end
+    end
+    pcall(function() e.held:K2_TeleportTo({ X = ol.X, Y = ol.Y, Z = ol.Z + 5 }, r) end)
+    local ok3, info3 = grFloorOk(e.held)
+    log("guest restore: no floor under " .. name(e.held) .. " (" .. info .. ") nor 0.9 m around us -> put at our own spot: " .. info3)
+    return ok3
+end
+grList, grWaitAt, grStable, grReadyAt = {}, nil, nil, nil
+-- (11-27 22:57 the host crashed inside UE4SS's object search at the memory start, as 11-03 / 11-27 22:22: more searches per second
+-- make it likelier) the role is looked up every 2 s, the guest's host-character search and the host's cutscene check run twice a second
+grRole, grRoleAt, grHcAt, chAt = nil, -1000, -1000, -1000
+function grRoleNow()
+    if os.clock() - grRoleAt >= 2 then
+        grRoleAt = os.clock()
+        local g = appGS()
+        grRole = valid(g) and try(function() return g.Role end) or nil
+    end
+    return grRole
+end
+-- Arrival gate (11-28, owner: "use game internal/native 'wait' function to make it so that both the host and guest leave the loading
+-- screen at the same time"; v3 21:30: "recognize when things are being told to play and harness that function"), arrival_sync=1 on
+-- both PCs. CoopNative holds the game's last wait before a cutscene / the memory sequence plays and writes CoopNative.arrive
+-- ("<state> <tick> <kind>": 1 preparing, 2 ready to play; kind 1 cutscene, 2 memory). The guest sends state + 4 * kind to the host
+-- (kind 33, again every 3 s while not 0). The host gives the go once neither PC is still preparing and, for a cutscene, his move next to
+-- us is done (not a move that waits for the blood code scene; at the memory start his move comes after the memory sequence starts):
+-- "CoopArriveGo" to him, and its own go (CoopNative.arrgo) half his ping later, so both start playing together.
+arrGuest, arrMine, arrSentAt, arrGoAt, arrWhy = nil, 0, 0, -100, nil
+function arrStateText(s)
+    return ({ [0] = "out of the scene start", [1] = "preparing", [2] = "READY TO PLAY (held for the go)", [3] = "given the go" })[s] or tostring(s)
+end
+function arrRead()
+    local f = io.open(WIN64 .. "\\plugins\\CoopNative.arrive", "r")
+    if not f then return 0 end
+    local t = f:read("*l") or ""
+    f:close()
+    local st, kd = t:match("^(%d) %d+ (%d)")
+    return tonumber(st or t:match("^(%d)")) or 0, tonumber(kd) or 1
+end
+function arrGo(delayMs)
+    local f = io.open(WIN64 .. "\\plugins\\CoopNative.arrgo", "w")
+    if f then f:write(tostring(delayMs or 0)); f:close() end
+end
+function arrRestoreBusy()
+    for _, e in ipairs(grList or {}) do
+        if not e.gaveUp and os.clock() - e.at < 60 then
+            if e.held then return "his new character waits for his PC's report" end
+            if e.check and not e.staged then return "his PC has not said yet where its character is" end
+            if e.staged and not e.bcWait then return "his move next to us is still to come" end
+        end
+    end
+    return nil
+end
+function arrGuestPing()
+    for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+        if valid(c) and not try(function() return c:IsLocalController() end) then
+            local p = try(function() return c.PlayerState.Ping end)
+            if p then return p * 4 end
+        end
+    end
+    return 0
+end
+-- (11-28 21:35, owner: "she's phasing in and out again in the home base") host, Home Base: for 40 s after Home Base mode went on our
+-- copy of a guest character, log every change of what our screen does with it (hidden, mesh visible, its parts on, movement mode)
+hbPhase = {}
+-- (11-29 14:15) also for 60 s after our tp / bringspawn (owner: "he's phased out after you brought him to the boss area"), not only in
+-- Home Base; the native side logs the game's own dither ("PHASE CharaInvisible", "PHASE SetActorHiddenByDither") with phase_trace=1
+phaseArm = -1000
+function hbPhaseTick()
+    if grRoleNow() ~= 3 then return end
+    if not hbInBase() and os.clock() - phaseArm > 60 then return end
+    for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+        local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
+        local ga = valid(g) and name(g):find("BP_Player_C", 1, true) and try(function() return g:GetAddress() end) or nil
+        if ga and name(try(function() return localPC().Pawn end) or g):find("BP_Player_C", 1, true) then
+            local e = hbPhase[ga]
+            if not e or e.arm ~= phaseArm then e = { at = os.clock(), last = nil, n = 0, arm = phaseArm }; hbPhase[ga] = e end
+            if os.clock() - e.at < 60 and e.n < 200 then
+                -- (21:45 the host crashed in UE4SS's object search while v1 of this read his old character's AttachChildren during the
+                -- Home Base load) no part list any more, and only once Home Base mode is on this character
+                local m = try(function() return g.Mesh end)
+                local line = string.format("hidden %s mesh %s hiddenInGame %s mode %s", tostring(try(function() return g.bHidden end)),
+                    tostring(valid(m) and try(function() return m:IsVisible() end)), tostring(valid(m) and try(function() return m.bHiddenInGame end)),
+                    tostring(try(function() return g.CharacterMovement.MovementMode end)))
+                if line ~= e.last then
+                    e.last = line; e.n = e.n + 1
+                    log(string.format("hb phase: %s %s", name(g), line))
+                end
+            end
+        end
+    end
+end
+-- (11-28 22:00, owner: "the guest gets the same animation and camera movement + effects and stands beside the host" at the memory
+-- start) study recorder, test switch memory_intro_trace=1 (test copies only): for 25 s from the memory start (our memory gate file,
+-- kind 2) log on change: our camera target and its place (rounded), every player character (place, hidden, current montage) and every
+-- level sequence actor. Logs only.
+miAt, miLast = nil, {}
+function miLog(key, line)
+    if miLast[key] == line then return end
+    miLast[key] = line
+    log("memory intro: " .. key .. " " .. line)
+end
+function miLoc(v) return v and string.format("%.0f,%.0f,%.0f", v.X, v.Y, v.Z) or "?" end
+function memIntroTick()
+    if not iniHas("memory_intro_trace=1") then return end
+    local st, kd = arrRead()
+    if st ~= 0 and kd == 2 and not miAt and os.clock() - (miDoneAt or -100) > 60 then miAt, miLast = os.clock(), {}; log("memory intro: recording 25 s") end
+    if not miAt then return end
+    if os.clock() - miAt > 25 then miAt, miDoneAt = nil, os.clock(); log("memory intro: recording over"); return end
+    local pc = localPC()
+    if not valid(pc) then return end
+    local vt = try(function() return pc:GetViewTarget() end)
+    miLog("view", valid(vt) and name(vt) or "none")
+    local cm = try(function() return pc.PlayerCameraManager end)
+    if valid(cm) then
+        local l = try(function() return cm:GetCameraLocation() end)
+        local r = try(function() return cm:GetCameraRotation() end)
+        if l and r then
+            miLog("camera", string.format("%.0f,%.0f,%.0f pitch %.0f yaw %.0f (fov %s)", math.floor(l.X / 50 + 0.5) * 50, math.floor(l.Y / 50 + 0.5) * 50,
+                math.floor(l.Z / 50 + 0.5) * 50, math.floor(r.Pitch / 5 + 0.5) * 5, math.floor(r.Yaw / 5 + 0.5) * 5,
+                tostring(try(function() return math.floor(cm:GetFOVAngle() + 0.5) end))))
+        end
+    end
+    local mine = try(function() return pc.Pawn:GetAddress() end)
+    for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
+        if valid(q) and not name(q):find("Default__", 1, true) then
+            local qa = try(function() return q:GetAddress() end)
+            local anim = try(function() return q.Mesh:GetAnimInstance() end)
+            local mt = valid(anim) and try(function() return anim:GetCurrentActiveMontage() end) or nil
+            miLog(name(q), string.format("%s at %s hidden %s montage %s anim %s mode %s autoPose %s paused %s noSkel %s", qa == mine and "(ours)" or "(other)",
+                miLoc(try(function() return q:K2_GetActorLocation() end)), tostring(try(function() return q.bHidden end)), valid(mt) and name(mt) or "none",
+                valid(anim) and name(anim) or "none", tostring(try(function() return q.Mesh.AnimationMode end)),
+                tostring(try(function() return q.Mesh.bOnlyAllowAutonomousTickPose end)), tostring(try(function() return q.Mesh.bPauseAnims end)),
+                tostring(try(function() return q.Mesh.bNoSkeletonUpdate end))))
+            miLog(name(q) .. " bones", introBones(q))
+        end
+    end
+    for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do
+        if valid(a) and not name(a):find("Default__", 1, true) then
+            local sp = try(function() return a.SequencePlayer end)
+            local playing = valid(sp) and try(function() return sp:IsPlaying() end) or false
+            local seq = try(function() return a.LevelSequence:ToString() end) or "?"
+            miLog(name(a), string.format("%s %s at %s", playing and "PLAYING" or "stopped", tostring(seq), miLoc(try(function() return a:K2_GetActorLocation() end))))
+        end
+    end
+end
+-- (11-28 22:15, owner chose "each sees own" for the memory intro) memory_intro_guest=1 (both PCs, off by default). The intro is the
+-- level sequence Memory_<id>_ex (rec-1128-gate7: e01900_ex_2 played 26.30-40.45 on the host with its camera; on his PC the same actor
+-- exists but never played, he stood beside the host's unanimated character). The host sends the sequence's name and position when its
+-- intro starts; his PC plays its own copy from that position (the sequence's camera takes his view), and the host's character is hidden
+-- on his screen while it plays. Which character his copy animates is traced natively (SEQ lines) for the next step.
+introSent, introAt, introScanAt, hostIntroSp = {}, nil, 0, nil
+function introHostPlaying()
+    return hostIntroSp ~= nil and valid(hostIntroSp) and try(function() return hostIntroSp:IsPlaying() end) == true
+end
+-- (11-29 09:35 round 12: his PC set his place, by the next tick he was back at his old spot every time: his old character is held there
+-- by our restore and its place is ours to decide) memory_intro_hostplace=1: while our intro plays, each guest character is put on our
+-- intro place here, where his place is decided (hidden on our screen during our intro); his PC only plays the animation
+hostIntroNoColl = {}
+function introHostPlaceTick()
+    if not iniHas("memory_intro_hostplace=1") or not hostIntroPlace then return end
+    if not introHostPlaying() then
+        -- our intro is over: the guest characters we put on our place collide again (his move next to us follows)
+        for k, q in pairs(hostIntroNoColl) do
+            if valid(q) then pcall(function() q:SetActorEnableCollision(true) end) end
+            hostIntroNoColl[k] = nil
+        end
+        return
+    end
+    for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+        local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
+        if valid(g) and name(g):find("BP_Player_C", 1, true) then
+            local gl = try(function() return g:K2_GetActorLocation() end)
+            local P = hostIntroPlace.l
+            if gl and ((gl.X - P.X) ^ 2 + (gl.Y - P.Y) ^ 2 + (gl.Z - P.Z) ^ 2) > 50 * 50 then
+                local ok = pcall(function() g:K2_SetActorLocationAndRotation(P, hostIntroPlace.r, false, {}, true) end)
+                -- (no collision while it stands on our place: our character walks off from there when the intro ends)
+                pcall(function() g:SetActorEnableCollision(false) end)
+                local ga = try(function() return g:GetAddress() end)
+                if ga then hostIntroNoColl[ga] = g end
+                hostIntroPlaced = (hostIntroPlaced or 0) + 1
+                if hostIntroPlaced <= 6 then
+                    local now = try(function() return g:K2_GetActorLocation() end)
+                    log(string.format("memory intro: the guest's %s put on our intro place %s for his intro (%s) -> now at %s", name(g), miLoc(P), ok and "ok" or "ERROR", now and miLoc(now) or "?"))
+                end
+            end
+        end
+    end
+end
+-- (11-29 20:35, owner: "still floating in the memory. rotation is off too"; float rec 20:34: during the intro the host's sequence puts
+-- the host's mesh at relative z 0, yaw 0 (its base stays -78/-90); on the guest's PC our lift kept the base turn -90 -> turned 90
+-- degrees) the host sends its mesh's relative place and turn while its intro plays (0.3 / 1 / 2 s in and on a change of 2+, 12 at
+-- most): his PC uses exactly those for the host's character (CoopIntroMesh:x,y,z,pitch,yaw,roll)
+function introHostMeshTick()
+    if not hostIntroMeshAt or hostIntroMeshN >= 12 then return end
+    local now = os.clock()
+    local age = now - hostIntroMeshAt
+    if age < 0.3 or now - hostIntroMeshSentAt < 0.25 then return end
+    local me = try(function() return localPC().Pawn end)
+    local m = valid(me) and try(function() return me.Mesh end) or nil
+    local rl = valid(m) and try(function() return m.RelativeLocation end) or nil
+    local rr = valid(m) and try(function() return m.RelativeRotation end) or nil
+    if not (rl and rr) then return end
+    local cur = { rl.X, rl.Y, rl.Z, rr.Pitch, rr.Yaw, rr.Roll }
+    local due = hostIntroMeshN == 0 or (hostIntroMeshN == 1 and age >= 1) or (hostIntroMeshN == 2 and age >= 2)
+    if not due and hostIntroMeshLast then
+        for i = 1, 6 do if math.abs(cur[i] - hostIntroMeshLast[i]) >= 2 then due = true; break end end
+    end
+    if not due then return end
+    hostIntroMeshN, hostIntroMeshLast, hostIntroMeshSentAt = hostIntroMeshN + 1, cur, now
+    local msg = string.format("CoopIntroMesh:%.1f,%.1f,%.1f,%.1f,%.1f,%.1f", cur[1], cur[2], cur[3], cur[4], cur[5], cur[6])
+    fsToGuests(msg)
+    if hostIntroMeshN <= 4 then log(string.format("memory intro: our mesh in our intro at %.1f s: place %.1f,%.1f,%.1f turn %.1f,%.1f,%.1f -> sent", age, cur[1], cur[2], cur[3], cur[4], cur[5], cur[6])) end
+end
+function introHostTick()
+    if not iniHas("memory_intro_guest=1") or grRoleNow() ~= 3 then return end
+    pcall(introHostPlaceTick)
+    if hostIntroG then
+        if introHostPlaying() then pcall(introOtherTick, hostIntroG); pcall(introHostMeshTick)
+        else pcall(introOtherEnd); hostIntroG = nil end
+    end
+    local st, kd = arrRead()
+    if st ~= 0 and kd == 2 then introAt = os.clock() end
+    -- (11-29 08:50, owner: "start a round with just the guest going to the memory so you can log what animation is playing on their
+    -- end") without co-op there is no memory gate: a slow scan (1 s) finds the intro too, so a solo game logs its own intro the same way
+    if not introAt or os.clock() - introAt > 40 then
+        if os.clock() - introScanAt < 1 then return end
+        introScanAt = os.clock()
+    end
+    for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do
+        local n = valid(a) and name(a) or ""
+        if n:match("^Memory_.-_ex") and not introSent[n] then
+            local sp = try(function() return a.SequencePlayer end)
+            if valid(sp) and try(function() return sp:IsPlaying() end) then
+                introSent[n] = true
+                hostIntroSp = sp
+                do
+                    local mine = try(function() return localPC().Pawn end)
+                    local ml = valid(mine) and try(function() return mine:K2_GetActorLocation() end) or nil
+                    local mr = valid(mine) and try(function() return mine:K2_GetActorRotation() end) or nil
+                    hostIntroPlace = ml and mr and { l = { X = ml.X, Y = ml.Y, Z = ml.Z }, r = { Pitch = mr.Pitch, Yaw = mr.Yaw, Roll = mr.Roll } } or nil
+                    hostIntroPlaced = 0
+                end
+                local pos = try(function() return sp:GetPlaybackPosition() end) or 0
+                -- (step 2) the binding the memory level's script set with AddBinding (our character in the lead role): its id goes along,
+                -- so his PC binds its own character to the same slot
+                local bstr = ""
+                local bo = try(function() return a.BindingOverrides end)
+                local bd = valid(bo) and try(function() return bo.BindingData end) or nil
+                if bd then
+                    pcall(function() bd:ForEach(function(i, e)
+                        local d = e:get()
+                        local id = d.ObjectBindingId
+                        local g = id.Guid
+                        local line = string.format("%d,%d,%d,%d,%d,%d", g.A, g.B, g.C, g.D, id.SequenceID, id.Space)
+                        local obj = try(function() return d.Object:Get() end)
+                        log("memory intro: our intro's binding " .. tostring(i) .. ": " .. line .. " -> " .. (valid(obj) and name(obj) or "?"))
+                        if bstr == "" then bstr = line end
+                    end) end)
+                end
+                -- (11-29 09:42 round 13) and our intro place: his PC sets the same place (ours alone did not reach his PC: his character's
+                -- place gets there only as a correction to his moves, and he does not move during the intro)
+                local pstr = hostIntroPlace and string.format("|%.1f,%.1f,%.1f,%.1f", hostIntroPlace.l.X, hostIntroPlace.l.Y, hostIntroPlace.l.Z, hostIntroPlace.r.Yaw) or ""
+                fsToGuests(string.format("CoopIntro:%s:%.2f:%s%s", n, pos, bstr, pstr))
+                pcall(floatRecArm)
+                hostIntroMeshAt, hostIntroMeshN, hostIntroMeshLast, hostIntroMeshSentAt = os.clock(), 0, nil, -100
+                local A1, B1, C1, D1 = bstr:match("^(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+)")
+                hostIntroG = A1 and { sp = sp, bind = { Guid = { A = tonumber(A1), B = tonumber(B1), C = tonumber(C1), D = tonumber(D1) } } } or nil
+                pcall(function() introLogSlots("our intro", introSlots(sp)) end)
+                -- the recorder (memory_intro_trace=1) follows our own intro too, also without co-op
+                if iniHas("memory_intro_trace=1") and not miAt then miAt, miLast = os.clock(), {}; log("memory intro: recording 25 s (our intro started)") end
+                local me = try(function() return localPC().Pawn end)
+                log("memory intro: our character " .. (valid(me) and name(me) or "?") .. " is " .. introGender(me) .. " (" ..
+                    tostring(try(function() return name(me.Mesh:GetAnimInstance()) end)) .. ")")
+                if valid(me) then pcall(introMeshes, "our", me) end
+                log(string.format("memory intro: ours %s plays (at %.2f s of %.1f) -> his PC plays it too", n, pos, try(function() return sp:GetLength() end) or -1))
+            end
+        end
+    end
+end
+giIntro = nil
+-- (11-29 08:46 round 6) his mesh ran on the intro's AnimSequencerInstance for the whole intro, like the host's, and still did not move:
+-- the host's character is male (ABP_PlayerMale), his is female (ABP_PlayerFemale), and an animation made for one skeleton does not play
+-- on the other. A female player can do this memory alone, so the intro most likely holds a slot per gender and the level script picks
+-- one. The sequence's slots (possessables) with their tracks are logged on both PCs, and his PC takes the other player slot when his
+-- character's gender is not the host's.
+function introSlots(sp)
+    local out = {}
+    local seq = try(function() return sp.Sequence end)
+    local ms = valid(seq) and try(function() return seq.MovieScene end) or nil
+    if not valid(ms) then return out end
+    pcall(function() ms.Possessables:ForEach(function(_, e)
+        local q = e:get()
+        local g, pg = q.Guid, q.ParentGuid
+        local cls = try(function() return name(q.PossessedObjectClass) end) or "?"
+        out[#out + 1] = { A = g.A, B = g.B, C = g.C, D = g.D, name = try(function() return q.Name:ToString() end) or "?", cls = cls,
+            top = (pg.A == 0 and pg.B == 0 and pg.C == 0 and pg.D == 0) }
+    end) end)
+    local tracks = {}
+    pcall(function() ms.ObjectBindings:ForEach(function(_, e)
+        local b = e:get()
+        local g = b.ObjectGuid
+        local names = {}
+        pcall(function() b.Tracks:ForEach(function(_, t) local tt = t:get(); names[#names + 1] = valid(tt) and name(tt) or "?" end) end)
+        tracks[string.format("%d,%d,%d,%d", g.A, g.B, g.C, g.D)] = table.concat(names, " ")
+    end) end)
+    for _, o in ipairs(out) do o.tracks = tracks[string.format("%d,%d,%d,%d", o.A, o.B, o.C, o.D)] or "" end
+    return out
+end
+function introLogSlots(who, slots)
+    for i, o in ipairs(slots) do
+        log(string.format("memory intro: %s slot %d %s (%s)%s id %d,%d,%d,%d tracks: %s", who, i, o.name, o.cls, o.top and "" or " (part)", o.A, o.B, o.C, o.D, o.tracks):sub(1, 420))
+    end
+    if #slots == 0 then log("memory intro: " .. who .. " no slots readable") end
+end
+-- (11-29 09:07 round 8: every readable value of his lead mesh matched the host's in its intro, still no motion) study: the mesh
+-- parts of a character (visible, which part they follow) and two of its bones' places, sampled by the recorder
+function introMeshes(who, q)
+    local cls = StaticFindObject("/Script/Engine.SkeletalMeshComponent")
+    local list = valid(cls) and try(function() return q:K2_GetComponentsByClass(cls) end) or nil
+    local parts = {}
+    if list then
+        pcall(function() list:ForEach(function(_, e)
+            local c = e:get()
+            if valid(c) then
+                local mp = try(function() return c.MasterPoseComponent:Get() end)
+                parts[#parts + 1] = string.format("%s%s%s", name(c), try(function() return c:IsVisible() end) and "" or " (hidden)",
+                    valid(mp) and (" -> " .. name(mp)) or "")
+            end
+        end) end)
+    end
+    log("memory intro: " .. who .. " " .. name(q) .. " mesh parts: " .. table.concat(parts, ", "):sub(1, 600))
+end
+function introBones(q)
+    local m = try(function() return q.Mesh end)
+    if not valid(m) then return "no mesh" end
+    local n = try(function() return m:GetNumBones() end) or 0
+    if n < 2 then return "bones " .. tostring(n) end
+    local out = {}
+    for _, i in ipairs({ math.floor(n / 2), n - 1 }) do
+        local bn = try(function() return m:GetBoneName(i) end)
+        local l = bn and try(function() return m:GetSocketLocation(bn) end)
+        out[#out + 1] = l and string.format("%s %.0f,%.0f,%.0f", try(function() return bn:ToString() end) or tostring(i), math.floor(l.X / 5 + 0.5) * 5,
+            math.floor(l.Y / 5 + 0.5) * 5, math.floor(l.Z / 5 + 0.5) * 5) or ("bone " .. i .. " ?")
+    end
+    return table.concat(out, " | ")
+end
+-- (11-29 09:12 round 9: bound, his bones stayed low (z 20-65, a frame near the floor) while the host's stood (z 100-160) and moved a
+-- little; ten rounds of taking his networked character into the running sequence did not get it to play) memory_intro_direct=1: the
+-- slot is left alone; the intro's animation asset is read from the sequence (the lead slot's skeletal animation track) and played on
+-- his mesh directly (single node, kept at the sequence's time), his character placed where the host's stands in the intro
+function introAnim(g)
+    if g.anim ~= nil then return g.anim end
+    g.anim = false
+    local seq = try(function() return g.sp.Sequence end)
+    local ms = valid(seq) and try(function() return seq.MovieScene end) or nil
+    if not valid(ms) or not g.bind then log("memory intro: no sequence data for the direct animation") return false end
+    local G = g.bind.Guid
+    pcall(function() ms.ObjectBindings:ForEach(function(_, e)
+        local b = e:get()
+        local og = b.ObjectGuid
+        if og.A == G.A and og.B == G.B and og.C == G.C and og.D == G.D then
+            b.Tracks:ForEach(function(_, t)
+                local tr = t:get()
+                if valid(tr) and name(tr):find("SkeletalAnimation", 1, true) and not g.anim then
+                    tr.AnimationSections:ForEach(function(_, se)
+                        local sec = se:get()
+                        if valid(sec) and not g.anim then
+                            local a = try(function() return sec.Params.Animation end)
+                            if not valid(a) then a = try(function() return sec.Animation end) end
+                            if not valid(a) then a = try(function() return sec.AnimSequence end) end
+                            if valid(a) then
+                                g.anim = a
+                                g.animStart = try(function() return sec.StartTime end) or 0
+                                g.animOffs = try(function() return sec.Params.StartOffset end) or 0
+                                g.animRate = try(function() return sec.Params.PlayRate end) or 1
+                                if g.animRate == 0 then g.animRate = 1 end
+                            end
+                        end
+                    end)
+                end
+            end)
+        end
+    end) end)
+    log(string.format("memory intro: the intro's animation for the lead slot: %s (section from %.2f s, offset %.2f, rate %.2f)",
+        g.anim and name(g.anim) or "NOT FOUND", g.animStart or 0, g.animOffs or 0, g.animRate or 1))
+    return g.anim
+end
+-- (11-29 09:29 round 11: K2_TeleportTo ran without an error but left him where he was, -16674,-10327; the animation ran there) the place
+-- is set directly (teleport, no sweep) and kept: whenever he is more than 50 units off, it is set again
+function introPlace(g, me, why)
+    if not g.spot then return end
+    local l, r = g.spot.l, g.spot.r
+    local ok = pcall(function() me:K2_SetActorLocationAndRotation(l, r, false, {}, true) end)
+    local now = try(function() return me:K2_GetActorLocation() end)
+    g.placed = (g.placed or 0) + 1
+    if g.placed <= 6 then
+        log(string.format("memory intro: our %s set to the host's intro place %s (%s, %s) -> now at %s", name(me), miLoc(l), why, ok and "ok" or "ERROR", now and miLoc(now) or "?"))
+    end
+end
+function introDirectPos(g)
+    local t = try(function() return g.sp:GetPlaybackPosition() end) or 0
+    return math.max(0, (t - (g.animStart or 0)) * (g.animRate or 1) + (g.animOffs or 0))
+end
+function introDirectApply(g, me, why)
+    local a = introAnim(g)
+    if not a then return false end
+    local m = try(function() return me.Mesh end)
+    if not valid(m) then return false end
+    pcall(function() m:SetAnimationMode(1) end)
+    local okp, ep = pcall(function() m:PlayAnimation(a, false) end)
+    local pos = introDirectPos(g)
+    pcall(function() m:SetPosition(pos, false) end)
+    log(string.format("memory intro: %s plays the intro's animation %s directly (%s, at %.2f s) %s", name(me), name(a), why, pos,
+        okp and "ok" or ("ERROR " .. tostring(ep):sub(1, 80))))
+    return okp
+end
+-- (11-29 09:55, owner: "the guest spawned beside the host, so i think we can actually just turn on the visibility for both them at
+-- this part ... he has to play his animation the guest end and vice versa the guest needs to play the animation on his end")
+-- memory_intro_together=1: during the memory intro nobody is hidden, and each PC plays the intro's animation on the other player's
+-- character too (the host's sequence animates only the host's character there, the guest's PC only his own)
+introOtherDone = {}
+function introOtherTick(g)
+    if not iniHas("memory_intro_together=1") or not g then return end
+    local mine = try(function() return localPC().Pawn:GetAddress() end)
+    for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
+        local qa = valid(q) and not name(q):find("Default__", 1, true) and try(function() return q:GetAddress() end) or nil
+        if qa and qa ~= mine then
+            local e = introOtherDone[qa]
+            local m = try(function() return q.Mesh end)
+            if not e then
+                e = { q = q, mode = (valid(m) and try(function() return m.AnimationMode end)) or 0, redo = 0 }
+                introOtherDone[qa] = e
+                pcall(function() q:SetActorHiddenInGame(false) end)
+                introDirectApply(g, q, "the other player")
+                -- (11-29 10:02 round 16: on the guest's screen the host stood half in the floor) the host's intro puts the host's actor at
+                -- the intro's root (z 0), the sequencer makes up for that by itself; played directly, the pose sits a capsule half-height
+                -- too low (bones z 50 instead of 135). On the guest's PC the host's mesh is lifted by that height while the intro plays.
+                -- (11-29 10:26 round 19: lifted, and on his screen the host was on the floor again: a remote character's mesh offset is set
+                -- every frame by the network smoothing from the character's base offset) the base offset itself is lifted
+                -- (Character:CacheInitialMeshOffset), checked every tick, and set back when the intro ends
+                if grRoleNow() ~= 3 and valid(m) then
+                    pcall(introIkOff, e, q)
+                    local bt = try(function() return q.BaseTranslationOffset end)
+                    -- (11-29 14:30, owner: "the host is floating for the guest ... not in the correct rotation axis") the rotation from the
+                    -- character's own base (BaseRotationOffset), not from the mesh's smoothed live rotation
+                    local bq = try(function() return q.BaseRotationOffset end)
+                    local rr = bq and quatToRot(bq) or try(function() return m.RelativeRotation end)
+                    local hh = try(function() return q.CapsuleComponent:GetScaledCapsuleHalfHeight() end) or 0
+                    if bt and rr and hh > 0 then
+                        e.rel = { X = bt.X, Y = bt.Y, Z = bt.Z }
+                        e.relRot = { Pitch = rr.Pitch, Yaw = rr.Yaw, Roll = rr.Roll }
+                        e.lift = { X = bt.X, Y = bt.Y, Z = bt.Z + hh }
+                        if introHostMesh then e.lift, e.liftRot = introHostMesh.l, introHostMesh.r end
+                        local okc = pcall(function() q:CacheInitialMeshOffset(e.lift, e.liftRot or e.relRot) end)
+                        local okl = pcall(function() m:K2_SetRelativeLocationAndRotation(e.lift, e.liftRot or e.relRot, false, {}, true) end)
+                        log(string.format("memory intro: the host's %s mesh base lifted by %.0f for the intro (base %s, mesh %s)", name(q), hh, okc and "ok" or "ERROR", okl and "ok" or "ERROR"))
+                    end
+                end
+            elseif valid(m) then
+                local am = try(function() return m.AnimationMode end)
+                local pl = try(function() return m:IsPlaying() end)
+                if e.lift then
+                    local rl = try(function() return m.RelativeLocation end)
+                    if rl and rl.Z < e.lift.Z - 5 then
+                        pcall(function() q:CacheInitialMeshOffset(e.lift, e.liftRot or e.relRot) end)
+                        pcall(function() m:K2_SetRelativeLocationAndRotation(e.lift, e.liftRot or e.relRot, false, {}, true) end)
+                        e.relift = (e.relift or 0) + 1
+                        if e.relift <= 3 then log(string.format("memory intro: the host's mesh was down again (z %.0f) -> lifted again", rl.Z)) end
+                    end
+                end
+                if (am ~= 1 or pl == false) and e.redo < 8 then
+                    e.redo = e.redo + 1
+                    introDirectApply(g, q, "the other player again (" .. e.redo .. ")")
+                else
+                    local want, have = introDirectPos(g), try(function() return m:GetPosition() end)
+                    if have and math.abs(have - want) > 0.2 then pcall(function() m:SetPosition(want, false) end) end
+                end
+            end
+        end
+    end
+end
+function introMeshFromHost(v)
+    local x, y, z, p, yw, r = v:match("^(%-?[%d%.]+),(%-?[%d%.]+),(%-?[%d%.]+),(%-?[%d%.]+),(%-?[%d%.]+),(%-?[%d%.]+)$")
+    if not x then return end
+    local L = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) }
+    local R = { Pitch = tonumber(p), Yaw = tonumber(yw), Roll = tonumber(r) }
+    introHostMesh = { l = L, r = R }
+    local n = 0
+    for _, e in pairs(introOtherDone) do
+        if e.lift and valid(e.q) then
+            e.lift, e.liftRot = L, R
+            local okc = pcall(function() e.q:CacheInitialMeshOffset(L, R) end)
+            local okl = pcall(function() e.q.Mesh:K2_SetRelativeLocationAndRotation(L, R, false, {}, true) end)
+            n = n + 1
+            introMeshLines = (introMeshLines or 0) + 1
+            if introMeshLines <= 6 then log(string.format("memory intro: the host's mesh in its intro: place %.1f,%.1f,%.1f turn %.1f,%.1f,%.1f -> set on %s (base %s, mesh %s)",
+                L.X, L.Y, L.Z, R.Pitch, R.Yaw, R.Roll, name(e.q), okc and "ok" or "ERROR", okl and "ok" or "ERROR")) end
+        end
+    end
+    if n == 0 then log("memory intro: the host's mesh values came, no lifted host character here (yet)") end
+end
+-- (11-29 21:15, owner: "he did the float thing again"; study hook 21:10:32: base -78 -> 2.0 by the game's copy with the mesh already
+-- at +2.0, our FIRST lift (the host's values had replaced it 0.4 s later), then 1.8, 1.5 while the host walks) the writer chain:
+-- 0x14689139B.. (IkHelperComponent capsule shrink: offset +0x138 clamped by CapsuleShrinkSetting.LimitLength +0x180, InterpThreshold
+-- +0x194; bIsEffectiveShrink +0x1A4) -> 0x140653BC0 (body 0x1467C4AA0): every registered component (+0x118) gets relative Z =
+-- its stored ORIGINAL Z (+0x128) - offset -> 0x14046E8F0 copies the mesh's Z into the base. The IK helper stored the lifted mesh as
+-- its original; our restore set mesh and base, not its own copy, so it put the lift back whenever the host moved.
+-- memory_intro_ik_off=1: the game's own switch (IkHelperComponent:SetAllIkHelperEffective) turns the host's IK helper off before our
+-- lift and back on with its own settings after the restore.
+function introIkOff(e, q)
+    if not iniHas("memory_intro_ik_off=1") then return end
+    local d = StaticFindObject("/Script/Extensions.Default__IkHelperComponent")
+    if not valid(d) then log("memory intro: no IkHelperComponent default object -> IK left alone"); return end
+    local ik = try(function() return d:GetIkHelperComponent(q.Mesh) end)
+    if not valid(ik) then log("memory intro: the host's " .. name(q) .. " has no foot IK helper -> left alone"); return end
+    e.ikShrink = try(function() return ik.bIsEffectiveShrink end)
+    e.ikChain = try(function() return ik.bIsEffectiveChain end)
+    if type(e.ikShrink) ~= "boolean" or type(e.ikChain) ~= "boolean" then log("memory intro: the host's foot IK helper state unreadable -> left alone"); return end
+    local ok, err = pcall(function() d:SetAllIkHelperEffective(q, false, false) end)
+    e.ikOff = ok
+    log(string.format("memory intro: the host's %s foot IK helper %s (shrink %s, chain %s) -> off for the intro (%s)", name(q), name(ik),
+        tostring(e.ikShrink), tostring(e.ikChain), ok and "ok" or tostring(err):sub(1, 80)))
+end
+function introIkBack(e)
+    if not e.ikOff then return end
+    e.ikOff = nil
+    local d = StaticFindObject("/Script/Extensions.Default__IkHelperComponent")
+    local ok, err = pcall(function() d:SetAllIkHelperEffective(e.q, e.ikShrink, e.ikChain) end)
+    local bt = try(function() return e.q.BaseTranslationOffset end)
+    log(string.format("memory intro: the host's foot IK helper back on (shrink %s, chain %s) %s; base z %s", tostring(e.ikShrink), tostring(e.ikChain),
+        ok and "ok" or tostring(err):sub(1, 80), bt and string.format("%.1f", bt.Z) or "?"))
+end
+function quatToRot(q)
+    local x, y, z, w = q.X, q.Y, q.Z, q.W
+    if not (x and y and z and w) then return nil end
+    local sp = 2 * (w * y - z * x)
+    local pitch = (math.abs(sp) >= 1) and (sp > 0 and 90 or -90) or math.deg(math.asin(sp))
+    local yaw = math.deg(math.atan(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
+    local roll = math.deg(math.atan(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)))
+    return { Pitch = pitch, Yaw = yaw, Roll = roll }
+end
+-- after the intro: the base back, checked again at +1 s and +3 s (the network smoothing places the mesh from the base every frame)
+introBaseCheck = {}
+function introBaseRestore(e, why)
+    local okc = pcall(function() e.q:CacheInitialMeshOffset(e.rel, e.relRot) end)
+    local okl = pcall(function() e.q.Mesh:K2_SetRelativeLocation(e.rel, false, {}, true) end)
+    local bt = try(function() return e.q.BaseTranslationOffset end)
+    local rl = try(function() return e.q.Mesh.RelativeLocation end)
+    log(string.format("memory intro: %s's mesh base %s: wanted z %.1f yaw %.1f -> base z %s, mesh z %s (calls %s/%s)", name(e.q), why, e.rel.Z, e.relRot.Yaw,
+        bt and string.format("%.1f", bt.Z) or "?", rl and string.format("%.1f", rl.Z) or "?", okc and "ok" or "ERROR", okl and "ok" or "ERROR"))
+    return bt and math.abs(bt.Z - e.rel.Z) < 1
+end
+function introBaseCheckTick()
+    local now = os.clock()
+    for k, c in pairs(introBaseCheck) do
+        if not valid(c.e.q) then introBaseCheck[k] = nil
+        elseif now >= c.next then
+            local bt = try(function() return c.e.q.BaseTranslationOffset end)
+            local rl = try(function() return c.e.q.Mesh.RelativeLocation end)
+            local up = (bt and bt.Z > c.e.rel.Z + 5) or (rl and rl.Z > c.e.rel.Z + 40)
+            if up then introBaseRestore(c.e, "still lifted at +" .. c.step .. " s -> set back again")
+            else log(string.format("memory intro: %s's mesh base at +%d s: base z %s, mesh z %s (wanted %.1f) ok", name(c.e.q), c.step,
+                bt and string.format("%.1f", bt.Z) or "?", rl and string.format("%.1f", rl.Z) or "?", c.e.rel.Z)) end
+            if c.step == 0 then c.step, c.next = 1, now + 1
+            elseif c.step == 1 then c.step, c.next = 3, now + 2
+            else introBaseCheck[k] = nil end
+        end
+    end
+end
+function introOtherEnd()
+    local n = 0
+    for k, e in pairs(introOtherDone) do
+        if valid(e.q) then
+            -- (11-29 20:35, float rec: after "set back" the base was +1.5..+2.0 again within 0.2 s, the lifted height: the game copies
+            -- the mesh's relative height into the base every frame (0x14046E8F0), and the anim blueprint, set back BEFORE our restore,
+            -- started from the lifted mesh) base and mesh first, then the animation; checked again at +0/+1/+3 s as before
+            if e.rel then introBaseRestore(e, "set back after the intro (before its animation)") end
+            pcall(function() e.q.Mesh:Stop() end)
+            pcall(function() e.q.Mesh:SetAnimationMode(e.mode or 0) end)
+            if e.rel then
+                introBaseRestore(e, "set back after the intro (after its animation)")
+                introBaseCheck[k] = { e = e, step = 0, next = os.clock() + 0.1 }
+            end
+            pcall(introIkBack, e)
+            n = n + 1
+        end
+        introOtherDone[k] = nil
+    end
+    if n > 0 then log("memory intro: the other player's character has its own animation again (" .. n .. ")") end
+end
+function introGender(q)
+    local an = valid(q) and try(function() return name(q.Mesh:GetAnimInstance()) end) or ""
+    if an:find("Female", 1, true) then return "F" elseif an:find("Male", 1, true) then return "M" end
+    return "?"
+end
+function introOthers()
+    local out = {}
+    local mine = try(function() return localPC().Pawn:GetAddress() end)
+    for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
+        if valid(q) and not name(q):find("Default__", 1, true) and try(function() return q:GetAddress() end) ~= mine then out[#out + 1] = q end
+    end
+    return out
+end
+-- (11-29 15:25) float recorder, story_scene_share=1 (test copies): for 45 s from the memory intro, the host's character as each PC
+-- has it (host: its own, guest: his copy of it): capsule height, facing, movement mode, the floor piece it stands on (name, height),
+-- the character's base mesh offset and the mesh's offset / facing / height, logged on change (heights in steps of 5, angles of 5)
+floatRecAt, floatRecLast, floatRecList, floatRecListAt = nil, {}, {}, -100
+function floatRecArm() if iniHas("float_rec=1") then floatRecAt, floatRecLast, floatRecListAt = os.clock(), {}, -100; log("float rec: recording 45 s") end end
+function floatRecTick()
+    if not floatRecAt then return end
+    local now = os.clock()
+    if now - floatRecAt > 45 then floatRecAt = nil; log("float rec: over"); return end
+    local host = grRoleNow() == 3
+    if now - floatRecListAt > 2 then
+        floatRecListAt = now
+        floatRecList = {}
+        local ma = try(function() return localPC().Pawn:GetAddress() end)
+        for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
+            if valid(q) and not name(q):find("Default__", 1, true) then
+                local isMine = try(function() return q:GetAddress() end) == ma
+                if (host and isMine) or (not host and not isMine) then floatRecList[#floatRecList + 1] = q end
+            end
+        end
+    end
+    local function r5(x) return x and math.floor(x / 5 + 0.5) * 5 or nil end
+    for _, q in ipairs(floatRecList) do
+        if valid(q) then
+            local l = try(function() return q:K2_GetActorLocation() end)
+            local rt = try(function() return q:K2_GetActorRotation() end)
+            local mode = try(function() return q.CharacterMovement.MovementMode end)
+            local b = try(function() return q:GetMovementBase() end)
+            local bl = valid(b) and try(function() return b:K2_GetComponentLocation() end) or nil
+            local bn = valid(b) and (name(b) .. "@" .. tostring(try(function() return name(b:GetOwner()) end))) or "none"
+            local m = try(function() return q.Mesh end)
+            local rl = valid(m) and try(function() return m.RelativeLocation end) or nil
+            local rr = valid(m) and try(function() return m.RelativeRotation end) or nil
+            local wl = valid(m) and try(function() return m:K2_GetComponentLocation() end) or nil
+            local bo = try(function() return q.BaseTranslationOffset end)
+            local line = string.format("cap z %s yaw %s mode %s | floor %s z %s | base off %s | mesh rel z %s yaw %s, world z %s",
+                tostring(r5(l and l.Z)), tostring(r5(rt and rt.Yaw)), tostring(mode), bn, tostring(r5(bl and bl.Z)), bo and string.format("%.1f", bo.Z) or "nil",
+                tostring(r5(rl and rl.Z)), tostring(r5(rr and rr.Yaw)), tostring(r5(wl and wl.Z)))
+            local k = name(q)
+            if floatRecLast[k] ~= line then
+                floatRecLast[k] = line
+                log(string.format("float rec +%.1f s: %s %s %s", now - floatRecAt, host and "our" or "the host's", k, line))
+            end
+        end
+    end
+end
+function introGuestStart(n, pos, bind)
+    introHostMesh, introMeshLines = nil, 0
+    pcall(floatRecArm)
+    local got
+    for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do if valid(a) and name(a) == n then got = a; break end end
+    local sp = valid(got) and try(function() return got.SequencePlayer end) or nil
+    if not valid(sp) then log("memory intro: the host's intro " .. n .. " -> not found here") return end
+    local ok, e = pcall(function() sp:Play() end)
+    local ok2 = pcall(function() sp:SetPlaybackPosition((pos or 0) + 0.15) end)
+    local hidden = {}
+    if not iniHas("memory_intro_together=1") then
+        for _, q in ipairs(introOthers()) do
+            if pcall(function() q:SetActorHiddenInGame(true) end) then hidden[#hidden + 1] = q end
+        end
+    end
+    local placeStr
+    bind, placeStr = (bind or ""):match("^([^|]*)|?(.*)$")
+    local A, B, C, D, sid, spc = (bind or ""):match("^(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+)$")
+    local px, py, pz, pyaw = (placeStr or ""):match("^(%-?[%d%.]+),(%-?[%d%.]+),(%-?[%d%.]+),(%-?[%d%.]+)$")
+    giIntro = { a = got, sp = sp, at = os.clock(), hidden = hidden, n = n,
+        hostSpot = px and { l = { X = tonumber(px), Y = tonumber(py), Z = tonumber(pz) }, r = { Pitch = 0, Yaw = tonumber(pyaw), Roll = 0 } } or nil,
+        bind = A and { SequenceID = tonumber(sid), Space = tonumber(spc), Guid = { A = tonumber(A), B = tonumber(B), C = tonumber(C), D = tonumber(D) } } or nil }
+    local slots = {}
+    pcall(function() slots = introSlots(sp) end)
+    pcall(introLogSlots, "our copy's", slots)
+    local myG, hostG = introGender(try(function() return localPC().Pawn end)), "?"
+    for _, q in ipairs(introOthers()) do local hg = introGender(q); if hg ~= "?" then hostG = hg end end
+    if giIntro.bind and myG ~= "?" and hostG ~= "?" and myG ~= hostG then
+        local hb, pick = giIntro.bind.Guid, nil
+        for _, o in ipairs(slots) do
+            local same = o.A == hb.A and o.B == hb.B and o.C == hb.C and o.D == hb.D
+            if o.top and not same and (o.cls:find("Player", 1, true) or o.cls:find("Character", 1, true) or o.name:find("Player", 1, true) or o.name:find("PC", 1, true)) then
+                pick = o; break
+            end
+        end
+        if pick then
+            giIntro.bind = { SequenceID = giIntro.bind.SequenceID, Space = giIntro.bind.Space, Guid = { A = pick.A, B = pick.B, C = pick.C, D = pick.D } }
+            log("memory intro: our character is " .. myG .. ", the host's " .. hostG .. " -> we take the slot " .. pick.name .. " (" .. pick.cls .. ")")
+        else
+            log("memory intro: our character is " .. myG .. ", the host's " .. hostG .. " -> no other player slot found, the host's slot stays")
+        end
+    else
+        log("memory intro: our character is " .. myG .. ", the host's " .. hostG .. " -> the host's slot")
+    end
+    log(string.format("memory intro: the host's intro %s -> ours plays from %.2f s (Play %s, position %s, length %.1f), %d other character(s) hidden here, binding %s",
+        n, (pos or 0) + 0.15, ok and "ok" or tostring(e):sub(1, 80), ok2 and "ok" or "failed", try(function() return sp:GetLength() end) or -1, #hidden,
+        A and bind or "none"))
+    pcall(introGuestTick)
+end
+function introGuestTick()
+    local g = giIntro
+    if not g then return end
+    local playing = valid(g.sp) and try(function() return g.sp:IsPlaying() end)
+    if playing and os.clock() - g.at < 60 then
+        -- (step 2) the host's character stays hidden here (its hidden flag comes from the host's PC and is set back there);
+        -- with memory_intro_together it is shown and plays the intro's animation instead
+        if iniHas("memory_intro_together=1") then pcall(introOtherTick, g) end
+        for _, q in ipairs(iniHas("memory_intro_together=1") and {} or introOthers()) do
+            if not try(function() return q.bHidden end) then
+                pcall(function() q:SetActorHiddenInGame(true) end)
+                local known = false
+                for _, h in ipairs(g.hidden) do if h == q then known = true end end
+                if not known then g.hidden[#g.hidden + 1] = q end
+            end
+        end
+        -- (step 2) our own character in the lead role: once it is our new one next to the host's (his move comes during the intro),
+        -- and again whenever it is replaced
+        local me = try(function() return localPC().Pawn end)
+        local ma = valid(me) and name(me):find("BP_Player_C", 1, true) and try(function() return me:GetAddress() end) or nil
+        -- (11-29 08:53 solo round: alone, his game binds his female character to the same slot and the animation plays; in co-op the
+        -- game turns his new character's tick off at the memory start and memoryFloatFix, which turned it on again, waits during the
+        -- intro since round 4: no tick, no pose) our lead character and its mesh tick; its movement stays off
+        if valid(g.boundObj) and ma == g.boundTo then
+            if try(function() return g.boundObj:IsActorTickEnabled() end) == false then
+                local ta = pcall(function() g.boundObj:SetActorTickEnabled(true) end)
+                local tm = pcall(function() g.boundObj.Mesh:SetComponentTickEnabled(true) end)
+                g.ticked = (g.ticked or 0) + 1
+                if g.ticked <= 5 then log("memory intro: our lead character's tick was off -> on (actor " .. tostring(ta) .. ", mesh " .. tostring(tm) .. ")") end
+            elseif try(function() return g.boundObj.Mesh:IsComponentTickEnabled() end) == false then
+                pcall(function() g.boundObj.Mesh:SetComponentTickEnabled(true) end)
+                g.ticked = (g.ticked or 0) + 1
+                if g.ticked <= 5 then log("memory intro: our lead character's mesh tick was off -> on") end
+            end
+        end
+        if g.partsAt and os.clock() - g.partsAt > 1.5 and valid(g.boundObj) then
+            g.partsAt = nil
+            pcall(introMeshes, "our lead", g.boundObj)
+        end
+        -- (11-29 09:01 round 7: mesh ticking, on the intro's AnimSequencerInstance, still no motion) our character is an autonomous proxy:
+        -- its mesh's pose is ticked only by the character movement's moves (bOnlyAllowAutonomousTickPose), and the movement is off during
+        -- the intro, so the pose never advanced; on the host and in the solo round the character is the authority and its mesh ticks the
+        -- pose itself. The mesh ticks its own pose while the intro plays; the flag comes back afterwards
+        if valid(g.boundObj) and ma == g.boundTo then
+            local mesh = try(function() return g.boundObj.Mesh end)
+            if valid(mesh) and try(function() return mesh.bOnlyAllowAutonomousTickPose end) == true then
+                if g.autoPose == nil then g.autoPose = true end
+                local okp = pcall(function() mesh.bOnlyAllowAutonomousTickPose = false end)
+                g.posed = (g.posed or 0) + 1
+                if g.posed <= 5 then log("memory intro: our lead character's mesh ticks its own pose now (was only by its movement) " .. tostring(okp)) end
+            end
+        end
+        -- (round 3) the host's restore hold (flying) and its release (walking) switch our movement during the intro: off again at once
+        if valid(g.boundObj) and ma == g.boundTo then
+            local mm = try(function() return g.boundObj.CharacterMovement.MovementMode end)
+            if mm and mm ~= 0 then
+                pcall(function() g.boundObj.CharacterMovement:DisableMovement() end)
+                pcall(function() g.boundObj:SetActorEnableCollision(false) end)
+                g.reheld = (g.reheld or 0) + 1
+                if g.reheld <= 5 then log("memory intro: our lead character's movement was switched to " .. tostring(mm) .. " -> off again") end
+            end
+        end
+        -- (11-29 08:39 round 5) his mesh was on the intro's AnimSequencerInstance (mode 2, as the host's in its intro) for 0.4 s, then his
+        -- new character's appearance setup gave it its own animation blueprint again (ABP_PlayerFemale, mode 0) and the intro's animation
+        -- went back to an unseen montage: whenever that happens the mesh is handed to the intro again (binding off for one tick, then on,
+        -- so the sequence sets the mesh up fresh), 6 times at most
+        if g.rebindAt then
+            if os.clock() - g.rebindAt >= 0.15 then
+                g.rebindAt = nil
+                pcall(function() g.sp:Pause() end)
+                local okr = pcall(function() g.a:SetBinding(g.bind, { g.boundObj }, false) end)
+                pcall(function() g.sp:Play() end)
+                log("memory intro: our lead character is bound again (" .. tostring(okr) .. ", paused and played on)")
+                g.partsAt = os.clock()
+            end
+            return
+        end
+        if g.direct and ma and ma == g.boundTo and valid(g.boundObj) and g.spot then
+            local ml = try(function() return g.boundObj:K2_GetActorLocation() end)
+            if ml and ((ml.X - g.spot.l.X) ^ 2 + (ml.Y - g.spot.l.Y) ^ 2 + (ml.Z - g.spot.l.Z) ^ 2) > 50 * 50 then introPlace(g, g.boundObj, "kept") end
+        end
+        if g.direct and ma and ma == g.boundTo and valid(g.boundObj) then
+            local m = try(function() return g.boundObj.Mesh end)
+            local am = valid(m) and try(function() return m.AnimationMode end)
+            local playing2 = valid(m) and try(function() return m:IsPlaying() end)
+            if (am ~= 1 or playing2 == false) and (g.redo or 0) < 8 and os.clock() - (g.boundAt or 0) > 0.3 then
+                g.redo = (g.redo or 0) + 1
+                introDirectApply(g, g.boundObj, "again after mode " .. tostring(am) .. ", playing " .. tostring(playing2) .. " (" .. g.redo .. ")")
+            elseif valid(m) then
+                local want, have = introDirectPos(g), try(function() return m:GetPosition() end)
+                if have and math.abs(have - want) > 0.2 then pcall(function() m:SetPosition(want, false) end) end
+            end
+        end
+        if not g.direct and g.bind and ma and ma == g.boundTo and valid(g.boundObj) and (g.redo or 0) < 6 then
+            local am = try(function() return g.boundObj.Mesh.AnimationMode end)
+            if am ~= nil and am ~= 2 and os.clock() - (g.boundAt or 0) > 0.3 then
+                g.redo = (g.redo or 0) + 1
+                pcall(function() g.boundObj.Mesh:SetAnimationMode(1) end)
+                pcall(function() g.a:SetBinding(g.bind, {}, false) end)
+                g.rebindAt = os.clock()
+                log("memory intro: our lead character's animation went back to its blueprint (mode " .. tostring(am) .. ", " ..
+                    tostring(try(function() return name(g.boundObj.Mesh:GetAnimInstance()) end)) .. ") -> handed to the intro again (" .. g.redo .. ")")
+                return
+            end
+        end
+        if g.bind and ma and ma ~= g.boundTo then
+            local ml = try(function() return me:K2_GetActorLocation() end)
+            local near = false
+            for _, q in ipairs(introOthers()) do
+                local ql = try(function() return q:K2_GetActorLocation() end)
+                if ml and ql and (ml.X - ql.X) ^ 2 + (ml.Y - ql.Y) ^ 2 < 5000 * 5000 then near = true end
+            end
+            if near or iniHas("memory_intro_direct=1") then
+                -- (11-28 22:32 round 2: bound, the sequence's animation ran, but his height flipped between z 60 and 106: the sequence put
+                -- him at the floor, his own movement and collision pushed him up; the host's character is held still in its intro) his
+                -- movement and collision are off while he has the lead role, back on when the intro ends
+                if valid(g.boundObj) then
+                    pcall(function() g.boundObj:SetActorEnableCollision(true) end)
+                    pcall(function() g.boundObj.CharacterMovement:SetMovementMode(1, 0) end)
+                    pcall(function() g.boundObj.Mesh:SetAnimationMode(g.meshMode or 0) end)
+                end
+                -- (11-29 08:30 round 4: still, but no animation; his mesh played the sequence's animation as a montage in his animation
+                -- blueprint's slot, the host's showed no montage in its intro) his mesh leaves its blueprint while he has the lead role
+                -- (EAnimationMode: 0 blueprint, 1 single node), so the sequence animates it directly; the blueprint comes back after
+                g.meshMode = try(function() return me.Mesh.AnimationMode end)
+                local okm = iniHas("memory_intro_singlenode=0") or pcall(function() me.Mesh:SetAnimationMode(1) end)
+                log("memory intro: our mesh was in animation mode " .. tostring(g.meshMode) .. " -> single node " .. tostring(okm))
+                pcall(function() me.CharacterMovement:DisableMovement() end)
+                pcall(function() me:SetActorEnableCollision(false) end)
+                pcall(function() me:SetActorTickEnabled(true) end)
+                pcall(function() me.Mesh:SetComponentTickEnabled(true) end)
+                g.boundObj = me
+                local okb, eb = true, nil
+                if iniHas("memory_intro_direct=1") then
+                    -- our character goes where the host's stands in the intro (it is hidden here), then plays the animation itself
+                    local host = introOthers()[1]
+                    local hl = valid(host) and try(function() return host:K2_GetActorLocation() end) or nil
+                    local hr = valid(host) and try(function() return host:K2_GetActorRotation() end) or nil
+                    g.spot = hl and hr and { l = { X = hl.X, Y = hl.Y, Z = hl.Z }, r = { Pitch = hr.Pitch, Yaw = hr.Yaw, Roll = hr.Roll } } or nil
+                    -- (round 13) with the host placing us too, we take its exact place (the host's character here was still at its height
+                    -- before the intro, 108 instead of 0)
+                    if iniHas("memory_intro_hostplace=1") and g.hostSpot then g.spot = g.hostSpot end
+                    -- (round 14) early mode: the host's move puts us next to it before the screens lift; no place of our own
+                    if iniHas("memory_intro_early=1") then g.spot = nil end
+                    if g.spot then introPlace(g, me, "start") else log("memory intro: our character stays where the game put it (" .. miLoc(try(function() return me:K2_GetActorLocation() end)) .. ")") end
+                    g.direct = true
+                    okb = introDirectApply(g, me, "start")
+                else
+                    -- (round 8) in the solo round the level script binds before Play: pause, bind, play on
+                    pcall(function() g.sp:Pause() end)
+                    okb, eb = pcall(function() g.a:SetBinding(g.bind, { me }, false) end)
+                    pcall(function() g.sp:Play() end)
+                end
+                g.boundTo, g.boundAt = ma, os.clock()
+                g.partsAt = os.clock()
+                log(string.format("memory intro: our %s takes the lead role in our intro (SetBinding %s, %.1f s in)", name(me),
+                    okb and "ok" or ("ERROR " .. tostring(eb):sub(1, 100)), try(function() return g.sp:GetPlaybackPosition() end) or -1))
+            end
+        end
+        return
+    end
+    for _, q in ipairs(g.hidden) do if valid(q) then pcall(function() q:SetActorHiddenInGame(false) end) end end
+    pcall(introOtherEnd)
+    if valid(g.boundObj) then
+        if g.direct then pcall(function() g.boundObj.Mesh:Stop() end) end
+        pcall(function() g.boundObj:SetActorEnableCollision(true) end)
+        pcall(function() g.boundObj.CharacterMovement:SetMovementMode(1, 0) end)
+        pcall(function() g.boundObj.Mesh:SetAnimationMode(g.meshMode or 0) end)
+        if g.autoPose ~= nil then pcall(function() g.boundObj.Mesh.bOnlyAllowAutonomousTickPose = g.autoPose end) end
+    end
+    log(string.format("memory intro: ours %s %s after %.1f s -> %d character(s) shown again%s", g.n, playing and "still plays (60 s)" or "is over", os.clock() - g.at, #g.hidden,
+        valid(g.boundObj) and (", our " .. name(g.boundObj) .. " walks again") or ""))
+    giIntro = nil
+end
+-- (11-29 11:30, owner: "'sending a distress signal' is a string in the game ... i don't see why you can't make the message appear from
+-- there") study, hud_trace=1: the multiplayer indicator (WDT_NetworkIndicator > WDT_MultiplayIndicator: MultiplayIcon, NetworkStateText,
+-- WDT_CommonNetworkWaiting): its text and visibility, logged on change once a second
+hudLast, hudAt = nil, 0
+function hudTraceTick()
+    if not iniHas("hud_trace=1") or os.clock() - hudAt < 1 then return end
+    hudAt = os.clock()
+    local parts = {}
+    for _, w in ipairs(FindAllOf("WDT_MultiplayIndicator_C") or {}) do
+        if valid(w) and not name(w):find("Default__", 1, true) then
+            local tb = try(function() return w.NetworkStateText end)
+            local txt = valid(tb) and try(function() return tb:GetText():ToString() end) or "?"
+            parts[#parts + 1] = string.format("%s vis %s shown %s | text '%s' vis %s", name(w), tostring(try(function() return w:GetVisibility() end)),
+                tostring(try(function() return w:IsVisible() end)), tostring(txt), tostring(valid(tb) and try(function() return tb:GetVisibility() end)))
+        end
+    end
+    local line = table.concat(parts, " || ")
+    if line ~= hudLast then hudLast = line; log("hud: " .. (line ~= "" and line or "no multiplayer indicator")) end
+end
+-- (11-29 14:50, owner agreed on the stopgap "cutscenes shared, conversations personal"; long-term goal: each player's own Home Base story)
+-- A story scene started by a conversation runs only on the PC that started it (hb6: the host's Louis press -> ExecuteFlowDiagram(e02175)
+-- 14:12:30.552, never on the guest; his own open conversation then left him without control). story_scene_share=1:
+-- host: every story scene its game starts (CoopNative.flowexec from ScenarioManager:ExecuteFlowDiagram, class BP_ScenarioFlowDiagram_e<n>)
+--       goes to the guests as "CoopFlow:<package>.<class>".
+-- guest: waits 1.2 s; if his game started the same scene itself (the level's scenes start on both PCs within ~0.1 s), one is running, he
+--       is loading or the message is older than 8 s -> nothing. Otherwise his open conversation or menu is closed the way the game does it
+--       before a scene (ScenarioManager:ForceQuitScenario, then ClearAllTemporaryInputMask) and his game starts the same scene with the
+--       game's own call (ScenarioManager:ExecuteFlowDiagram); the cutscene sync takes it from there.
+-- Conversations stay personal; when the host's story moves on outside a scene, the guest's indicator line says so ("The host continued
+-- the story"), at most once a minute.
+flowQueue, flowOwn, flowLastAt, flowAt = {}, {}, -1000, 0
+-- (11-29 15:10, hb7: the shared e02175 left the guest on its loading screen: he started preparing after the host had finished, and the
+-- game's handshake never counted his models as ready) host: while CoopNative.flowhold exists our cutscene preparation does not finish
+-- (CoopNative); written when we share a scene, removed on the guest's "preparing" report or after 12 s.
+-- guest: if his copy has not played when the host skips, or 25 s after it started, his copy is ended the way the game ends a scene
+-- (DeleteFlowDiagram, DestoryLargePoly, ForceQuitScenario, ClearAllTemporaryInputMask) and his screen comes back.
+flowHoldAt, flowShared, flowSkipAt = nil, nil, nil
+-- (11-29 15:25, owner chose "host is pulled in") a story scene the GUEST's own conversation starts (hb8: his Louis press -> his
+-- e02175, stuck on his loading screen until the host started it too) goes to the host with the game's own guest-to-host symbol call
+-- (ScenarioPlayerComponent:ServerSetSyncedSymbols {"CoopFlowGuest", <package>.<class>}); the host starts the same scene the same way
+-- the guest starts the host's (1.2 s, unless its own game started it, one runs or it loads; its open conversation or menu closed first),
+-- and shares its start back as usual (his game sees its own copy and does nothing more).
+flowHostQueue, flowOursAt, flowHostSeenAt = {}, {}, {}
+os.remove(WIN64 .. "\\plugins\\CoopNative.flowhold")
+function flowHoldSet(on)
+    local fp = WIN64 .. "\\plugins\\CoopNative.flowhold"
+    if on then
+        local f = io.open(fp, "w")
+        if f then f:write("1"); f:close() end
+        flowHoldAt = os.clock()
+    else
+        os.remove(fp)
+        flowHoldAt = nil
+    end
+end
+function flowHoldTick(now)
+    if not flowHoldAt then return end
+    local g = arrGuest
+    if g and g.at >= flowHoldAt and (g.s or 0) >= 1 then
+        log(string.format("story scene: the guest's copy prepares (%.1f s) -> our preparation goes on", now - flowHoldAt))
+        flowHoldSet(false)
+    elseif now - flowHoldAt > 12 then
+        log("story scene: no report from the guest's copy in 12 s -> our preparation goes on")
+        flowHoldSet(false)
+    end
+end
+function flowGuestEnd(why)
+    local sh = flowShared
+    sh.done = true
+    local pc = localPC()
+    local pawn = valid(pc) and try(function() return pc.Pawn end) or nil
+    local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+    local del = 0
+    for _, o in ipairs(FindAllOf(sh.cls) or {}) do
+        if valid(o) and not name(o):find("Default__", 1, true) and pcall(function() sm:DeleteFlowDiagram(pc, o) end) then del = del + 1 end
+    end
+    local okd = pcall(function() sm:DestoryLargePoly(pc) end)
+    local okq = valid(pawn) and pcall(function() sm:ForceQuitScenario(pawn, 0) end)
+    if valid(pc) then pcall(function() pc:ClearAllTemporaryInputMask() end) end
+    local ctx = valid(pawn) and try(function() return pawn:GetAddress() end) or (valid(pc) and try(function() return pc:GetAddress() end))
+    local lifted = ctx and tpfadeSendG and tpfadeSendG(ctx, false)
+    log(string.format("story scene: our copy of %s did not play (%s) -> ended: %d flow(s) deleted, large poly %s, quit %s, screen lift %s", sh.cls, why, del,
+        tostring(okd), tostring(okq), tostring(lifted)))
+end
+function flowGuestNetTick(now)
+    local sh = flowShared
+    if not sh or sh.done then return end
+    local st = arrRead()
+    if st == 1 or st == 2 then sh.prep = true end
+    if sh.prep and st == 0 then
+        sh.done = true
+        log(string.format("story scene: our copy of %s plays (%.1f s after its start)", sh.cls, now - sh.at))
+        return
+    end
+    if flowSkipAt and flowSkipAt > sh.at then pcall(flowGuestEnd, "the host skipped")
+    elseif now - sh.at > 25 then pcall(flowGuestEnd, "25 s after its start") end
+end
+flowPosLast, flowPosAt, flowLineAt = nil, 0, -1000
+function flowReadOwn()
+    local fp = WIN64 .. "\\plugins\\CoopNative.flowexec"
+    local f = io.open(fp, "r")
+    if not f then return {} end
+    local txt = f:read("*a") or ""
+    f:close(); os.remove(fp)
+    local out = {}
+    for line in txt:gmatch("[^\r\n]+") do
+        local r, path = line:match("^%d+ (%d+) (.+)$")
+        if path then out[#out + 1] = { ok = r == "1", path = path, cls = path:match("%.([^%.]+)$") or path } end
+    end
+    return out
+end
+function flowShareTick()
+    if not iniHas("story_scene_share=1") then return end
+    local now = os.clock()
+    if now - flowAt < 0.2 then return end
+    flowAt = now
+    local own = flowReadOwn()
+    local host = grRoleNow() == 3
+    for _, e in ipairs(own) do
+        flowOwn[e.cls], flowLastAt = now, now
+        if host and e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") then
+            pcall(fsToGuests, "CoopFlow:" .. e.path)
+            if #(fsGuests() or {}) > 0 then flowHoldSet(true) end
+            log("story scene: our game started " .. e.cls .. " -> shared with the guests" .. (flowHoldAt and " (our preparation waits for their copy)" or ""))
+        elseif not host then
+            log("story scene: our game started " .. e.cls .. " itself (" .. (e.ok and "ok" or "refused") .. ")")
+            local fromShare = (flowOursAt[e.cls] and now - flowOursAt[e.cls] < 5) or (flowHostSeenAt[e.cls] and now - flowHostSeenAt[e.cls] < 5)
+            -- (11-29 15:28: the first channel, ServerSetSyncedSymbols with our marker, crashed the host) off until it has a safe channel
+            if iniHas("story_scene_share_guest=1") and e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") and not fromShare and not coopLoading then
+                local pawn = try(function() return localPC().Pawn end)
+                local comp = valid(pawn) and try(function() return pawn.ScenarioPlayer end) or nil
+                local sent = valid(comp) and pcall(function() comp:ServerSetSyncedSymbols({ "CoopFlowGuest", e.path }) end)
+                flowShared = { cls = e.cls, at = now, prep = false, done = false }
+                log("story scene: " .. e.cls .. " started by our own conversation -> sent to the host (" .. tostring(sent) .. ")")
+            end
+        end
+    end
+    if host then
+        pcall(flowHoldTick, now)
+        local keepH = {}
+        for _, q in ipairs(flowHostQueue) do
+            local cls = q.path:match("%.([^%.]+)$") or q.path
+            local age = now - q.at
+            if flowOwn[cls] and math.abs(flowOwn[cls] - q.at) < 4 then
+                log("story scene: the guest's " .. cls .. " -> our game started it itself, nothing to do")
+            elseif age < 1.2 then
+                keepH[#keepH + 1] = q
+            elseif age > 8 then
+                log(string.format("story scene: the guest's %s is %.1f s old -> dropped", cls, age))
+            elseif coopLoading then
+                log("story scene: the guest's " .. cls .. " while we load -> left to our level")
+            elseif flowRunning(cls) then
+                log("story scene: the guest's " .. cls .. " is already running here -> nothing to do")
+            else
+                pcall(flowGuestStart, q.path, cls, "the guest's")
+            end
+        end
+        flowHostQueue = keepH
+        return
+    end
+    pcall(flowGuestNetTick, now)
+    -- the guest: the host's scenes
+    local keep = {}
+    for _, q in ipairs(flowQueue) do
+        local cls = q.path:match("%.([^%.]+)$") or q.path
+        local age = now - q.at
+        if flowOwn[cls] and math.abs(flowOwn[cls] - q.at) < 4 then
+            log("story scene: " .. cls .. " -> our game started it itself, nothing to do")
+        elseif age < 1.2 then
+            keep[#keep + 1] = q
+        elseif age > 8 then
+            log(string.format("story scene: %s from the host is %.1f s old -> dropped", cls, age))
+        elseif coopLoading then
+            log("story scene: " .. cls .. " from the host while we load -> left to our level")
+        elseif flowRunning(cls) then
+            log("story scene: " .. cls .. " is already running here -> nothing to do")
+        else
+            pcall(flowGuestStart, q.path, cls)
+        end
+    end
+    flowQueue = keep
+end
+function flowRunning(cls)
+    for _, o in ipairs(FindAllOf(cls) or {}) do
+        if valid(o) and not name(o):find("Default__", 1, true) then return true end
+    end
+    return false
+end
+function flowGuestStart(path, cls, whose)
+    flowOursAt[cls] = os.clock()
+    local pc = localPC()
+    local pawn = valid(pc) and try(function() return pc.Pawn end) or nil
+    local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+    if not (valid(pc) and valid(sm)) then log("story scene: " .. cls .. " -> no controller or scenario manager here") return end
+    local playing = valid(pawn) and try(function() return sm:IsScenarioPlaying(pawn) end)
+    local quit = "-"
+    if playing then
+        local okq, rq = pcall(function() return sm:ForceQuitScenario(pawn, 0) end)
+        quit = okq and tostring(rq) or ("ERROR " .. tostring(rq):sub(1, 80))
+        pcall(function() pc:ClearAllTemporaryInputMask() end)
+    end
+    local clsObj = StaticFindObject(path)
+    if not valid(clsObj) then
+        local pkg = path:match("^(.-)%.[^%.]+$")
+        if pkg then pcall(function() LoadAsset(pkg) end) end
+        clsObj = StaticFindObject(path)
+    end
+    if not valid(clsObj) then log("story scene: " .. cls .. " -> class not found here (" .. path .. "), not started") return end
+    local okx, rx = pcall(function() return sm:ExecuteFlowDiagram(pc, clsObj) end)
+    flowLastAt = os.clock()
+    if okx and rx and grRoleNow() ~= 3 then flowShared = { cls = cls, at = os.clock(), prep = false, done = false } end
+    log(string.format("story scene: %s %s -> started here (our conversation open %s, quit %s; ExecuteFlowDiagram %s)", whose or "the host's", cls, tostring(playing), quit,
+        okx and tostring(rx) or ("ERROR " .. tostring(rx):sub(1, 80))))
+end
+function flowHostLineTick()
+    if not iniHas("story_scene_share=1") or grRoleNow() == 3 then return end
+    local now = os.clock()
+    if now - flowPosAt < 2 then return end
+    flowPosAt = now
+    local pos = stJournalPos()
+    if not pos then return end
+    if flowPosLast and pos > flowPosLast and now - flowLastAt > 60 and now - flowLineAt > 60 then
+        flowLineAt = now
+        log(string.format("story scene: our position %d -> %d from the host, no scene here -> indicator line", flowPosLast, pos))
+        pcall(hudNotice, "The host continued the story", 5)
+    end
+    flowPosLast = pos
+end
+function arrGateTick()
+    if not iniHas("arrival_sync=1") then return end
+    local role = grRoleNow()
+    if not role then return end
+    local mine, mkind = arrRead()
+    local now = os.clock()
+    if role ~= 3 then
+        if mine ~= arrMine or (mine ~= 0 and now - arrSentAt > 3) then
+            if mine ~= arrMine then log("arrival gate: our PC is " .. arrStateText(mine) .. (mkind == 2 and " (memory)" or "") .. " -> telling the host") end
+            arrMine, arrSentAt = mine, now
+            fsToHost(33, mine + 4 * (mine ~= 0 and mkind or 0))
+        end
+        return
+    end
+    if mine ~= arrMine then
+        arrMine, arrWhy = mine, nil
+        if mine == 2 then arrMineAt = now end
+        log("arrival gate: our PC is " .. arrStateText(mine) .. (mkind == 2 and " (memory)" or ""))
+    end
+    -- (v4, 11-28 21:45) a cutscene: only we hold, his game starts its own when ours starts; the memory start: both hold
+    local g = arrGuest
+    local gs = (g and now - g.at < 8) and g.s or 0
+    local gk = g and g.k or 1
+    if mine == 1 then return end
+    local why, goOwn, goHis = nil, false, false
+    if mine == 2 and mkind == 2 then
+        -- (11-28 21:58, owner: "going to memory" still off) his move next to us comes before the memory sequence starts, so both PCs
+        -- start it with him already beside us (rec-1128-gate5: sequences 16 ms apart, but he was moved 1.1 s later, black, then beside us)
+        if gs == 2 then
+            -- (11-29 09:18) the go comes when our loading screen lifts (CoopNative.memlift), so his lifts with ours; his move next to us
+            -- waits until our intro is over (memory_intro_direct), his PC plays the intro on his character where ours stands
+            local lf = io.open(WIN64 .. "\\plugins\\CoopNative.memlift", "r")
+            local lifted = lf ~= nil
+            if lf then lf:close() end
+            if not iniHas("memory_intro_direct=1") then why = arrRestoreBusy()
+            elseif not lifted and now - (arrMineAt or now) < 4 then why = "our loading screen has not lifted yet"
+            elseif iniHas("memory_intro_early=1") and now - (arrMineAt or now) < 8 then why = arrRestoreBusy() end
+            goOwn, goHis = not why, not why
+        elseif gs == 1 then why = "his PC is still loading its memory"
+        elseif now - (arrMineAt or now) > 5 then goOwn = true
+        else why = "his memory wait has not started yet (5 s)" end
+    elseif mine == 2 then
+        why = (gs == 1 and "his PC is not ready yet (loading or his move)") or arrRestoreBusy()
+        goOwn = not why
+    elseif mine == 0 and gs == 2 and gk == 2 then
+        if now - (g.readyAt or now) > 5 then goHis = true else why = "our memory wait has not started yet (5 s)" end
+    else
+        return
+    end
+    if why then
+        if why ~= arrWhy then arrWhy = why; log("arrival gate: " .. (mine == 2 and "we are ready" or "his PC is ready") .. ", the go waits: " .. why) end
+        return
+    end
+    if goHis and now - (arrGoHisAt or -100) >= 1 then
+        arrGoHisAt = now
+        fsToGuests("CoopArriveGo"); arrGuest = { s = 3, k = gk, at = now }
+    else goHis = false end
+    local ping = arrGuestPing()
+    if goOwn and now - (arrGoOwnAt or -100) >= 1 then
+        arrGoOwnAt = now
+        arrGo((goHis and math.min(300, math.floor(ping / 2))) or 0)
+    else goOwn = false end
+    if goOwn or goHis then
+        arrWhy = nil
+        arrGoAt = now
+        log(string.format("arrival gate: GO for %s (his ping %d ms)", (goOwn and goHis) and "both PCs" or (goOwn and "our PC" or "his PC"), ping))
+    end
+end
+function guestRestoreTick()
+    -- (11-27 round 10) after the story's trip to Home Base ("hbnpc") the character list for CoopNative's v6 lock reset is written as on
+    -- a menu trip (every 2 s, from 8 s to 75 s after)
+    -- (11-28 07:51) not every 2 s any more (a full character search each time, during the Home Base arrival): once, when CoopNative asks
+    do
+        local wq = io.open(WIN64 .. "\\plugins\\CoopNative.wantholders", "r")
+        if wq then wq:close(); os.remove(WIN64 .. "\\plugins\\CoopNative.wantholders"); hbHoldersAt = -1000; pcall(hbHolders); log("hb: character list written for CoopNative's lock reset") end
+    end
+    -- (11-28, log only) 25 s after the Home Base levels came: each Home Base NPC's state here, once (owner: no Coco for the guest)
+    if hbNpcSent and not hbNpcLogged and os.clock() - hbNpcSent > 25 then
+        hbNpcLogged = true
+        local addrs, k = {}, 0
+        for _, q in ipairs(FindAllOf("ScenarioCharacter") or {}) do
+            local n = valid(q) and name(q) or ""
+            if n:find("Base01_", 1, true) and not n:find("AttentionPoint", 1, true) and k < 40 then
+                k = k + 1
+                local m = try(function() return q.Mesh end)
+                local l = try(function() return q:K2_GetActorLocation() end)
+                log(string.format("hb npc: %s hidden %s mesh visible %s mesh hiddenInGame %s at %s", n, tostring(try(function() return q.bHidden end)),
+                    tostring(valid(m) and try(function() return m.bVisible end)), tostring(valid(m) and try(function() return m.bHiddenInGame end)),
+                    l and string.format("%.0f,%.0f,%.0f", l.X, l.Y, l.Z) or "?"))
+                local a = try(function() return q:GetAddress() end)
+                if a then addrs[#addrs + 1] = string.format("%X", a) end
+            end
+        end
+        -- (11-28) the seat cameras too (sitting does not work for him): their start state on each PC
+        local cams = {}
+        for _, q in ipairs(FindAllOf("Character") or {}) do
+            local n = valid(q) and name(q) or ""
+            if n:find("Sitting", 1, true) and n:find("Camera", 1, true) and #cams < 24 then
+                local a = try(function() return q:GetAddress() end)
+                if a then cams[#cams + 1] = string.format("%X", a); log("hb seat camera: " .. n .. string.format(" %X", a)) end
+            end
+        end
+        if #addrs > 0 then vmCmd("charflags " .. table.concat(addrs, " ")) end
+        if #cams > 0 then vmCmd("charflags " .. table.concat(cams, " ")) end
+    end
+    -- (11-27 round 5) guest: the host's character on our PC, for CoopNative's scene wait (guest_wait_host_move): "hostchar <addr>" on change
+    if os.clock() - grHcAt >= 0.5 then
+        grHcAt = os.clock()
+        if grRoleNow() and grRoleNow() ~= 3 then
+            local me0 = try(function() return localPC().Pawn end)
+            local ma0 = valid(me0) and try(function() return me0:GetAddress() end) or nil
+            local hc = 0
+            for _, x in ipairs(FindAllOf("BP_Player_C") or {}) do
+                if valid(x) and not name(x):find("Default__", 1, true) then
+                    local xa = try(function() return x:GetAddress() end)
+                    if xa and xa ~= ma0 then hc = xa end
+                end
+            end
+            if hc ~= ghLast then ghLast = hc; vmCmd(string.format("hostchar %X", hc)) end
+            -- (11-28 06:45, owner: at Home Base he "can't interact with anything (including npcs)"; the old menu-trip arrival worked) the
+            -- game's Home Base flow sets Home Base mode (SetRestrictedActionInBaseInfo) on the player character of each PC; on his it hit
+            -- his OLD character, which our move then replaced. The menu trip's arrival (hbWatch) applied it on his character itself; the
+            -- story trip never runs that. So: a new character of ours, walking, in Home Base, outside a menu-trip watch -> the same
+            -- Home Base mode and look as there, once per character.
+            if valid(me0) and ma0 and ma0 ~= grBaseFor and name(me0):find("BP_Player_C", 1, true) and os.clock() >= hbUntil and
+                iniHas("hb_base_mode=1") and try(function() return me0.CharacterMovement.MovementMode end) == 1 and hbInBase() then
+                grBaseFor = ma0
+                local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+                local okb, eb = pcall(function() hlp:SetRestrictedActionInBaseInfo(me0, hbBaseInfo()) end)
+                log("hb: Home Base mode on our new character " .. name(me0) .. " (story trip) -> " .. (okb and "ok" or ("ERROR " .. tostring(eb):sub(1, 120))))
+                pcall(hbApplyLook, hlp, me0)
+            end
+        end
+    end
+    if grWhereAt then
+        -- (11-27) the host asks where our own character is after its move next to us: once no scene has played for 1.5 s (15 s at
+        -- most), "not with the host's" = more than 40 m from the host's character here, or our movement None (a cutscene's leftover)
+        local playing = false
+        for _, sp in ipairs(FindAllOf("LevelSequencePlayer") or {}) do
+            if valid(sp) and try(function() return sp:IsPlaying() end) then playing = true; break end
+        end
+        if playing then grWhereQuiet = nil else grWhereQuiet = grWhereQuiet or os.clock() end
+        if (grWhereQuiet and os.clock() - grWhereQuiet >= 1.5) or os.clock() - grWhereAt > 15 then
+            local me = try(function() return localPC().Pawn end)
+            local ml = valid(me) and name(me):find("BP_Player_C", 1, true) and try(function() return me:K2_GetActorLocation() end) or nil
+            local ma = valid(me) and try(function() return me:GetAddress() end)
+            local best
+            for _, x in ipairs(FindAllOf("BP_Player_C") or {}) do
+                if valid(x) and not name(x):find("Default__", 1, true) and try(function() return x:GetAddress() end) ~= ma then
+                    local xl = try(function() return x:K2_GetActorLocation() end)
+                    if ml and xl then
+                        local dd = math.sqrt((ml.X - xl.X) ^ 2 + (ml.Y - xl.Y) ^ 2 + (ml.Z - xl.Z) ^ 2) / 100
+                        if not best or dd < best then best = dd end
+                    end
+                end
+            end
+            local mode = ml and try(function() return me.CharacterMovement.MovementMode end) or nil
+            local code = (ml and best and best > 40 and 1 or 0) + (ml and mode == 0 and 2 or 0)
+            fsToHost(32, code)
+            log(string.format("guest restore: the host asked where our character is: %s at %s, %s m from the host's, movement %s -> %s",
+                valid(me) and name(me) or "none", ml and string.format("%.0f,%.0f,%.0f", ml.X, ml.Y, ml.Z) or "-", best and string.format("%.0f", best) or "?",
+                tostring(mode), code == 0 and "with the host" or "NOT with the host (asking for the move)"))
+            grWhereAt, grWhereQuiet = nil, nil
+        end
+    end
+    if grWaitAt then
+        local me = try(function() return localPC().Pawn end)
+        local ok = valid(me) and name(me):find("BP_Player_C", 1, true) ~= nil
+        local n = 0
+        -- (11-27 staged move) also the host's character must be here on our side (its new one after a move)
+        if ok then
+            local ma, other = try(function() return me:GetAddress() end), false
+            for _, x in ipairs(FindAllOf("BP_Player_C") or {}) do
+                if valid(x) and not name(x):find("Default__", 1, true) and try(function() return x:GetAddress() end) ~= ma then other = true end
+            end
+            -- (11-28 21:58) while our memory start is held (arrival gate) the host's character may not show on our side before the
+            -- memory sequence starts, and the host's go for it now waits for this move: the memory level loaded is enough then
+            if not other then
+                local ast, akind = arrRead()
+                if not (iniHas("arrival_sync=1") and ast ~= 0 and akind == 2) then ok = false end
+            end
+        end
+        if ok then
+            for _, l in ipairs(FindAllOf("LevelStreamingKismet") or {}) do
+                if valid(l) then
+                    local sl, sv = try(function() return l.bShouldBeLoaded end), try(function() return l.bShouldBeVisible end)
+                    if sl and try(function() return l:IsLevelLoaded() end) ~= true then ok = false end
+                    if sv and try(function() return l:IsLevelVisible() end) ~= true then ok = false end
+                    if sl then n = n + 1 end
+                end
+            end
+        end
+        -- (11-28 06:31) at Home Base his new character came 15 s before CoopNative's v6 cleared the stuck appear lock there (copies of
+        -- the host's seat cameras never finish on his PC); v6 cleared its flags but its setup never ran on, so it never started (no
+        -- movement, no animation, no interaction, twitching on the host). Within 75 s after the Home Base levels came ("hbnpc") we also
+        -- need no character in setup here (CoopNative.setupcount 0), so his move follows v6; the 30 s timeout below still applies.
+        if ok and hbNpcSent and os.clock() - hbNpcSent < 75 then
+            local sf = io.open(WIN64 .. "\\plugins\\CoopNative.setupcount", "r")
+            local sc = sf and tonumber((sf:read("*l") or ""):match("%-?%d+")) or 0
+            if sf then sf:close() end
+            if sc > 0 then
+                ok = false
+                if not grSetupLogged then grSetupLogged = true; log("guest restore: " .. sc .. " character(s) still in setup here (Home Base) -> our report waits until the lock is free") end
+            end
+        end
+        if ok and n > 0 then grStable = grStable or os.clock() else grStable = nil end
+        local grLimit = (hbNpcSent and os.clock() - hbNpcSent < 75) and 45 or 30   -- (11-28) Home Base: the lock reset may need longer
+        if (grStable and os.clock() - grStable >= 1.0) or os.clock() - grWaitAt > grLimit then
+            log(string.format("guest restore: our levels are loaded and the host's character is here (%d level(s)%s) -> telling the host", n, grStable and "" or ", timeout"))
+            fsToHost(31, 1); grWaitAt, grStable, grSetupLogged = nil, nil, nil
+            -- (11-27 21:26) he died, was respawned and moved on before the respawn's appear ended: the death fade stayed (black screen at
+            -- Home Base). Our moves come without the appear effect, so after a death we end the fade ourselves on the new character.
+            local ma2 = try(function() return me:GetAddress() end)
+            if mdAt and os.clock() - mdAt < 180 and ma2 and ma2 ~= mdLast and grUnfadedFor ~= ma2 then
+                grUnfadedFor = ma2; unlockUntil, unlockedPawn = os.clock() + 15, nil
+                log("guest restore: our character died " .. string.format("%.0f", os.clock() - mdAt) .. " s ago -> its death fade is ended on this one (input unlock)")
+            end
+        end
+    end
+    if not iniHas("guest_restore=1") then return end
+    if grRoleNow() ~= 3 then return end
+    -- (11-28 08:01, owner: at Home Base his character "has that invisible/visible thing again") his PC puts his character into Home Base
+    -- mode (walk-only movement, no dash) but our copy of it keeps the field mode, so the two simulate his movement differently. Here the
+    -- same Home Base mode goes on our copy of each guest character, once per character, while we are in Home Base.
+    if iniHas("hb_base_mode=1") and os.clock() - (grHostBaseAt or -1000) >= 1 then
+        grHostBaseAt = os.clock()
+        if hbInBase() then
+            grHostBaseFor = grHostBaseFor or {}
+            for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+                local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
+                local ga = valid(g) and name(g):find("BP_Player_C", 1, true) and try(function() return g:GetAddress() end) or nil
+                if ga and not grHostBaseFor[ga] and try(function() return g.CharacterMovement.MovementMode end) == 1 then
+                    grHostBaseFor[ga] = true
+                    local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+                    local okb, eb = pcall(function() hlp:SetRestrictedActionInBaseInfo(g, hbBaseInfo()) end)
+                    log("hb: Home Base mode on our copy of the guest's " .. name(g) .. " -> " .. (okb and "ok" or ("ERROR " .. tostring(eb):sub(1, 100))))
+                end
+            end
+        end
+    end
+    local path = WIN64 .. "\\plugins\\CoopNative.grestore"
+    local f = io.open(path, "r")
+    if f then
+        local text = f:read("*a") or ""; f:close(); os.remove(path)
+        for line in text:gmatch("[^\r\n]+") do
+            local pc, old, rest = line:match("^(%x+) (%x+) %d+(.*)$")
+            if pc then
+                -- (11-27 22:23) a newer move for the same controller replaces any older entry (the blood code floor's move waited for
+                -- the scene to end and the Home Base trip came right after): its holds end, the new entry holds him again if it must
+                local npc, kept = tonumber(pc, 16), {}
+                for _, o in ipairs(grList) do
+                    if o.pc == npc then
+                        for _, hp in ipairs({ o.held or false, o.oldObj or false }) do
+                            local hm = valid(hp) and try(function() return hp.CharacterMovement end) or nil
+                            if valid(hm) and try(function() return hm.MovementMode end) == 5 then pcall(function() hm:SetMovementMode(1, 0) end) end
+                        end
+                        log("guest restore: an older entry for guest controller " .. pc .. " is replaced by the new one")
+                    else kept[#kept + 1] = o end
+                end
+                grList = kept
+                local staged = rest:find("S", 1, true) ~= nil
+                local check = rest:find("N", 1, true) ~= nil
+                local sx, sy, sz, syaw = rest:match("[SN]%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)")
+                grList[#grList + 1] = { pc = tonumber(pc, 16), old = tonumber(old, 16), at = os.clock(), staged = staged, check = check,
+                    spot = sx and { X = tonumber(sx), Y = tonumber(sy), Z = tonumber(sz), Yaw = tonumber(syaw) } or nil }
+                grReadyAt = nil
+                log("guest restore: " .. (check and ("our move is next to guest controller " .. pc .. " here -> asking his PC where its own character is") or staged and ("our move is far from guest controller " .. pc .. ": his old character is held where it is; his own move follows once our new character is here and his PC has loaded")
+                    or ("the game moves guest controller " .. pc .. " with our move; his new character will be held until his PC has loaded")))
+            end
+        end
+    end
+    if #grList == 0 then return end
+    local keep = {}
+    for _, e in ipairs(grList) do
+        local c
+        for _, x in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+            if valid(x) and try(function() return x:GetAddress() end) == e.pc then c = x end
+        end
+        local p = valid(c) and try(function() return c.Pawn end) or nil
+        local pa = valid(p) and name(p):find("BP_Player_C", 1, true) and try(function() return p:GetAddress() end) or nil
+        local gm = pa and try(function() return p.CharacterMovement end) or nil
+        if e.check and not e.staged then
+            local drop = false
+            if not e.checkSent then
+                e.checkSent = os.clock()
+                pcall(function() c:ClientMessage("CoopWhereCheck", FName("None"), 0) end)
+            elseif grWhere and grWhere.at >= e.checkSent then
+                if grWhere.code ~= 0 then
+                    e.staged, e.at = true, os.clock()
+                    log("guest restore: his PC says its own character is not with ours (" .. ((grWhere.code % 2 == 1) and "far away" or "") ..
+                        ((grWhere.code >= 2) and " movement None" or "") .. ") -> his move follows")
+                else
+                    drop = true; log("guest restore: his PC says its own character is with ours -> nothing to do")
+                end
+            elseif os.clock() - e.checkSent > 25 then
+                drop = true; log("guest restore: no answer from his PC within 25 s -> left as he is")
+            end
+            if not e.staged then
+                if not drop then keep[#keep + 1] = e end
+                goto grnext
+            end
+        end
+        if e.staged and not e.movedAt and pa == e.old then
+            -- staged (11-27): his old character waits where it is (held, visible); his move comes after ours
+            if valid(gm) and try(function() return gm.MovementMode end) ~= 5 then
+                pcall(function() gm:StopMovementImmediately() end); pcall(function() gm:SetMovementMode(5, 0) end)
+                if not e.oldHeld then e.oldHeld = true; e.oldObj = p; log("guest restore: his old character " .. name(p) .. " held where it is until his move") end
+            end
+            local our = try(function() return localPC().Pawn end)
+            local ourOk = valid(our) and name(our):find("BP_Player_C", 1, true) ~= nil
+            if ourOk and not e.askedAt then
+                e.askedAt = os.clock()
+                pcall(function() c:ClientMessage("CoopRestoreWait", FName("None"), 0) end)
+                log("guest restore: our new character " .. name(our) .. " is here -> his PC reports once it has loaded and sees it")
+            end
+            local rep = e.askedAt and grReadyAt and grReadyAt >= e.askedAt
+            -- (11-29 09:48 round 14: his own character could not be moved onto the intro place, by his PC or by ours, while our restore held
+            -- it at its old spot) memory_intro_early=1: at the memory start his move next to us comes at once, before the screens lift: his
+            -- memory loaded (his memory gate ready, kind 2) counts as his report
+            local memReady = iniHas("memory_intro_early=1") and arrGuest and arrGuest.k == 2 and (arrGuest.s == 2 or arrGuest.s == 3)
+                and os.clock() - (arrGuest.readyAt or arrGuest.at or 0) < 20
+            if memReady and not rep then rep = true; if not e.memLogged then e.memLogged = true; log("guest restore: his memory is loaded -> his move now, before the screens lift") end end
+            -- (11-27 22:23) not while our blood code scene runs: his new character arrived on his PC in the middle of it, his view lost the
+            -- scene's overlay and he saw both of us standing in the air (the scene's invisible floor); his move comes when ours ends
+            local bcBusy = busySent == true
+            -- (11-29) while our memory intro plays (memory_intro_direct) his move waits too: his PC plays the intro on his character
+            if iniHas("memory_intro_direct=1") and not iniHas("memory_intro_early=1") and introHostPlaying() then
+                if not e.introLogged then e.introLogged = true; log("guest restore: our memory intro plays -> his move waits until it is over") end
+                bcBusy = true
+            end
+            if bcBusy and e.askedAt and not e.bcLogged then e.bcLogged = true; log("guest restore: our blood code scene runs -> his move waits until it has ended") end
+            -- (11-27 23:10 round 11) his move came 0.35 s after our blood code scene ended and the game's own trip to Home Base 0.2 s later:
+            -- two placeholders at once, our Home Base teleport hung in WaitingForEndStreamingLevel (no Home Base level ever requested).
+            -- After the scene his move waits 3 s, so a move that follows it (the Home Base trip) replaces this entry first.
+            if bcBusy then e.bcSeen = true; e.bcEndAt = nil elseif e.bcSeen and not e.bcEndAt then e.bcEndAt = os.clock() end
+            if e.bcEndAt and os.clock() - e.bcEndAt < 3 then bcBusy = true end
+            e.bcWait = bcBusy   -- (11-28) the arrival gate does not wait for a move that waits for the blood code scene
+            if e.askedAt and ourOk and not bcBusy and (rep or os.clock() - e.askedAt > 20) and (not e.triedAt or os.clock() - e.triedAt > 5) then
+                local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+                -- (11-27 21:26) the game's target for our move, not our live place (the post-memory cutscene had us on its stage at
+                -- 0,0,40000 and he was put into the air there)
+                local loc = e.spot or try(function() return our:K2_GetActorLocation() end)
+                local yaw = e.spot and e.spot.Yaw or try(function() return our:K2_GetActorRotation().Yaw end) or 0
+                local yr = math.rad(yaw)
+                local right = e.spot and { X = -math.sin(yr), Y = math.cos(yr) } or try(function() return our:GetActorRightVector() end)
+                if valid(helper) and loc and right and (e.tries or 0) < 3 then
+                    local at = { X = loc.X + right.X * 120, Y = loc.Y + right.Y * 120, Z = loc.Z + 5 }
+                    local r = { Pitch = 0, Yaw = yaw, Roll = 0 }
+                    local ok, er = pcall(function() helper:RequestPlayerSpawn(our, c, at, r, r, false, true) end)
+                    e.tries, e.triedAt = (e.tries or 0) + 1, os.clock()
+                    log(string.format("guest restore: his move now (%s, try %d) -> RequestPlayerSpawn(%s) next to us without the appear effect -> %s",
+                        rep and "his PC has loaded" or "no report within 20 s", e.tries, name(c), ok and "called" or ("ERROR " .. tostring(er):sub(1, 120))))
+                elseif (e.tries or 0) >= 3 and not e.gaveUp then
+                    e.gaveUp = true
+                    if valid(gm) then pcall(function() gm:SetMovementMode(1, 0) end) end
+                    log("guest restore: his move was not taken 3 times -> his old character released where it is")
+                end
+            end
+        end
+        if e.staged and not e.movedAt and e.tries and pa ~= e.old then e.movedAt = os.clock() end
+        if e.gaveUp then
+            -- nothing more to do for this entry
+        elseif pa and pa ~= e.old and not e.held then
+            e.held = p; e.heldAt = os.clock()
+            if valid(gm) then pcall(function() gm:StopMovementImmediately() end); pcall(function() gm:SetMovementMode(5, 0) end) end
+            pcall(function() c:ClientMessage("CoopRestoreWait", FName("None"), 0) end)
+            log("guest restore: his new character " .. name(p) .. " is here -> held until his PC reports its levels loaded")
+        end
+        if e.held and valid(gm) and try(function() return gm.MovementMode end) ~= 5 and not (grReadyAt and grReadyAt >= e.heldAt) then
+            pcall(function() gm:StopMovementImmediately() end); pcall(function() gm:SetMovementMode(5, 0) end)
+        end
+        local done = false
+        local due = e.held and ((grReadyAt and grReadyAt >= e.heldAt) or os.clock() - e.heldAt > 20)
+        if e.held and not due and iniHas("memory_intro_early=1") and arrGuest and arrGuest.k == 2 and os.clock() - e.heldAt > 0.5
+            and os.clock() - (arrGuest.readyAt or arrGuest.at or 0) < 25 then due = true end
+        if due and valid(e.held) and not grFloorGate(e) then due = false end
+        if due then
+            if valid(e.held) then
+                local hm = try(function() return e.held.CharacterMovement end)
+                if valid(hm) then pcall(function() hm:SetMovementMode(1, 0) end) end
+            end
+            log("guest restore: " .. (valid(e.held) and name(e.held) or "his character") .. " released (" ..
+                ((grReadyAt and grReadyAt >= e.heldAt) and "his PC has the levels" or "no report within 20 s") .. ")")
+            done = true
+        elseif e.gaveUp or (not e.held and os.clock() - e.at > 120) then
+            if not e.gaveUp then
+                if e.staged and pa == e.old and valid(gm) then pcall(function() gm:SetMovementMode(1, 0) end) end
+                log("guest restore: no new character for guest controller " .. string.format("%X", e.pc) .. " within 120 s -> given up")
+            end
+            done = true
+        end
+        if not done then keep[#keep + 1] = e end
+        ::grnext::
+    end
+    grList = keep
+end
+-- (11-27 owner, temporary: "make it so that his character is invisible on my end ... for now the guests will only see the hosts
+-- character for all future cutscenes") host, cutscene_hide_guests=1: while a level sequence plays here, every guest character's mesh and
+-- what hangs on it are made invisible on THIS screen only (component visibility, not replicated; his PC is untouched); 1 s after the
+-- last sequence ended each part gets back the visibility it had.
+-- v2 (11-27 21:58, owner: "constantly fading in and out of existence on my end and walking without an animation" after his new
+-- character came in the boss cutscene): v1 recorded each part's visibility once, when the character had just been created and some
+-- parts were still off (the game turns them on when its setup ends), and put those back to off after the cutscene, after the game had
+-- turned them on (the main mesh off = the clothes / hair that follow its pose freeze). Now only parts that are on are turned off, the
+-- walk is repeated while the scene plays (parts the game turns on or attaches later are caught too), and afterwards exactly the parts
+-- we turned off are turned on again; nothing else is touched.
+chList, chOffAt = {}, nil
+function chWalk(comp, rec, depth)
+    if not valid(comp) or depth > 5 or #rec > 80 then return end
+    rec[#rec + 1] = comp
+    local kids = try(function() return comp.AttachChildren end)
+    if kids then pcall(function() kids:ForEach(function(_, k) chWalk(k:get(), rec, depth + 1) end) end) end
+end
+function cutsceneHideTick()
+    if not iniHas("cutscene_hide_guests=1") then return end
+    if os.clock() - chAt < 0.5 then return end
+    chAt = os.clock()
+    if grRoleNow() ~= 3 then return end
+    local playing = false
+    for _, sp in ipairs(FindAllOf("LevelSequencePlayer") or {}) do
+        if valid(sp) and try(function() return sp:IsPlaying() end) then playing = true; break end
+    end
+    -- (11-29 08:31, owner: "he turns invisible to the host as soon as the dialogue of the memory starts ... he becomes visible later")
+    -- the memory's dialogue scenes are level sequences that leave us the camera: a cutscene is only one that has taken our camera
+    if playing then
+        local pc = localPC()
+        local vt = valid(pc) and try(function() return pc:GetViewTarget() end) or nil
+        local pw = valid(pc) and try(function() return pc.Pawn end) or nil
+        if valid(vt) and valid(pw) and try(function() return vt:GetAddress() end) == try(function() return pw:GetAddress() end) then playing = false end
+        -- (11-29) memory_intro_together: the memory intro shows everyone
+        if playing and iniHas("memory_intro_together=1") and introHostPlaying() then playing = false end
+    end
+    local now = os.clock()
+    if playing then
+        chOffAt = nil
+        for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+            local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
+            local ga = valid(g) and name(g):find("BP_Player_C", 1, true) and try(function() return g:GetAddress() end) or nil
+            if ga then
+                local h = chList[ga]
+                if not h then h = { p = g, off = {}, n = 0 }; chList[ga] = h end
+                local rec, added = {}, 0
+                chWalk(try(function() return g.Mesh end), rec, 0)
+                for _, comp in ipairs(rec) do
+                    local ca = try(function() return comp:GetAddress() end)
+                    if ca and try(function() return comp.bVisible end) == true and pcall(function() comp:SetVisibility(false, false) end) then
+                        if not h.off[ca] then h.off[ca] = comp; h.n = h.n + 1; added = added + 1 end
+                    end
+                end
+                if added > 0 and not h.logged then h.logged = true; log("cutscene: guest character " .. name(g) .. " made invisible on our screen (" .. added .. " of " .. #rec .. " part(s) were on)") end
+            end
+        end
+    elseif next(chList) then
+        chOffAt = chOffAt or now
+        if now - chOffAt >= 1.0 then
+            for _, h in pairs(chList) do
+                local n = 0
+                for _, comp in pairs(h.off) do if valid(comp) and pcall(function() comp:SetVisibility(true, false) end) then n = n + 1 end end
+                if valid(h.p) then log("cutscene over: " .. name(h.p) .. " visible again on our screen (" .. n .. " of the " .. h.n .. " part(s) we turned off)") end
+            end
+            chList, chOffAt = {}, nil
+        end
+    end
+end
+function chainFollowTick()
+    if hostInControlNow() then hicSince = hicSince or os.clock() else hicSince = nil end
+    if not iniHas("chain_follow=1") or not iniHas("group_teleport=1") or iniHas("guest_restore=1") then return end
+    local gs = appGS()
+    if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
+    local pc = localPC()
+    local p = valid(pc) and try(function() return pc.Pawn end) or nil
+    if hostInControl(0.2) then cfArmed = true; cfLastCtl = try(function() return p:GetAddress() end); return end
+    if not cfArmed or pendingTp or not cfLastCtl then return end
+    local guests = 0
+    for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+        local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
+        if valid(g) and name(g):find("BP_Player_C", 1, true) then guests = guests + 1 end
+    end
+    if guests == 0 then return end
+    local pn = valid(p) and name(p) or "none"
+    local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+    local placeholder = pn:find("PlayerSpawner", 1, true) ~= nil
+    local double = valid(p) and try(function() return p:GetAddress() end) ~= cfLastCtl and try(function() return p.bHidden end) == true and
+        try(function() return sm:IsScenarioPlaying(p) end) == true
+    if placeholder or double then
+        -- (11-27 15:08 owner: "he was constantly phasing in and out of existence on my side") a new character at about our spot (boss
+        -- outro, vestige scene) does not park him: he stays free. Only one more than 40 m away from a guest (memory start/end, the trip
+        -- to Home Base), where he would fall, parks him.
+        local pa = try(function() return p:GetAddress() end)
+        if pa and pa == cfNearAddr then return end
+        local tl = try(function() return p:K2_GetActorLocation() end)
+        local far, md = (tl == nil), nil
+        if tl then
+            for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+                local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
+                local gl = valid(g) and name(g):find("BP_Player_C", 1, true) and try(function() return g:K2_GetActorLocation() end)
+                if gl then
+                    local d = math.sqrt((tl.X - gl.X) ^ 2 + (tl.Y - gl.Y) ^ 2 + (tl.Z - gl.Z) ^ 2) / 100
+                    md = math.max(md or 0, d)
+                    if d > 40 then far = true end
+                end
+            end
+        end
+        if not far then
+            cfNearAddr = pa
+            log(string.format("chain follow: our character was replaced (%s) at about our spot (%.0f m from the guest) -> he stays free", pn, md or -1))
+            return
+        end
+        cfArmed = false
+        local f = io.open(TELEPORT_PATH, "w")
+        if f then f:write("start quiet chain nofade"); f:close() end
+        log("chain follow: our character was replaced (" .. pn .. (placeholder and ", placeholder" or ", cutscene double") .. ") -> " .. guests ..
+            " guest(s) parked until we have control of our new character")
+    end
+end
 local function groupTeleport()
+    gtPending = pendingTp ~= nil   -- (global copy for groupRespawn, which sits above the pendingTp local)
+    pcall(chainFollowTick)
+    pcall(guestRestoreTick)
+    pcall(arrGateTick)
+    pcall(hbPhaseTick)
+    pcall(memIntroTick)
+    pcall(introHostTick)
+    pcall(introGuestTick)
+    pcall(autoBossTick)
+    pcall(cutsceneHideTick)
     pcall(progressMirrorTick)
     pcall(fallVoiceTick)
     pcall(itemCensusTick)
@@ -3618,7 +6441,8 @@ local function groupTeleport()
             -- ground at the cutscene spot). For the memory-end teleport ("start memend") the guests follow only once the host can
             -- move again (cutscene over: move input not ignored for 2 s), up to 3 minutes.
             pendingTp = { at = os.clock(), oldHost = valid(m0) and try(function() return m0:GetAddress() end) or nil, memend = what:find("memend") ~= nil,
-                          quiet = what:find("quiet") ~= nil, nofade = what:find("nofade") ~= nil }
+                          quiet = what:find("quiet") ~= nil, nofade = what:find("nofade") ~= nil, warp = what:find("warp") ~= nil, chain = what:find("chain") ~= nil,
+                          hostStart = valid(m0) and try(function() return m0:K2_GetActorLocation() end) or nil }
             -- (kit 252) "quiet" = a restoration memory's teleport: no Mistle teleport animation and no loading-screen gate (the game's own
             -- deferred teleport covers the host); "nofade" = a memory vote runs, his screen stays visible for the vote dialog
             log("group teleport: host teleports, guests follow once the host has arrived")
@@ -3644,7 +6468,7 @@ local function groupTeleport()
             pendingTp.arrivedAt = os.clock()
             if tgHolding and not pendingTp.memend then
                 pcall(tgStart)
-            elseif iniHas("arrival_hold=1") and not pendingTp.memend and os.clock() - pendingTp.at < 7 then
+            elseif iniHas("arrival_hold=1") and not pendingTp.memend and not pendingTp.quiet and os.clock() - pendingTp.at < 7 then
                 arrHold = { at = os.clock() }
                 log(string.format("group teleport: arrival after only %.1f s (the target area may still be on its way out) -> host held until the streaming settles", os.clock() - pendingTp.at))
             end
@@ -3660,7 +6484,9 @@ local function groupTeleport()
         tpHidden = {}
     end
     if not pendingTp then return end
-    if iniHas("tp_hold=1") and not pendingTp.memend and os.clock() >= hbUntil and not hbLeave and os.clock() - pendingTp.at >= 1.2 then
+    -- (11-27) with chain_follow also at the memory end: his body was not held there and fell when the memory level went away
+    local cfOn = iniHas("chain_follow=1") and (pendingTp.chain or pendingTp.memend)
+    if iniHas("tp_hold=1") and (not pendingTp.memend or cfOn) and os.clock() >= hbUntil and not hbLeave and os.clock() - pendingTp.at >= (pendingTp.chain and 0 or 1.2) then
         if not pendingTp.held then
             pendingTp.held = {}
             for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
@@ -3669,9 +6495,12 @@ local function groupTeleport()
             end
             tpHidden = tpHidden or {}
             local heldSet = {}
+            -- (11-27) chain follow / memory end: held where he is but stays visible (no hiding, no blinking on our screen)
             for _, g in ipairs(pendingTp.held) do
-                if pcall(function() g:SetActorHiddenInGame(true) end) then tpHidden[#tpHidden + 1] = g end
-                heldSet[name(g)] = true
+                if not cfOn then
+                    if pcall(function() g:SetActorHiddenInGame(true) end) then tpHidden[#tpHidden + 1] = g end
+                    heldSet[name(g)] = true
+                end
             end
             local eq = 0
             for _, e in ipairs(FindAllOf("EquipmentBase") or {}) do
@@ -3684,7 +6513,39 @@ local function groupTeleport()
                 end
             end
             if eq > 0 then log("group teleport: " .. eq .. " equipment actor(s) of the held guests hidden too (weapons)") end
-            log("group teleport: " .. #pendingTp.held .. " guest character(s) held in the air (hidden) until they are brought")
+            log("group teleport: " .. #pendingTp.held .. " guest character(s) held in the air " .. (cfOn and "(visible)" or "(hidden)") .. " until they are brought")
+        end
+        -- (11-27) synced creation (sync_spawn=1): each new character our game creates for us during the chain (cutscene doubles
+        -- included) gets one for every guest at the same moment, next to it, parked (hidden, held). His PC then has a fresh character
+        -- for each of its own cutscenes as ours does: his blood-code scene crashed twice (11-26 20:56, 11-27 10:59, the same stack) on
+        -- the old, parked body from before the memory.
+        if cfOn and iniHas("sync_spawn=1") then
+            local hp = try(function() return localPC().Pawn end)
+            local ha = valid(hp) and name(hp):find("BP_Player_C", 1, true) and try(function() return hp:GetAddress() end)
+            if ha and ha ~= pendingTp.syncHost and ha ~= pendingTp.oldHost then
+                pendingTp.syncHost = ha
+                if not hostInControlNow() then
+                    local helper2 = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+                    for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+                        local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
+                        if valid(g) and name(g):find("BP_Player_C", 1, true) and not try(function() return helper2:IsDeath(g) end) then
+                            if respawnGuest(helper2, g, hp, false) then oldPawns[#oldPawns + 1] = { p = g, n = name(g), at = os.clock() } end
+                            log("sync spawn: our game made us a new character (" .. name(hp) .. ") -> a new one for the guest next to it (was " .. name(g) .. "), parked")
+                        end
+                    end
+                end
+            end
+            -- every new guest character (ours or the game's) is parked too
+            pendingTp.heldSet = pendingTp.heldSet or {}
+            for _, g in ipairs(pendingTp.held) do if valid(g) then pendingTp.heldSet[name(g)] = true end end
+            for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+                local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
+                if valid(g) and name(g):find("BP_Player_C", 1, true) and not pendingTp.heldSet[name(g)] then
+                    pendingTp.held[#pendingTp.held + 1] = g; pendingTp.heldSet[name(g)] = true
+                    if pcall(function() g:SetActorHiddenInGame(true) end) then tpHidden = tpHidden or {}; tpHidden[#tpHidden + 1] = g end
+                    log("sync spawn: " .. name(g) .. " parked (hidden, held) until we have control")
+                end
+            end
         end
         for _, g in ipairs(pendingTp.held) do
             local gm = valid(g) and try(function() return g.CharacterMovement end) or nil
@@ -3694,24 +6555,80 @@ local function groupTeleport()
             end
         end
     end
-    local limit = pendingTp.memend and 300 or ((arrHold and arrHold.gate) and 150 or 60)
+    local limit = (pendingTp.memend or pendingTp.chain) and 300 or ((arrHold and arrHold.gate) and 150 or 60)
     if os.clock() - pendingTp.at > limit then
-        if pendingTp.memend and not pendingTp.finishedAt then
+        if pendingTp.chain and not pendingTp.forceBring then
+            log("chain follow: no control of a new character within " .. limit .. " s -> bringing the guests anyway"); pendingTp.forceBring = true
+        elseif pendingTp.memend and not pendingTp.finishedAt then
             log("group teleport: no finished report within " .. limit .. " s -> bringing the guests anyway")
             pendingTp.finishedAt = os.clock() - 2
         elseif not pendingTp.memend then
-            log("group teleport: host did not arrive within " .. limit .. " s, given up"); pendingTp = nil; return
+            log("group teleport: host did not arrive within " .. limit .. " s, given up"); voteSendAll("CoopTeleportCancel"); pendingTp = nil; return
         end
     end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local pc = localPC()
     local mine = valid(pc) and try(function() return pc.Pawn end) or nil
     if not valid(mine) or try(function() return helper:IsDeath(mine) end) or try(function() return helper:IsDying(mine) end) then return end
     local addr = try(function() return mine:GetAddress() end)
+    -- (kit 255) purple Mistle: arrived when the host stands more than 50 m from where it pressed and no teleport driver of ours runs;
+    -- if after 8 s nothing moved (e.g. enemies near: the portal refused), the guests are let go again
+    if pendingTp.warp and not pendingTp.arrivedAt then
+        local hl = try(function() return mine:K2_GetActorLocation() end)
+        local s0 = pendingTp.hostStart
+        local moved = hl and s0 and ((hl.X - s0.X) ^ 2 + (hl.Y - s0.Y) ^ 2 + (hl.Z - s0.Z) ^ 2) > 5000 * 5000
+        local pcw = localPC()
+        local pcwA = valid(pcw) and try(function() return pcw:GetAddress() end)
+        local running = false
+        for _, d in ipairs(FindAllOf("DeferredTeleportDriver") or {}) do
+            if valid(d) and try(function() return d.IsRunning end) == true and vmOwnDriver(d, pcwA, addr) then running = true end
+        end
+        if (moved or addr ~= pendingTp.oldHost) and not running then
+            pendingTp.arrivedAt, pendingTp.warpMoved = os.clock(), true
+            log("group teleport: the host arrived through the purple Mistle" .. (moved and " (moved)" or " (new character)"))
+        elseif not moved and not running and addr == pendingTp.oldHost and os.clock() - pendingTp.at > 8 then
+            log("group teleport: the purple Mistle did not teleport the host within 8 s -> guests let go, their screens come back")
+            voteSendAll("CoopTeleportCancel")
+            pendingTp = nil
+            return
+        end
+    end
     -- arrived: CoopNative saw the characters re-spawn, and the host's pawn is a new one (the address alone changed during loading)
-    local arrived = pendingTp.arrivedAt and addr and addr ~= pendingTp.oldHost
+    -- (11-27) chain follow: the guests come only once we have had control of our new character for 1 s (never to a cutscene spot)
+    if iniHas("chain_follow=1") and (pendingTp.chain or pendingTp.memend) then
+        if not hostInControl(1.0) and not pendingTp.forceBring then return end
+        pendingTp.arrivedAt = pendingTp.arrivedAt or os.clock()
+        pendingTp.oldHost = -1
+        pendingTp.newSeenAt = pendingTp.newSeenAt or (os.clock() - 3)
+        pendingTp.finishedAt = pendingTp.finishedAt or (os.clock() - 2)
+        if not pendingTp.ctlLogged then pendingTp.ctlLogged = true; log("chain follow: we have control of our new character -> bringing the guests") end
+        -- a short fade on their side first, so his arrival hold covers the new character until his levels are there
+        if pendingTp.chain and not pendingTp.fadeAt then
+            pendingTp.fadeAt = os.clock()
+            -- (11-27 10:58 owner: "really awkward for him to have that spawn effect on him right after the boss fight") a guest who is
+            -- already within 40 m of us is un-parked where he is at the bring (no fade, no new character); only the others get the fade
+            local hp = try(function() return localPC().Pawn end)
+            local hl = valid(hp) and try(function() return hp:K2_GetActorLocation() end)
+            pendingTp.near = {}
+            for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+                if valid(c) and not try(function() return c:IsLocalController() end) then
+                    local g = try(function() return c.Pawn end)
+                    local gl = valid(g) and try(function() return g:K2_GetActorLocation() end)
+                    local near = hl and gl and ((hl.X - gl.X) ^ 2 + (hl.Y - gl.Y) ^ 2 + (hl.Z - gl.Z) ^ 2) < 4000 * 4000
+                    pendingTp.near[name(c)] = near and true or false
+                    if not near then
+                        pcall(function() c:ClientMessage("CoopFadeMode:" .. (iniHas("tp_loading=1") and "64" or "48"), FName("None"), 0) end)
+                        pcall(function() c:ClientMessage("CoopTeleportFade", FName("None"), 0) end)
+                    end
+                end
+            end
+            return
+        end
+        if pendingTp.chain and os.clock() - pendingTp.fadeAt < 0.6 then return end
+    end
+    local arrived = pendingTp.arrivedAt and addr and (addr ~= pendingTp.oldHost or pendingTp.warpMoved)
     if not arrived then return end
     pendingTp.newSeenAt = pendingTp.newSeenAt or os.clock()
     if os.clock() - pendingTp.newSeenAt < 3 then return end   -- let the host's area finish loading
@@ -3726,7 +6643,10 @@ local function groupTeleport()
         log("group teleport: the final cutscene finished -> bringing the guests")
         memendBring = true
     end
+    local cfHome = iniHas("chain_follow=1") and (pendingTp.chain or pendingTp.memend) and hbInBase()
+    local cfB = iniHas("chain_follow=1") and (pendingTp.chain or pendingTp.memend)
     pendingTp = nil
+    if cfHome and os.clock() >= hbUntil then hbUntil = os.clock() + 1; log("chain follow: we are in Home Base -> his character is moved, not re-created (Home Base rule)") end
     -- Home Base (2026-11-06): RequestPlayerSpawn gave his new character a teleport driver that hung for good (state 7, no level to wait for: the
     -- host had already loaded everything), with the host behind a loading screen. Move his existing character instead, as the memory
     -- follow does: no driver. His PC loads Home Base itself; he hovers until his geometry is there (CoopHB -> hbWatch on his side).
@@ -3760,7 +6680,22 @@ local function groupTeleport()
             local isPlayer = valid(p) and name(p):find("BP_Player_C", 1, true) ~= nil
             if isPlayer and not try(function() return helper:IsDeath(p) end) then
                 -- leaving Home Base (owner 11-07): he went through the spawn effect twice; he is behind his fade there, which then lifts from black
-                if respawnGuest(helper, p, mine, not hbLeave and not iniHas("tp_anim=1")) then
+                local dd = nil
+                if cfB then
+                    local a, b = try(function() return p:K2_GetActorLocation() end), try(function() return mine:K2_GetActorLocation() end)
+                    dd = a and b and ((a.X - b.X) ^ 2 + (a.Y - b.Y) ^ 2 + (a.Z - b.Z) ^ 2) or nil
+                end
+                if cfB and dd and dd < 4000 * 4000 then
+                    -- (11-27) un-parked where he is: no new character, no appear effect (he was already with us)
+                    if dd > 500 * 500 then
+                        local hl, right = try(function() return mine:K2_GetActorLocation() end), try(function() return mine:GetActorRightVector() end)
+                        if hl and right then pcall(function() p:K2_TeleportTo({ X = hl.X + right.X * 150, Y = hl.Y + right.Y * 150, Z = hl.Z + 5 }, mine:K2_GetActorRotation()) end) end
+                    end
+                    local gm = try(function() return p.CharacterMovement end)
+                    if valid(gm) then pcall(function() gm:SetMovementMode(1, 0) end) end
+                    log(string.format("chain follow: %s un-parked where he is (%.0f m from us, no new character)", name(p), math.sqrt(dd) / 100))
+                    n = n + 1
+                elseif respawnGuest(helper, p, mine, (not cfB) and not hbLeave and not iniHas("tp_anim=1")) then
                     oldPawns[#oldPawns + 1] = { p = p, n = name(p), at = os.clock() }
                     n = n + 1
                 end
@@ -3795,7 +6730,7 @@ local memHostOn, memFollowAt, memRespawnAt = false, nil, nil
 local memWalkSince = nil
 local function keepDying(rested)
     local list = {}
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local pc = localPC()
     local mine = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -4060,13 +6995,34 @@ local tpfHostPos, tpfWaitFrom, tpfWaitAt = nil, nil, nil   -- (unused since v2)
 -- v2 (owner 21:1x: the fade came only after the jank, and once his screen went dark for 5 s while standing): the host sends
 -- ClientMessage("CoopTeleportFade") at the start of its teleport; the distance trigger is gone
 local tpfMessageAt = nil
+tpfCancelAt = nil
 pcall(function()
     RegisterHook("/Script/Engine.PlayerController:ClientMessage", function(ctx, s)
         local text = try(function() return s:get():ToString() end)
         if text == "CoopTeleportFade" then tpfMessageAt = os.clock() end
+        if text == "CoopTeleportCancel" then tpfCancelAt = os.clock() end
+        if text == "CoopWhereCheck" then grWhereAt = os.clock(); grWhereQuiet = nil; log("guest restore: the host moved next to us -> it asks where our own character is (after the scene)") end
+        if text == "CoopRestoreWait" then grWaitAt = os.clock(); grStable = nil; log("guest restore: the host moved us with its own move -> reporting once our levels are loaded") end
+        if text == "CoopArriveGo" and iniHas("arrival_sync=1") then pcall(arrGo, 0); log("arrival gate: the host says GO -> our loading screen lifts") end
+        local inm, inp, inb = nil, nil, nil
+        if text then inm, inp, inb = text:match("^CoopIntro:([^:]+):([%d%.]+):?(.*)$") end
+        if inm and iniHas("memory_intro_guest=1") then pcall(introGuestStart, inm, tonumber(inp), inb) end
+        local imv = text and text:match("^CoopIntroMesh:(.+)$")
+        if imv and iniHas("memory_intro_guest=1") then pcall(introMeshFromHost, imv) end
+        local flowPath = text and text:match("^CoopFlow:(.+)$")
+        if flowPath and iniHas("story_scene_share=1") then
+            flowQueue[#flowQueue + 1] = { path = flowPath, at = os.clock() }
+            flowHostSeenAt[flowPath:match("%.([^%.]+)$") or flowPath] = os.clock()
+            log("story scene: the host started " .. (flowPath:match("%.([^%.]+)$") or flowPath))
+        end
+        local busy = text and text:match("^CoopBusy:(%d)$")
+        if busy then vmCmd("otherbusy " .. busy); hostBusyV, hostBusyAt = tonumber(busy), os.clock() end
     end)
 end)
 local function tpfadeSend(ctx, on)
+    return tpfadeSendG(ctx, on)
+end
+function tpfadeSendG(ctx, on)
     local c = io.open(WIN64 .. "\\plugins\\CoopNative.cmd", "a")
     if not c then return false end
     c:write(string.format("tpfade %X %d%s\n", ctx, on and 1 or 0, tpUsageArg())); c:close()
@@ -4079,6 +7035,22 @@ pcall(function()
     RegisterHook("/Script/Extensions.ScenarioPlayerComponent:MulticastSetReadyToPlay", function(ctx, b)
         local v = try(function() return b:get() end)
         if v ~= nil then tpfReady[v and "host" or "guest"] = true end
+        if iniHas("story_scene_share=1") then log("handshake: MulticastSetReadyToPlay(" .. tostring(v) .. ") on " .. tostring(try(function() return name(ctx:get()) end))) end
+    end)
+    RegisterHook("/Script/Extensions.ScenarioPlayerComponent:ServerSetSyncedSymbols", function(ctx, arr)
+        if not iniHas("story_scene_share_guest=1") then return end
+        local list = {}
+        local v = try(function() return arr:get() end)
+        if v then pcall(function() v:ForEach(function(_, e) list[#list + 1] = try(function() return e:get():ToString() end) or "" end) end) end
+        if list[1] == "CoopFlowGuest" and list[2] and list[2] ~= "" then
+            flowHostQueue[#flowHostQueue + 1] = { path = list[2], at = os.clock() }
+            log("story scene: the guest's conversation started " .. (list[2]:match("%.([^%.]+)$") or list[2]))
+        end
+    end)
+    RegisterHook("/Script/Extensions.ScenarioPlayerComponent:ServerSetReadyToPlay", function(ctx, b)
+        if iniHas("story_scene_share=1") then
+            log("handshake: ServerSetReadyToPlay(" .. tostring(try(function() return b:get() end)) .. ") on " .. tostring(try(function() return name(ctx:get()) end)))
+        end
     end)
 end)
 local function arrivalTick(helper)
@@ -4103,7 +7075,7 @@ local function arrivalTick(helper)
     end
 end
 local function guestTeleportFade()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end
     local pc = localPC()
     local mine = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -4115,7 +7087,29 @@ local function guestTeleportFade()
     end
     local hostName = valid(host) and name(host) or nil
     pcall(arrivalTick, helper)
-    if tpHoldOn and not tpfOnAt then
+    if tpfCancelAt then
+        -- (kit 256) the host dropped its teleport (a purple Mistle that did not go, or no arrival): screen back, hold off, now
+        tpfCancelAt = nil
+        local ctxc = valid(mine) and try(function() return mine:GetAddress() end)
+        if not ctxc and valid(pc) then ctxc = try(function() return pc:GetAddress() end) end
+        local cmc = valid(mine) and try(function() return mine.CharacterMovement end) or nil
+        if valid(cmc) and try(function() return cmc.MovementMode end) == 5 then pcall(function() cmc:SetMovementMode(3, 0) end) end
+        local lifted = ctxc and tpfadeSend(ctxc, false)
+        log("teleport fade: the host dropped its teleport -> our screen comes back (" .. tostring(lifted) .. ")")
+        tpfOnAt, tpfMineAt, tpfMessageAt, tpHoldOn = nil, nil, nil, nil
+    end
+    if tpHoldOn and not tpfOnAt and memEndHoldUntil and os.clock() < memEndHoldUntil then
+        local hl = valid(host) and try(function() return host:K2_GetActorLocation() end)
+        local ml = valid(mine) and try(function() return mine:K2_GetActorLocation() end)
+        local near = hl and ml and ((hl.X - ml.X) ^ 2 + (hl.Y - ml.Y) ^ 2 + (hl.Z - ml.Z) ^ 2) < 1500 * 1500
+        if not near then
+            if not memEndHoldLogged then memEndHoldLogged = true; log("teleport hold: memory end -> kept in the air until the host brings us (it does that after its scene)") end
+        else
+            memEndHoldUntil, memEndHoldLogged = nil, nil
+            log("teleport hold: memory end -> we are next to the host, let go")
+        end
+    end
+    if tpHoldOn and not tpfOnAt and not (memEndHoldUntil and os.clock() < memEndHoldUntil) then
         if mineName == tpHoldOn then
             local cmr = valid(mine) and try(function() return mine.CharacterMovement end) or nil
             if valid(cmr) and try(function() return cmr.MovementMode end) == 5 then pcall(function() cmr:SetMovementMode(3, 0) end) end
@@ -4329,14 +7323,159 @@ function veilWatch()
             if gmf then gmf:close() end
             -- the window file exists only on the guest; on the host memHostOn = the host's memory runs (relay memstart..memend)
             if memHostOn then inMemory = true end
-            if ft and ft ~= 0 and inBase ~= true and not inMemory then
-                local gs = FindFirstOf("BP_AppGameState_C")
+            -- 2026-11-25 playthrough: this also cleared the game's own modes on a solo character (mode 4 = the prologue's injured walk at
+            -- 18:43:24, mode 1 later): the limp was gone. Only the memory mode (3) is ours to clear, and only in a co-op session.
+            local gs0 = appGS()
+            local sm0 = FindFirstOf("AppSessionManager")
+            local multi0 = valid(gs0) and valid(sm0) and try(function() return sm0:IsOnlineMultiplay(gs0) end) == true
+            if ft and ft ~= 0 and ft ~= 3 then
+                log("special mode: " .. n .. " has the game's mode " .. tostring(ft) .. " -> left as it is")
+            elseif ft == 3 and not multi0 then
+                log("special mode: " .. n .. " has mode 3 outside co-op -> left as it is")
+            end
+            if ft == 3 and multi0 and inBase ~= true and not inMemory then
+                local gs = appGS()
                 local isHost = valid(gs) and try(function() return gs.Role end) == 3
                 local mine = try(function() return localPC().Pawn end)
                 local own = valid(mine) and name(mine) == n
                 local a = own and pcall(function() helper:ClearRestrictedActionInBaseInfo(p) end)
                 local b = isHost and pcall(function() helper:ClearRestrictedActionInBaseInfoHost(p) end)
                 log("special mode: " .. n .. " had mode " .. tostring(ft) .. " in the field -> cleared (own " .. tostring(a) .. ", host " .. tostring(b) .. ")")
+            end
+        end
+    end
+end
+-- Difficulty from the player settings file (2026-11-25, framework; <Win64>\seamless_coop_settings.ini [Difficulty]). Host only: with
+-- N players in the world, every living enemy gets (1 + (N-1) * percent/100) times the game's own maximum health
+-- (CharacterHelper:SetDefaultMaxHealth, health kept at the same share) and times its own AttackScale (enemy damage). Bosses
+-- (CharacterHelper:IsBoss) use the boss_ lines. The game's own values are remembered per enemy and come back when the guests leave;
+-- an enemy whose values the game changed (a new enemy at a reused address, a rest reload) is taken as new. All four at 0 = nothing
+-- is touched. Every change is logged (first 30) with the maximum health read back, to see that the game uses it.
+diffCfg, diffRec, diffAt, diffLogs = nil, {}, -1000, 0
+function settingsNumber(text, key)
+    local v = text:match("\n%s*" .. key .. "%s*=%s*([^\r\n;]*)")
+    local n = v and tonumber((v:gsub("%s+$", "")))
+    if not n or n < 0 or n > 1000 then return 0 end
+    return n
+end
+function difficultyTick()
+    local now = os.clock()
+    if now - diffAt < 1 then return end
+    diffAt = now
+    if not diffCfg then
+        local f = io.open(WIN64 .. "\\seamless_coop_settings.ini", "r")
+        local t = f and ("\n" .. (f:read("*a") or "")) or "\n"
+        if f then f:close() end
+        diffCfg = { eh = settingsNumber(t, "enemy_health_per_player"), ed = settingsNumber(t, "enemy_damage_per_player"),
+                    bh = settingsNumber(t, "boss_health_per_player"), bd = settingsNumber(t, "boss_damage_per_player") }
+        log(string.format("difficulty: settings file %s: enemy health +%g %%, enemy damage +%g %%, boss health +%g %%, boss damage +%g %% per extra player",
+            f and "read" or "not found", diffCfg.eh, diffCfg.ed, diffCfg.bh, diffCfg.bd))
+    end
+    local c = diffCfg
+    if c.eh == 0 and c.ed == 0 and c.bh == 0 and c.bd == 0 then return end
+    local gs = appGS()
+    if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
+    local players = 0
+    for _, pc in ipairs(FindAllOf("ActionPlayerController_C") or {}) do if valid(pc) then players = players + 1 end end
+    if players < 1 then return end
+    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local seen = {}
+    for _, e in ipairs(FindAllOf("EnemyCommonBase") or {}) do
+        local a = valid(e) and try(function() return e:GetAddress() end)
+        if a and try(function() return helper:IsDeath(e) end) ~= true then
+            seen[a] = true
+            local dflt = try(function() return helper:GetDefaultMaxHealth(e) end)
+            local as = try(function() return e.AttackScale end)
+            local r = diffRec[a]
+            if type(dflt) == "number" and dflt > 0 and type(as) == "number" then
+                if not r or (math.abs(dflt - r.appliedH) > 0.5 and math.abs(dflt - r.baseH) > 0.5) or math.abs(as - r.baseD * r.fD) > 0.0005 then
+                    r = { baseH = dflt, appliedH = dflt, fH = 1, baseD = as, fD = 1, boss = try(function() return helper:IsBoss(e) end) == true }
+                    diffRec[a] = r
+                end
+                local ph, pd = r.boss and c.bh or c.eh, r.boss and c.bd or c.ed
+                local wantH, wantD = 1 + (players - 1) * ph / 100, 1 + (players - 1) * pd / 100
+                if math.abs(wantH - r.fH) > 0.0005 then
+                    local hp, mx = try(function() return helper:GetHealth(e) end), try(function() return helper:GetMaxHealth(e) end)
+                    local share = (type(hp) == "number" and type(mx) == "number" and mx > 0) and hp / mx or 1
+                    local ok = pcall(function() helper:SetDefaultMaxHealth(e, r.baseH * wantH) end)
+                    local mx2 = try(function() return helper:GetMaxHealth(e) end)
+                    if ok and type(mx2) == "number" and share > 0 then pcall(function() helper:SetHealth(e, mx2 * share) end) end
+                    r.fH, r.appliedH = wantH, r.baseH * wantH
+                    diffLogs = diffLogs + 1
+                    if diffLogs <= 30 then
+                        log(string.format("difficulty: %s%s health x%.2f (%d players): default max %.0f -> %.0f %s, max health read back %s -> %s",
+                            name(e), r.boss and " (boss)" or "", wantH, players, r.baseH, r.baseH * wantH, ok and "set" or "FAILED", tostring(mx), tostring(mx2)))
+                    end
+                end
+                if math.abs(wantD - r.fD) > 0.0005 then
+                    local ok = pcall(function() e.AttackScale = r.baseD * wantD end)
+                    r.fD = wantD
+                    diffLogs = diffLogs + 1
+                    if diffLogs <= 30 then
+                        log(string.format("difficulty: %s%s damage x%.2f (%d players): AttackScale %.3f -> %.3f %s", name(e), r.boss and " (boss)" or "",
+                            wantD, players, r.baseD, r.baseD * wantD, ok and "set" or "FAILED"))
+                    end
+                end
+            end
+        end
+    end
+    for a in pairs(diffRec) do if not seen[a] then diffRec[a] = nil end end
+end
+-- 2026-11-25 playthrough (owner, as the guest: "cant see weapon after cutscene ... i couldnt see his weapon"; switching weapons brought
+-- it back before). A cutscene hides the players' weapons on each PC and shows them again for the own character; the other player's copy
+-- stays without one. When a cutscene has been over for 2 s (no level sequence playing, not in Home Base, not in a memory, no group
+-- teleport hold), every other player's character gets the game's own weapon-visibility call again (the anim notify the game uses), and
+-- the equipment actors on it are logged before and after (only the active weapon is shown by the game; hidden spare ones stay hidden).
+-- Off with weapon_reshow=0.
+wsPlaying, wsEndAt, wsAt, wsDone, wsLogs = false, nil, -1000, true, 0
+function weaponShowTick()
+    if iniHas("weapon_reshow=0") then return end
+    local now = os.clock()
+    if now - wsAt < 0.5 then return end
+    wsAt = now
+    local playing = false
+    for _, sp in ipairs(FindAllOf("LevelSequencePlayer") or {}) do
+        if valid(sp) and try(function() return sp:IsPlaying() end) then playing = true; break end
+    end
+    if playing then wsPlaying, wsEndAt, wsDone = true, nil, false; return end
+    if wsPlaying then wsPlaying, wsEndAt = false, now end
+    if wsDone or not wsEndAt or now - wsEndAt < 2 then return end
+    if pendingTp or hbInBase() then return end
+    local gmf = io.open(WIN64 .. "\\plugins\\CoopNative.guestmem", "r")
+    local inMemory = gmf and ((gmf:read("*a") or ""):match("1") ~= nil) or false
+    if gmf then gmf:close() end
+    if inMemory or memHostOn then return end
+    wsDone = true
+    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local mine = try(function() return localPC().Pawn end)
+    local mineN = valid(mine) and name(mine) or ""
+    local equip = FindAllOf("EquipmentBase") or {}
+    for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
+        local n = valid(p) and name(p) or nil
+        if n and n ~= mineN and try(function() return helper:IsDeath(p) end) ~= true then
+            local function eqState()
+                local vis, hid = 0, 0
+                for _, e in ipairs(equip) do
+                    if valid(e) then
+                        local par = try(function() return e:GetAttachParentActor() end)
+                        if valid(par) and name(par) == n then
+                            if try(function() return e.bHidden end) == true then hid = hid + 1 else vis = vis + 1 end
+                        end
+                    end
+                end
+                return vis .. " shown/" .. hid .. " hidden"
+            end
+            local out = {}
+            pcall(function() helper:GetRestrictedActionInBaseInfo(p, out) end)
+            local info = out.OutInfo or out
+            local ft = try(function() return info.FieldType end)
+            local wv = try(function() return info.bWeaponVisibility end)
+            local before = eqState()
+            local ok = pcall(function() helper:OnAnimNotifyStateChangeVisibilityOfWeapon(p, true, 0.0) end)
+            wsLogs = wsLogs + 1
+            if wsLogs <= 40 then
+                log("weapon reshow: cutscene over -> " .. n .. " (mode " .. tostring(ft) .. ", weapon visibility " .. tostring(wv) .. "): equipment " .. before ..
+                    " -> weapon shown " .. tostring(ok) .. ", now " .. eqState())
             end
         end
     end
@@ -4368,7 +7507,7 @@ end)
 local function sceneRelay()
     if os.clock() - relayAt < 0.2 then return end
     relayAt = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local isHost = valid(gs) and try(function() return gs.Role end) == 3
     local work = RELAY_PATH .. ".work"
     if os.rename(RELAY_PATH, work) then
@@ -4413,11 +7552,29 @@ local function sceneRelay()
             local mf = io.open(WIN64 .. "\\plugins\\CoopNative.guestmem", "w")
             if mf then mf:write(text == "CoopMemoryStart" and "1" or "0"); mf:close() end
             log("scene relay: host says " .. text)
+            -- (11-26 20:56) after the memory our character was let go in the air when our screen came back for the final scene (the
+            -- host brings us only after it), fell and died: until we stand next to the host (3 minutes at most) the hold stays
+            if text == "CoopMemoryEnd" then memEndHoldUntil = os.clock() + 180; memEndRelayAt = os.clock() end
+            if text == "CoopMemoryStart" then pcall(guestWalkRelease) end
         elseif text == "CoopSkip" then
+            flowSkipAt = os.clock()
             local comp = FindFirstOf("SkipEventUIComponent")
-            if on and valid(comp) then local af = io.open(WIN64 .. "\\plugins\\CoopNative.allowskip", "w"); if af then af:write("1"); af:close() end end
-            local ok = on and valid(comp) and pcall(function() comp:RequestSkipEvent() end)
-            log("scene relay: host skipped -> " .. (on and ("skip " .. tostring(ok)) or "logged only (scene_relay off)"))
+            -- (11-29, the 11-28 08:28 round: the host's skip came 0.9 s late, after his cutscene had ended, and skipped his blood code
+            -- screen; he went straight into the Home Base cutscene) skip_only_in_cutscene=1: the host's skip counts only while a cutscene
+            -- has our camera and our blood code scene does not run, or within 3 s after the host's memory end (that is how ours ends)
+            local why = nil
+            if iniHas("skip_only_in_cutscene=1") then
+                local pc = localPC()
+                local vt = valid(pc) and try(function() return pc:GetViewTarget() end) or nil
+                local pw = valid(pc) and try(function() return pc.Pawn end) or nil
+                local camTaken = valid(vt) and (not valid(pw) or try(function() return vt:GetAddress() end) ~= try(function() return pw:GetAddress() end))
+                local memEnd = memEndRelayAt and os.clock() - memEndRelayAt < 3
+                if busySent == true and not memEnd then why = "our blood code scene runs"
+                elseif not camTaken and not memEnd then why = "no cutscene has our camera now" end
+            end
+            if on and valid(comp) and not why then local af = io.open(WIN64 .. "\\plugins\\CoopNative.allowskip", "w"); if af then af:write("1"); af:close() end end
+            local ok = on and valid(comp) and not why and pcall(function() comp:RequestSkipEvent() end)
+            log("scene relay: host skipped -> " .. (why and ("dropped here: " .. why) or on and ("skip " .. tostring(ok)) or "logged only (scene_relay off)"))
         else
             local cls, actorName, ev = text:match("^CoopEvent:([^|]*)|([^|]*)|(.+)$")
             local seen = ev and localEvents[ev] and os.clock() - localEvents[ev] < 20
@@ -4443,7 +7600,7 @@ local lastMyPawn, myPawnAt = nil, -1000
 local function writeMyPawn()
     if os.clock() - myPawnAt < 2 then return end
     myPawnAt = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end
     local pc = localPC()
     local p = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -4508,7 +7665,7 @@ visSent, visAt, visGuests = {}, -1000, 0
 function visMirrorHost()
     if os.clock() - visAt < 1 then return end   -- (owner: the NPCs/walls changed late; 3 s -> 1 s)
     visAt = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     local guests = {}
     for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
@@ -4674,7 +7831,7 @@ end
 function recTick()
     if not REC then return end
     if FLAVOR then pcall(flavorTick) end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local host = valid(gs) and try(function() return gs.Role end) == 3
     local now = os.clock()
     if not host then
@@ -4839,7 +7996,8 @@ function npcCensus(reason)
     for i = 1, math.min(#list, 40) do log("npc census:   " .. list[i]) end
 end
 function npcCensusTick()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    if not iniHas("npc_census=1") then return end   -- (11-29 stability pass) a diagnostic: off unless asked for
+    local gs = appGS()
     local sm = FindFirstOf("AppSessionManager")
     local multi = valid(sm) and valid(gs) and try(function() return sm:IsOnlineMultiplay(gs) end)
     if not multi then npcPawn = nil; return end
@@ -4863,6 +8021,9 @@ local memCtlPawn, memCtlAt, memCtlLog = nil, nil, -1000
 memWinAt, floatFixed, floatCheckAt, floatZ = nil, {}, -1000, nil
 function memoryFloatFix()
     if not memWinAt or os.clock() - memWinAt > 90 or os.clock() - floatCheckAt < 1 then return end
+    -- (11-28 22:38 intro round 3) not while our memory intro plays: it switched our lead character's movement back on (tick off ->
+    -- movement true) and the host's (hidden) one to walking, and the intro's character went up and down
+    if giIntro then return end
     floatCheckAt = os.clock()
     for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
         local qn = valid(q) and name(q)
@@ -5457,8 +8618,37 @@ function fsHostIn()
             elseif kind == 15 then
                 hostGuestMenuAt = data == 1 and os.clock() or nil
                 log("level-up: the guest's Mistle menu is " .. (data == 1 and "open (his character goes first on our protect list for the level-up relay)" or "closed"))
+            elseif kind == 23 then
+                if voteState then voteSendAll("CoopVoteEnd:0,another vote is running")
+                else pcall(rvStart, nil, true) end
             elseif kind == 21 or kind == 22 then
                 pcall(vestigeRelayHostIn, kind, data)
+            elseif kind == 28 then
+                local pty, pstory = data % 256, data >= 256
+                if not iniHas("partner_vote=1") then
+                    log("partner vote: off -> the guest's choice " .. partnerName(pty) .. " is applied without asking")
+                    pcall(pvApply, pty, pstory)
+                elseif voteState then voteSendAll("CoopVoteEnd:0,another vote is running")
+                else pcall(pvStart, pty, true, pstory) end
+            elseif kind == 30 then
+                vmCmd("otherbusy " .. tostring(data))
+            elseif kind == 32 then
+                grWhere = { at = os.clock(), code = data }
+                log("guest restore: the guest's PC answers where its character is: " .. tostring(data))
+            elseif kind == 33 then
+                local prev = arrGuest and arrGuest.s
+                local gst, gk = data % 4, data // 4
+                if prev == 3 and gst == 2 and os.clock() - arrGoAt < 3 then arrGuest.at = os.clock()   -- the go is on its way
+                else
+                    arrGuest = { s = gst, k = gk, at = os.clock(), readyAt = gst == 2 and os.clock() or nil }
+                    if prev ~= gst then log("arrival gate: the guest's PC is " .. arrStateText(gst) .. (gk == 2 and " (memory)" or "")) end
+                end
+            elseif kind == 31 then
+                grReadyAt = os.clock()
+                log("guest restore: the guest's PC reports its levels loaded")
+            elseif kind == 24 or kind == 25 or kind == 26 or kind == 27 or kind == 29 then
+                local okd, ed = pcall(hostDoorIn, kind, data)
+                if not okd then log("door/Mistle relay ERROR " .. tostring(ed):sub(1, 160)) end
             elseif kind == 19 then
                 local prev = rrGuest
                 rrGuest = { done = data // 2, busy = data % 2 == 1, at = os.clock() }
@@ -5796,7 +8986,7 @@ function flavorSyncTick()
     local now = os.clock()
     if now - fsAt < 0.2 then return end
     fsAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) then return end
     local host = try(function() return gs.Role end) == 3
     if host then fsHostIn() else fsGuestIn() end
@@ -5951,6 +9141,56 @@ local function guestRestRequest()
         local ok = type(max) == "number" and pcall(function() helper:SetHealth(mine, max) end)
         healCheck = { p = mine, at = os.clock() }
         log("guest rest: menu " .. tostring(opened) .. ", health " .. tostring(before) .. " -> " .. tostring(max) .. " " .. (ok and "set" or "FAILED"))
+        pcall(guestRestRefill, mine)
+    end
+end
+-- 2026-11-25 playthrough (owner: "the rest doesn't seem to restore everything like Ichor ... study up on what the rest function actually
+-- does for the player"; "after leveling up, you should be put back to full health"). A guest's rest skips the Mistle's own rest (it runs
+-- host-only parts), so the player part of a rest is done here with the game's own calls: health and Ichor to their maximum, the Regen
+-- charges back (ResetRegenerationUsageCount), status effects cleared (ClearAllCondition), items topped up from storage
+-- (ReplenishItemsFromStorage, the auto-replenish of a rest). While his Mistle menu is open, health and Ichor are kept at their maximum,
+-- so a level-up there (it raises the maximum) also ends at full health. Off with guest_rest_full=0.
+function guestRestRefill(mine)
+    if iniHas("guest_rest_full=0") then return end
+    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    if not valid(mine) or not valid(helper) then return end
+    local i0 = try(function() return helper:GetIchor(mine, false) end)
+    local imax = try(function() return helper:GetMaxIchor(mine) end)
+    local oki = type(imax) == "number" and imax > 0 and pcall(function() helper:SetIchor(mine, imax) end)
+    local r0 = try(function() return helper:GetRegenerationUsageCount(mine) end)
+    local okr = pcall(function() helper:ResetRegenerationUsageCount(mine) end)
+    local r1 = try(function() return helper:GetRegenerationUsageCount(mine) end)
+    local okc = pcall(function() helper:ClearAllCondition(mine) end)
+    local okp = false
+    local icls = StaticFindObject("/Script/Extensions.ItemComponent")
+    local ic = valid(icls) and try(function() return mine:GetComponentByClass(icls) end) or nil
+    if valid(ic) then okp = pcall(function() ic:ReplenishItemsFromStorage() end) end
+    log(string.format("guest rest: Ichor %s -> %s %s, Regen uses %s -> %s %s, status effects cleared %s, items from storage %s",
+        tostring(i0), tostring(imax), oki and "set" or "FAILED", tostring(r0), tostring(r1), okr and "reset" or "FAILED", tostring(okc),
+        valid(ic) and tostring(okp) or "no item component"))
+    grFullAt, grFullPawn = os.clock(), mine
+end
+grFullAt, grFullPawn, grFullLogs = -1000, nil, 0
+function guestRestKeepFull()
+    if not menuWatch or iniHas("guest_rest_full=0") then return end
+    local now = os.clock()
+    if now - grFullAt < 0.5 then return end
+    grFullAt = now
+    local mine = try(function() return localPC().Pawn end)
+    if not valid(mine) then return end
+    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local hp, hmax = try(function() return helper:GetHealth(mine) end), try(function() return helper:GetMaxHealth(mine) end)
+    local ic, imax = try(function() return helper:GetIchor(mine, false) end), try(function() return helper:GetMaxIchor(mine) end)
+    local did = {}
+    if type(hp) == "number" and type(hmax) == "number" and hp < hmax - 0.5 and pcall(function() helper:SetHealth(mine, hmax) end) then
+        did[#did + 1] = string.format("health %.0f -> %.0f", hp, hmax)
+    end
+    if type(ic) == "number" and type(imax) == "number" and ic < imax - 0.05 and pcall(function() helper:SetIchor(mine, imax) end) then
+        did[#did + 1] = string.format("Ichor %.1f -> %.1f", ic, imax)
+    end
+    if #did > 0 then
+        grFullLogs = grFullLogs + 1
+        if grFullLogs <= 30 then log("guest rest: menu open, kept full (a level-up raises the maximum): " .. table.concat(did, ", ")) end
     end
 end
 local function guestRestHealCheck()
@@ -6003,7 +9243,7 @@ local function resyncAfterMenu()
     pcall(fsToHost, 15, 0)
     -- 11-06 22:21: the host's game had crashed, he was back in his own world and this resync still ran: the game's join-time sender never returned (realloc fatal error).
     -- Only with a host: the game state has role 1 on a guest and 3 when he is alone.
-    local gsr = FindFirstOf("BP_AppGameState_C")
+    local gsr = appGS()
     if not valid(gsr) or tostring(try(function() return gsr.Role end)) ~= "1" then log("guest rest: no host any more, no resync"); return end
     local pc = localPC()
     local mine = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -6073,6 +9313,23 @@ local function bossesInFight()
     end
     return found, helper
 end
+-- (11-29, owner: "try and create a script that auto sets the boss to 1 hp (only for debugging purposes)") test switch auto_boss_hp1=1
+-- (host, test copies only): once a boss fight runs, each boss in it is set to 1 health once (the same as the "bosshp1" command)
+autoBossDone, autoBossAt = {}, 0
+function autoBossTick()
+    if not iniHas("auto_boss_hp1=1") or os.clock() - autoBossAt < 1 then return end
+    autoBossAt = os.clock()
+    if grRoleNow() ~= 3 then return end
+    local list, helper = bossesInFight()
+    for _, x in ipairs(list) do
+        local xa = try(function() return x:GetAddress() end)
+        if xa and not autoBossDone[xa] then
+            autoBossDone[xa] = true
+            local ok, e = pcall(function() helper:SetHealth(x, 1) end)
+            log("auto boss: " .. name(x) .. " -> 1 health " .. (ok and "ok" or ("ERROR " .. tostring(e):sub(1, 120))) .. " (test switch auto_boss_hp1)")
+        end
+    end
+end
 -- Guest in the post-boss cutscene (guest_outro=1, guest; session 10): the boss intro reaches the guest through the boss area's
 -- MulticastExecuteFlowDiagramWithCallback(PrePhase1Event); the post-boss cutscene (FinishEvent, type 3) never started on his side.
 -- When CoopNative reports the boss battle's finish (CoopNative.outro = the area's address), call the multicast with type 3 on that
@@ -6121,7 +9378,7 @@ local function guestOutro()
     local f = io.open(OUTRO_PATH, "r"); if not f then return end
     local t = f:read("*a") or ""; f:close(); os.remove(OUTRO_PATH)
     if not iniHas("guest_outro=1") then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end   -- guests only
     local want = tonumber(t:match("%x+") or "", 16)
     for _, a in ipairs(FindAllOf("BossAreaBase") or {}) do
@@ -6156,7 +9413,7 @@ end
 function bloodCodeSyncHost()
     if os.clock() - bcAt < 2 then return end
     bcAt = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     local pc = localPC()
     local mine = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -6247,7 +9504,7 @@ for _, spec in ipairs({
                 if chestStateLogs <= 60 then log("chest sync: " .. tostring(valid(ctx:get()) and name(ctx:get())) .. " Server_SetChestState(" .. tostring(v) .. ")") end
                 if v ~= 1 then return end
                 if iniHas("guest_chest=1") then
-                    local gsc = FindFirstOf("BP_AppGameState_C")
+                    local gsc = appGS()
                     if valid(gsc) and try(function() return gsc.Role end) ~= 3 then
                         local cn = valid(ctx:get()) and name(ctx:get()) or ""
                         local var, num = cn:match("^BP_ItemBox(%d*)_(%d+)$")
@@ -6370,7 +9627,7 @@ function chestSyncHost()
     pcall(chestWatchTick)
     if os.clock() - chestAt < 2 then return end
     chestAt = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then chestQueue = {}; return end
     if chestHooks > 0 then
         local q = chestQueue
@@ -6470,7 +9727,7 @@ function sceneMgrSend()
     log(string.format("scene flags: manager %X %s", ad, name(m)))
 end
 -- Co-op version on the title screen (owner 2026-11-03: to see that both PCs run the same kit). The game's version text on the
--- title gets "  /  co-op <kit>" appended (plugins\\CoopKitVersion.txt).
+-- title gets "  /  seamless co-op <kit>" appended (plugins\\CoopKitVersion.txt).
 -- v2 (2026-11-03, after title-screen crashes inside UE4SS): no search while menus are being built. Every 2 s only a cheap check
 -- whether the title menu component exists; once it has existed for 5 s, ONE pass over the text blocks; at most 3 passes per
 -- title visit, and nothing while a world (our player character) exists. The first pass logs the title's texts once.
@@ -6500,8 +9757,8 @@ function titleVersion()
             -- the real line is "Game client ver. 1.53.93354" (owner 2026-11-04); "Version: First Blood" was another text
             -- 19:15 test: no text block holds that line, so the version goes behind the copyright line the owner can see
             elseif #txt < 60 and (txt:lower():find("ver%.%s*%d") or txt:find("BANDAI NAMCO", 1, true)) then
-                local ok = pcall(function() tb:SetText(FText(txt .. "  /  co-op " .. ver)) end)
-                log("title version: '" .. txt .. "' -> co-op " .. ver .. " " .. tostring(ok) .. " visible=" .. tostring(vis) .. " " .. tostring(try(function() return tb:GetFullName() end)):sub(1, 160))
+                local ok = pcall(function() tb:SetText(FText(txt .. "  /  seamless co-op " .. ver)) end)
+                log("title version: '" .. txt .. "' -> seamless co-op " .. ver .. " " .. tostring(ok) .. " visible=" .. tostring(vis) .. " " .. tostring(try(function() return tb:GetFullName() end)):sub(1, 160))
                 if ok then titleDone = true end
             end
         end
@@ -6524,7 +9781,7 @@ end
 autoTpDone, autoTpSeen = false, nil
 function autoTeleportToMark()
     if autoTpDone or not iniHas("test_mark_autotp=1") then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     local pc = localPC()
     local mine = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -6662,7 +9919,7 @@ function fogGameWalls(list)
                     local on = try(function() return w.IsEnabled end) == true or (valid(mist) and try(function() return mist.bProcessEnable end) == true)
                         or (valid(iw) and (try(function() return iw:GetCollisionEnabled() end) or 0) ~= 0)
                     gwState = gwState or {}
-                    local gsg = FindFirstOf("BP_AppGameState_C")
+                    local gsg = appGS()
                     if valid(gsg) and try(function() return gsg.Role end) == 3 and (gwState[n] ~= on or (on and os.clock() - (gwSentAt or -1000) > 10)) then
                         gwState[n] = on
                         for _, cg in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
@@ -6748,7 +10005,7 @@ function radarGuestTick()
     if now - rgAt < 1 then return end
     rgAt = now
     if tpfOnAt ~= nil or (iniHas("wall_settle=1") and not streamSettled(now)) then return end   -- (no NPC changes while loading)
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end
     local pc = localPC()
     local me = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -6881,7 +10138,7 @@ function fogOpenTick()
     pcall(fogFadeTick)
     if (gwWant and iniHas("gwall_mirror=1")) or iniHas("gwall_guard=1") then
         gwWant = gwWant or {}
-        local gsm = FindFirstOf("BP_AppGameState_C")
+        local gsm = appGS()
         if valid(gsm) and try(function() return gsm.Role end) ~= 3 then
             local shown = iniHas("gwall_guard=1") and alShownFields() or nil
             gwGuard = gwGuard or {}
@@ -7195,7 +10452,7 @@ pcall(function() RegisterHook("/Script/Engine.PlayerController:ClientTravelInter
 -- true during and 20 s after a world change: cached object addresses (volumes, levels, components) belong to the old world
 function coopWorldQuiet()
     local now = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local a = valid(gs) and try(function() return gs:GetAddress() end) or nil
     if a ~= coopGs then coopGs = a; coopTravelAt = math.max(coopTravelAt, now) end
     return a == nil or now - coopTravelAt < 20
@@ -7275,7 +10532,7 @@ function fogStreamTick()
     local pc = localPC()
     local mine = valid(pc) and try(function() return pc.Pawn end) or nil
     if not valid(mine) or not name(mine):find("BP_Player", 1, true) then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local host = valid(gs) and try(function() return gs.Role end) == 3
     if not host and iniHas("airlock=1") and now - alCurAt >= 2 then
         alCurAt = now
@@ -7410,6 +10667,16 @@ end
 lsLines = 0
 pcall(function()
     RegisterHook("/Script/Engine.PlayerController:ClientUpdateLevelStreamingStatus", function(ctx, pkg, load, vis, block)
+        -- (11-27 22:34) the host's game tells ours to load Home Base levels: before its characters are created, CoopNative's Home Base
+        -- NPC solo setup window opens (the story's trip there never opened it; 21 of them stayed in setup and our character never started)
+        if os.clock() - (hbNpcSent or -1000) > 60 and try(function() return load:get() end) == true then
+            local pn0 = try(function() return pkg:get():ToString() end) or ""
+            if pn0:find("Base01_Hideout", 1, true) then
+                hbNpcSent = os.clock()
+                vmCmd("hbnpc")
+                log("hb: the host's game loads Home Base here (" .. pn0 .. ") -> its NPCs take the solo setup")
+            end
+        end
         if not lsNear or lsLines >= 300 then return end
         lsLines = lsLines + 1
         local pn = try(function() return pkg:get():ToString() end) or "?"
@@ -7731,7 +10998,7 @@ end
 local function probeCommands()
     local world = inWorldNow()
     do
-        local gsk = FindFirstOf("BP_AppGameState_C")
+        local gsk = appGS()
         if valid(gsk) and try(function() return gsk.Role end) == 3 then
             local guests = {}
             for _, ck in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
@@ -7816,16 +11083,19 @@ local function probeCommands()
     if world then pcall(memoryFollow) end
     if world then pcall(memoryBaseLog) end
     if world then pcall(veilWatch) end
+    if world then pcall(weaponShowTick) end
     local okr, er = pcall(sceneRelay)
     if not okr and not relayErr then relayErr = true; log("scene relay ERROR " .. tostring(er):sub(1, 160)) end
     guestLevelWatch()
     guestRestRequest()
+    pcall(guestRestKeepFull)
     resyncAfterMenu()
     guestLevelUpRelay()
     if os.clock() <= disableUntil then disableGuestMenuEntries() elseif not disabledLogged and disableUntil > 0 then disabledLogged = true end
     guestRestHealCheck()
     probeQueue = probeQueue or {}
-    local fq = io.open(PROBE_CMD, "r")
+    -- (prototype 2026-11-25) the command file is a test channel: only with test_commands=1
+    local fq = iniHas("test_commands=1") and io.open(PROBE_CMD, "r") or nil
     if fq then
         local text = fq:read("*a") or ""
         fq:close(); os.remove(PROBE_CMD)
@@ -7858,7 +11128,7 @@ local function probeCommands()
         -- Memory with a guest (session 10): the museum spawns the host's memory character but never starts it (its tick is not
         -- registered, no BeginPlay), so its appear never ends and the memory's loading fade stays. Give the host a fresh character
         -- at the same spot with RequestPlayerSpawn (the path the group respawn uses; its characters tick and appear normally).
-        local gs = FindFirstOf("BP_AppGameState_C")
+        local gs = appGS()
         if not valid(gs) or try(function() return gs.Role end) ~= 3 then log("memrespawn: host only"); return end
         local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
         local pc = localPC()
@@ -7910,6 +11180,7 @@ local function probeCommands()
             recEvent("force")
         end
     elseif c == "tp" then
+        phaseArm = os.clock()
         -- 2026-11-03 (owner): the test start position near the boss, test_mark=X,Y,Z in CoopNative.ini (host test copy)
         local okt, et = pcall(teleportToMark, "command")
         if not okt then log("tp ERROR " .. tostring(et):sub(1, 160)) end
@@ -7965,9 +11236,59 @@ local function probeCommands()
                 end
             end
         end
+    elseif c:find("^flow ") then
+        -- (11-29 15:45 study) start a story scene on THIS PC with the game's own call
+        local path = c:match("^flow%s+(%S+)")
+        local cls = path and path:match("%.([^%.]+)$")
+        local clsObj = path and StaticFindObject(path)
+        if path and not valid(clsObj) then local pkg = path:match("^(.-)%.[^%.]+$"); if pkg then pcall(function() LoadAsset(pkg) end) end; clsObj = StaticFindObject(path) end
+        local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+        local pc = localPC()
+        if cls then flowOursAt[cls] = os.clock() end
+        local ok, r = false, nil
+        if valid(clsObj) and valid(sm) and valid(pc) then ok, r = pcall(function() return sm:ExecuteFlowDiagram(pc, clsObj) end) end
+        log("flow (command): " .. tostring(cls) .. " -> " .. (valid(clsObj) and (ok and tostring(r) or ("ERROR " .. tostring(r):sub(1, 100))) or "class not found"))
+    elseif c:find("^scenready ") then
+        local own = c:match("^scenready%s+(%d)")
+        local ctx = try(function() return localPC().Pawn:GetAddress() end)
+        local f = ctx and own and io.open(WIN64 .. "\\plugins\\CoopNative.cmd", "a")
+        if f then f:write(string.format("scenready %X %s\n", ctx, own)); f:close() end
+        log("scenready (command): " .. tostring(own) .. " -> " .. tostring(f ~= nil))
+    elseif c == "scenstate" then
+        local st, kd = arrRead()
+        local pc = localPC()
+        local vt = valid(pc) and try(function() return name(pc:GetViewTarget()) end) or "?"
+        local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+        local pw = valid(pc) and try(function() return pc.Pawn end) or nil
+        log(string.format("scenstate: arrival %s kind %s | view %s | pawn %s | scenario playing %s | move input ignored %s", tostring(st), tostring(kd), tostring(vt),
+            valid(pw) and name(pw) or "none", tostring(valid(pw) and try(function() return sm:IsScenarioPlaying(pw) end)),
+            tostring(valid(pc) and try(function() return pc:IsMoveInputIgnored() end))))
+    elseif c == "bringspawn" then
+        phaseArm = os.clock()
+        -- (11-27 test aid) bring each guest next to us with the game's own move (RequestPlayerSpawn, no appear effect): a host-side
+        -- teleport ("bringto") does not reach his client (it kept its own position, the two fought: "invisible/visible twitching")
+        local gsb = appGS()
+        local our = try(function() return localPC().Pawn end)
+        local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+        if not valid(gsb) or try(function() return gsb.Role end) ~= 3 or not valid(our) then log("bringspawn: host with a character only")
+        else
+            local loc, yaw = our:K2_GetActorLocation(), try(function() return our:K2_GetActorRotation().Yaw end) or 0
+            local k = 0
+            for _, cb in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+                if valid(cb) and not try(function() return cb:IsLocalController() end) then
+                    k = k + 1
+                    local yr = math.rad(yaw)
+                    local at = { X = loc.X - math.sin(yr) * 120 * k, Y = loc.Y + math.cos(yr) * 120 * k, Z = loc.Z + 5 }
+                    local r = { Pitch = 0, Yaw = yaw, Roll = 0 }
+                    local ok, e = pcall(function() helper:RequestPlayerSpawn(our, cb, at, r, r, false, true) end)
+                    log(string.format("bringspawn: %s -> %.0f %.0f %.0f %s", name(cb), at.X, at.Y, at.Z, ok and "called" or ("ERROR " .. tostring(e):sub(1, 100))))
+                end
+            end
+            if k == 0 then log("bringspawn: no guest") end
+        end
     elseif c:sub(1, 8) == "bringto " then
         local x, y, z = c:match("^bringto%s+(%-?[%d.]+)[,%s]+(%-?[%d.]+)[,%s]+(%-?[%d.]+)")
-        local gsb = FindFirstOf("BP_AppGameState_C")
+        local gsb = appGS()
         if not x then log("bringto: give X Y Z")
         elseif not valid(gsb) or try(function() return gsb.Role end) ~= 3 then log("bringto: host only")
         else
@@ -7985,7 +11306,7 @@ local function probeCommands()
             if k == 0 then log("bringto: no guest character") end
         end
     elseif c == "bring" then
-        local gs = FindFirstOf("BP_AppGameState_C")
+        local gs = appGS()
         if not valid(gs) or try(function() return gs.Role end) ~= 3 then log("bring: host only"); return end
         local pcb = localPC()
         local me = valid(pcb) and try(function() return pcb.Pawn end) or nil
@@ -8030,7 +11351,7 @@ local function probeCommands()
         if fl then fl:write(string.format("tpfade %X 1 64\n", al)); fl:close(); loadTest = { a = al, at = os.clock() } end
         log("loadtest: loading screen " .. (fl and "asked for, lifted in 6 s" or "FAILED (no character)"))
     elseif c == "bosshp1" then
-        local gs = FindFirstOf("BP_AppGameState_C")
+        local gs = appGS()
         if not valid(gs) or try(function() return gs.Role end) ~= 3 then log("bosshp1: host only"); return end
         local list, helper = bossesInFight()
         if #list == 0 then log("bosshp1: no boss fight running") end
@@ -8166,7 +11487,7 @@ pcall(function()
     RegisterHook("/Script/Engine.PlayerController:ClientTravelInternal", function() wgTravelAt = os.clock() end)
 end)
 local function worldSettled()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local ok, a = pcall(function() return gs:IsValid() and gs:GetAddress() end)
     a = ok and a or nil
     if a ~= wgGs then
@@ -8188,14 +11509,57 @@ local function coopEngineReady()
     if f then f:close(); coopReady = true elseif os.time() - coopReadyStart > 120 then coopReady = true end
     return coopReady
 end
-LoopAsync(200, function()
-    if not coopEngineReady() then return false end
-    ExecuteInGameThread(function()
+-- (11-29 20:55) UE4SS v3.0.1-1181 runs a LoopAsync callback on its own thread WITHOUT its Lua lock (LuaMod::process_delayed_actions:
+-- the lock only guards the queue, then async_lua()->call_function), in a lua_newthread of the same Lua state the game-thread hooks use
+-- (lua_unreal_script_function_hook_pre takes no lock either): two OS threads in one Lua state, same heap and GC. Guest crashes with the
+-- matching UE4SS.pdb: 20:06 +0xC77370 getgeneric <- luaH_next <- luaL_traceback on a table node holding our string "grDone"; 20:41
+-- +0xC692ED lua_getiuservalue <- FString:ToString in our ClientMessage hook; the 11-07 piano crash came with a 50 ms LoopAsync too.
+-- lua_game_thread_loop=1 (CoopNative.ini): the loop runs on the game thread only (LoopInGameThreadWithDelay, re-armed by UE4SS);
+-- no Lua runs on the async thread at all. Without it: the old LoopAsync + ExecuteInGameThread.
+function coopLoopGT(ms, body)
+    local f = io.open(WIN64 .. "\\plugins\\CoopNative.ini", "r")
+    local s = f and f:read("*a") or ""
+    if f then f:close() end
+    if s:find("lua_game_thread_loop=1", 1, true) and LoopInGameThreadWithDelay then
+        local errs = 0
+        LoopInGameThreadWithDelay(ms, function()
+            if not coopEngineReady() then return end
+            local ok, e = pcall(body)
+            if not ok then errs = errs + 1; if errs <= 5 then print("[coop loop] error: " .. tostring(e):sub(1, 200) .. "\n") end end
+        end)
+        print("[coop loop] " .. ms .. " ms loop on the game thread (lua_game_thread_loop=1)\n")
+        return true
+    end
+    LoopAsync(ms, function()
+        if not coopEngineReady() then return false end
+        ExecuteInGameThread(body)
+        return false
+    end)
+    return false
+end
+coopLoopGT(200, function()
+        -- (11-29 stability pass) our world still loading = only what must run now (see the skipped ticks below)
+        coopLoading = not (try(worldSettled) or false)
+        if coopLoading ~= coopLoadingLogged then
+            coopLoadingLogged = coopLoading
+            pcall(function() log(coopLoading and "stability: our world is loading -> doors, chests, items, maps, censuses and names wait" or "stability: our world has settled -> everything runs again") end)
+        end
         pcall(autoContinueTick)
-        pcall(tableGuardSend)
-        pcall(chestBtnTick)
+        if not coopLoading then pcall(tableGuardSend) end
+        if not coopLoading then pcall(chestBtnTick) end
+        do
+            local okt, et = true, nil
+            if not coopLoading then okt, et = pcall(trigGuestTick) end
+            if not okt and not trigErr then trigErr = true; log("door/Mistle list ERROR " .. tostring(et):sub(1, 160)) end
+        end
+        if not coopLoading then pcall(hostDoorTick) end
+        if not coopLoading then pcall(hostVestigeTick) end
+        pcall(hostGuestMeshTick)   -- (11-29) not paused while loading: it keeps the guest's animation ticking here (phasing)
+        if not coopLoading then pcall(trigCensusTick) end
         local line = worldSettled() and (try(stateLine) or "state error") or last
-        if line ~= last then log("STATE " .. line); last = line end
+        -- (11-29 10:38 guest: after a UE4SS "Ref was not function" error even this log failed every tick and took the rest of the loop
+        -- with it: no restore report, no Home Base mode, no seats) a failing line no longer stops the loop
+        if line ~= last then pcall(function() log("STATE " .. tostring(line)) end); last = line end
         local w = try(spectateWindow) or false
         writeWindow(w)
         pcall(spectateCam, w)
@@ -8205,27 +11569,42 @@ LoopAsync(200, function()
         pcall(levelResetProbe)
         pcall(restCensusTick)
         pcall(restReloadTick)
-        pcall(mapCensusTick)
-        pcall(mapMirrorHostTick)
-        pcall(mapMirrorGuestTick)
-        pcall(itemMirrorHostTick)
-        pcall(itemGateHostTick)
-        pcall(itemMirrorGuestTick)
-        pcall(itemOwnTick)
-        pcall(mapOwnTick)
+        if not coopLoading then pcall(mapCensusTick) end
+        if not coopLoading then pcall(mapMirrorHostTick) end
+        if not coopLoading then pcall(mapMirrorGuestTick) end
+        if not coopLoading then pcall(itemMirrorHostTick) end
+        if not coopLoading then pcall(itemGateHostTick) end
+        if not coopLoading then pcall(itemMirrorGuestTick) end
+        if not coopLoading then pcall(itemOwnTick) end
+        if not coopLoading then pcall(mapOwnTick) end
         pcall(vestigeRelayGuestTick)
         pcall(vmemTick)
-        pcall(enemyStateTick)
+        pcall(restUiTick)
+        pcall(rvTick)
+        pcall(partnerTick)
+        pcall(memIntroGuestTick)
+        pcall(busyTick)
+        pcall(myDeathTick)
+        if not coopLoading then pcall(storyTimelineTick) end
+        if not coopLoading then pcall(hudTraceTick) end
+        pcall(flowShareTick)
+        if floatRecAt then pcall(floatRecTick) end
+        if not coopLoading then pcall(flowHostLineTick) end
+        if next(introBaseCheck) then pcall(introBaseCheckTick) end
+        if not coopLoading then pcall(namesTick) end
+        if not coopLoading then pcall(enemyStateTick) end
+        if not coopLoading then pcall(difficultyTick) end
         local ok, e = pcall(groupRest, rested)
         if not ok and not groupRestErr then groupRestErr = true; log("group rest ERROR " .. tostring(e):sub(1, 160)) end
-        local okc, ec = pcall(combatProbe)
+        local okc, ec = true, nil
+        if not coopLoading then okc, ec = pcall(combatProbe) end
         if not okc and not combatErr then combatErr = true; log("combat probe ERROR " .. tostring(ec):sub(1, 160)) end
-        pcall(sendMenuClass)
-        pcall(sendRestoreClass)
-        pcall(sendVestMenus)
+        if not coopLoading then pcall(sendMenuClass) end
+        if not coopLoading then pcall(sendRestoreClass) end
+        if not coopLoading then pcall(sendVestMenus) end
         local okc2, ec2 = pcall(probeCommands)
         if not okc2 then log("probe command ERROR " .. tostring(ec2):sub(1, 160)) end
-        whoTick = whoTick + 1; if whoTick % 50 == 1 then pcall(whoIsWho) end
+        whoTick = whoTick + 1; if whoTick % 50 == 1 and not coopLoading then pcall(whoIsWho) end
         local okr, er = pcall(groupRespawn, rested)
         local okk, ek = pcall(keepDying, rested)
         pcall(sendTpInfo)
@@ -8233,19 +11612,12 @@ LoopAsync(200, function()
         if not okt and not teleportErr then teleportErr = true; log("group teleport ERROR " .. tostring(et):sub(1, 160)) end
         if not okk and not keepErr then keepErr = true; log("keep dying ERROR " .. tostring(ek):sub(1, 160)) end
         if not okr and not respawnErr then respawnErr = true; log("group respawn ERROR " .. tostring(er):sub(1, 160)) end
-    end)
-    return false
 end)
 
 -- key presses at the piano are short: 50 ms, only while sitting there
 -- (off by default: the only crash at the piano, UE4SS.dll +0x2AE933 on standing up, 17:38, came with this poll; two stand-ups without it were fine)
 if FLAVOR then
-    LoopAsync(50, function()
-        if not coopEngineReady() then return false end
-        if not flavorPianoOn then return false end
-        ExecuteInGameThread(function() pcall(flavorPianoPoll) end)
-        return false
-    end)
+    coopLoopGT(50, function() if flavorPianoOn then pcall(flavorPianoPoll) end end)
 end
 
 -- (piano presses go out from probeCommands, on the game thread; a 50 ms LoopAsync for them crashed the guest on 11-07 21:23)
