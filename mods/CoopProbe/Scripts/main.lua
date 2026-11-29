@@ -4740,6 +4740,7 @@ function memIntroTick()
                 valid(anim) and name(anim) or "none", tostring(try(function() return q.Mesh.AnimationMode end)),
                 tostring(try(function() return q.Mesh.bOnlyAllowAutonomousTickPose end)), tostring(try(function() return q.Mesh.bPauseAnims end)),
                 tostring(try(function() return q.Mesh.bNoSkeletonUpdate end))))
+            miLog(name(q) .. " bones", introBones(q))
         end
     end
     for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do
@@ -4797,6 +4798,7 @@ function introHostTick()
                 local me = try(function() return localPC().Pawn end)
                 log("memory intro: our character " .. (valid(me) and name(me) or "?") .. " is " .. introGender(me) .. " (" ..
                     tostring(try(function() return name(me.Mesh:GetAnimInstance()) end)) .. ")")
+                if valid(me) then pcall(introMeshes, "our", me) end
                 log(string.format("memory intro: ours %s plays (at %.2f s of %.1f) -> his PC plays it too", n, pos, try(function() return sp:GetLength() end) or -1))
             end
         end
@@ -4836,6 +4838,38 @@ function introLogSlots(who, slots)
         log(string.format("memory intro: %s slot %d %s (%s)%s id %d,%d,%d,%d tracks: %s", who, i, o.name, o.cls, o.top and "" or " (part)", o.A, o.B, o.C, o.D, o.tracks):sub(1, 420))
     end
     if #slots == 0 then log("memory intro: " .. who .. " no slots readable") end
+end
+-- (11-29 09:07 round 8: every readable value of his lead mesh matched the host's in its intro, still no motion) study: the mesh
+-- parts of a character (visible, which part they follow) and two of its bones' places, sampled by the recorder
+function introMeshes(who, q)
+    local cls = StaticFindObject("/Script/Engine.SkeletalMeshComponent")
+    local list = valid(cls) and try(function() return q:K2_GetComponentsByClass(cls) end) or nil
+    local parts = {}
+    if list then
+        pcall(function() list:ForEach(function(_, e)
+            local c = e:get()
+            if valid(c) then
+                local mp = try(function() return c.MasterPoseComponent:Get() end)
+                parts[#parts + 1] = string.format("%s%s%s", name(c), try(function() return c:IsVisible() end) and "" or " (hidden)",
+                    valid(mp) and (" -> " .. name(mp)) or "")
+            end
+        end) end)
+    end
+    log("memory intro: " .. who .. " " .. name(q) .. " mesh parts: " .. table.concat(parts, ", "):sub(1, 600))
+end
+function introBones(q)
+    local m = try(function() return q.Mesh end)
+    if not valid(m) then return "no mesh" end
+    local n = try(function() return m:GetNumBones() end) or 0
+    if n < 2 then return "bones " .. tostring(n) end
+    local out = {}
+    for _, i in ipairs({ math.floor(n / 2), n - 1 }) do
+        local bn = try(function() return m:GetBoneName(i) end)
+        local l = bn and try(function() return m:GetSocketLocation(bn) end)
+        out[#out + 1] = l and string.format("%s %.0f,%.0f,%.0f", try(function() return bn:ToString() end) or tostring(i), math.floor(l.X / 5 + 0.5) * 5,
+            math.floor(l.Y / 5 + 0.5) * 5, math.floor(l.Z / 5 + 0.5) * 5) or ("bone " .. i .. " ?")
+    end
+    return table.concat(out, " | ")
 end
 function introGender(q)
     local an = valid(q) and try(function() return name(q.Mesh:GetAnimInstance()) end) or ""
@@ -4924,6 +4958,10 @@ function introGuestTick()
                 if g.ticked <= 5 then log("memory intro: our lead character's mesh tick was off -> on") end
             end
         end
+        if g.partsAt and os.clock() - g.partsAt > 1.5 and valid(g.boundObj) then
+            g.partsAt = nil
+            pcall(introMeshes, "our lead", g.boundObj)
+        end
         -- (11-29 09:01 round 7: mesh ticking, on the intro's AnimSequencerInstance, still no motion) our character is an autonomous proxy:
         -- its mesh's pose is ticked only by the character movement's moves (bOnlyAllowAutonomousTickPose), and the movement is off during
         -- the intro, so the pose never advanced; on the host and in the solo round the character is the authority and its mesh ticks the
@@ -4954,8 +4992,11 @@ function introGuestTick()
         if g.rebindAt then
             if os.clock() - g.rebindAt >= 0.15 then
                 g.rebindAt = nil
+                pcall(function() g.sp:Pause() end)
                 local okr = pcall(function() g.a:SetBinding(g.bind, { g.boundObj }, false) end)
-                log("memory intro: our lead character is bound again (" .. tostring(okr) .. ")")
+                pcall(function() g.sp:Play() end)
+                log("memory intro: our lead character is bound again (" .. tostring(okr) .. ", paused and played on)")
+                g.partsAt = os.clock()
             end
             return
         end
@@ -4998,8 +5039,12 @@ function introGuestTick()
                 pcall(function() me:SetActorTickEnabled(true) end)
                 pcall(function() me.Mesh:SetComponentTickEnabled(true) end)
                 g.boundObj = me
+                -- (round 8) in the solo round the level script binds before Play: pause, bind, play on
+                pcall(function() g.sp:Pause() end)
                 local okb, eb = pcall(function() g.a:SetBinding(g.bind, { me }, false) end)
+                pcall(function() g.sp:Play() end)
                 g.boundTo, g.boundAt = ma, os.clock()
+                g.partsAt = os.clock()
                 log(string.format("memory intro: our %s takes the lead role in our intro (SetBinding %s, %.1f s in)", name(me),
                     okb and "ok" or ("ERROR " .. tostring(eb):sub(1, 100)), try(function() return g.sp:GetPlaybackPosition() end) or -1))
             end
