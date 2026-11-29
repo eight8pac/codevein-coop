@@ -6923,13 +6923,26 @@ local function sceneRelay()
             log("scene relay: host says " .. text)
             -- (11-26 20:56) after the memory our character was let go in the air when our screen came back for the final scene (the
             -- host brings us only after it), fell and died: until we stand next to the host (3 minutes at most) the hold stays
-            if text == "CoopMemoryEnd" then memEndHoldUntil = os.clock() + 180 end
+            if text == "CoopMemoryEnd" then memEndHoldUntil = os.clock() + 180; memEndRelayAt = os.clock() end
             if text == "CoopMemoryStart" then pcall(guestWalkRelease) end
         elseif text == "CoopSkip" then
             local comp = FindFirstOf("SkipEventUIComponent")
-            if on and valid(comp) then local af = io.open(WIN64 .. "\\plugins\\CoopNative.allowskip", "w"); if af then af:write("1"); af:close() end end
-            local ok = on and valid(comp) and pcall(function() comp:RequestSkipEvent() end)
-            log("scene relay: host skipped -> " .. (on and ("skip " .. tostring(ok)) or "logged only (scene_relay off)"))
+            -- (11-29, the 11-28 08:28 round: the host's skip came 0.9 s late, after his cutscene had ended, and skipped his blood code
+            -- screen; he went straight into the Home Base cutscene) skip_only_in_cutscene=1: the host's skip counts only while a cutscene
+            -- has our camera and our blood code scene does not run, or within 3 s after the host's memory end (that is how ours ends)
+            local why = nil
+            if iniHas("skip_only_in_cutscene=1") then
+                local pc = localPC()
+                local vt = valid(pc) and try(function() return pc:GetViewTarget() end) or nil
+                local pw = valid(pc) and try(function() return pc.Pawn end) or nil
+                local camTaken = valid(vt) and (not valid(pw) or try(function() return vt:GetAddress() end) ~= try(function() return pw:GetAddress() end))
+                local memEnd = memEndRelayAt and os.clock() - memEndRelayAt < 3
+                if busySent == true and not memEnd then why = "our blood code scene runs"
+                elseif not camTaken and not memEnd then why = "no cutscene has our camera now" end
+            end
+            if on and valid(comp) and not why then local af = io.open(WIN64 .. "\\plugins\\CoopNative.allowskip", "w"); if af then af:write("1"); af:close() end end
+            local ok = on and valid(comp) and not why and pcall(function() comp:RequestSkipEvent() end)
+            log("scene relay: host skipped -> " .. (why and ("dropped here: " .. why) or on and ("skip " .. tostring(ok)) or "logged only (scene_relay off)"))
         else
             local cls, actorName, ev = text:match("^CoopEvent:([^|]*)|([^|]*)|(.+)$")
             local seen = ev and localEvents[ev] and os.clock() - localEvents[ev] < 20
