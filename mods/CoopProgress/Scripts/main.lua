@@ -6,7 +6,7 @@
 --   guest_progress=1  move the guest's main story position up to the boss's defeat symbol, never down; also up to the
 --                     host's position when the host publishes it
 --   host_publish=1    (host) send the host's story position to the guests through the game's co-op symbol sync
--- Both copy every .sav under %LOCALAPPDATA%\CodeVein\Saved\SaveGames to backups\<time>\ before their first write of a
+-- Both copy every .sav in the game's Saved\SaveGames folder to backups\<time>\ before their first write of a
 -- game run, and write nothing if that copy fails. solo_as_guest=1 runs the guest side in solo play, for tests only.
 -- Output: the UE4SS log, plus one line per event in journal.txt next to config.txt.
 -- config.txt (read at load): enabled=1 journal=1 guest_rewards=0 guest_progress=0 host_publish=0 solo_as_guest=0
@@ -203,11 +203,29 @@ local function nativeBackup()
     journal("BACKUP", n .. " save files -> " .. dest .. " (CoopNative, at game start)")
     return true
 end
+-- (11-29) the fallback asks the game for its Saved folder (KismetSystemLibrary:GetProjectSavedDirectory) instead of building the
+-- path itself; a relative answer is taken from the game's Win64 folder. No .sav there = no backup = nothing written, as before.
+local function gameSaveGamesDir()
+    local k = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+    if not valid(k) then return nil end
+    local r = try(function() return k:GetProjectSavedDirectory() end)
+    local d = type(r) == "string" and r or (r and try(function() return r:ToString() end)) or nil
+    if not d or d == "" then return nil end
+    d = d:gsub("/", "\\")
+    if not d:match("^%a:\\") and not d:match("^\\\\") then
+        local w64 = MOD_DIR:match("^(.*)[/\\]ue4ss[/\\]Mods[/\\]")
+        if not w64 then return nil end
+        d = w64 .. "\\" .. d
+    end
+    if d:sub(-1) ~= "\\" then d = d .. "\\" end
+    return d .. "SaveGames"
+end
 local function ensureBackup()
     if backupDone ~= nil then return backupDone end
     if nativeBackup() then backupDone = true; return true end
     backupDone = false
-    local root = (os.getenv("LOCALAPPDATA") or "") .. "\\CodeVein\\Saved\\SaveGames"
+    local root = gameSaveGamesDir()
+    if not root then journal("BACKUP", "FAILED, nothing will be written: the game did not name its Saved folder"); return false end
     local dest = MOD_DIR .. "\\backups\\" .. os.date("%Y%m%d-%H%M%S")
     local ok, err = pcall(function()
         local list = assert(io.popen('dir /b /s "' .. root .. '\\*.sav"'))
