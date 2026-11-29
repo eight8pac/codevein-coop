@@ -5532,6 +5532,114 @@ function hudTraceTick()
     local line = table.concat(parts, " || ")
     if line ~= hudLast then hudLast = line; log("hud: " .. (line ~= "" and line or "no multiplayer indicator")) end
 end
+-- (11-29 14:50, owner agreed on the stopgap "cutscenes shared, conversations personal"; long-term goal: each player's own Home Base story)
+-- A story scene started by a conversation runs only on the PC that started it (hb6: the host's Louis press -> ExecuteFlowDiagram(e02175)
+-- 14:12:30.552, never on the guest; his own open conversation then left him without control). story_scene_share=1:
+-- host: every story scene its game starts (CoopNative.flowexec from ScenarioManager:ExecuteFlowDiagram, class BP_ScenarioFlowDiagram_e<n>)
+--       goes to the guests as "CoopFlow:<package>.<class>".
+-- guest: waits 1.2 s; if his game started the same scene itself (the level's scenes start on both PCs within ~0.1 s), one is running, he
+--       is loading or the message is older than 8 s -> nothing. Otherwise his open conversation or menu is closed the way the game does it
+--       before a scene (ScenarioManager:ForceQuitScenario, then ClearAllTemporaryInputMask) and his game starts the same scene with the
+--       game's own call (ScenarioManager:ExecuteFlowDiagram); the cutscene sync takes it from there.
+-- Conversations stay personal; when the host's story moves on outside a scene, the guest's indicator line says so ("The host continued
+-- the story"), at most once a minute.
+flowQueue, flowOwn, flowLastAt, flowAt = {}, {}, -1000, 0
+flowPosLast, flowPosAt, flowLineAt = nil, 0, -1000
+function flowReadOwn()
+    local fp = WIN64 .. "\\plugins\\CoopNative.flowexec"
+    local f = io.open(fp, "r")
+    if not f then return {} end
+    local txt = f:read("*a") or ""
+    f:close(); os.remove(fp)
+    local out = {}
+    for line in txt:gmatch("[^\r\n]+") do
+        local r, path = line:match("^%d+ (%d+) (.+)$")
+        if path then out[#out + 1] = { ok = r == "1", path = path, cls = path:match("%.([^%.]+)$") or path } end
+    end
+    return out
+end
+function flowShareTick()
+    if not iniHas("story_scene_share=1") then return end
+    local now = os.clock()
+    if now - flowAt < 0.2 then return end
+    flowAt = now
+    local own = flowReadOwn()
+    local host = grRoleNow() == 3
+    for _, e in ipairs(own) do
+        flowOwn[e.cls], flowLastAt = now, now
+        if host and e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") then
+            pcall(fsToGuests, "CoopFlow:" .. e.path)
+            log("story scene: our game started " .. e.cls .. " -> shared with the guests")
+        elseif not host then
+            log("story scene: our game started " .. e.cls .. " itself (" .. (e.ok and "ok" or "refused") .. ")")
+        end
+    end
+    if host then return end
+    -- the guest: the host's scenes
+    local keep = {}
+    for _, q in ipairs(flowQueue) do
+        local cls = q.path:match("%.([^%.]+)$") or q.path
+        local age = now - q.at
+        if flowOwn[cls] and math.abs(flowOwn[cls] - q.at) < 4 then
+            log("story scene: " .. cls .. " -> our game started it itself, nothing to do")
+        elseif age < 1.2 then
+            keep[#keep + 1] = q
+        elseif age > 8 then
+            log(string.format("story scene: %s from the host is %.1f s old -> dropped", cls, age))
+        elseif coopLoading then
+            log("story scene: " .. cls .. " from the host while we load -> left to our level")
+        elseif flowRunning(cls) then
+            log("story scene: " .. cls .. " is already running here -> nothing to do")
+        else
+            pcall(flowGuestStart, q.path, cls)
+        end
+    end
+    flowQueue = keep
+end
+function flowRunning(cls)
+    for _, o in ipairs(FindAllOf(cls) or {}) do
+        if valid(o) and not name(o):find("Default__", 1, true) then return true end
+    end
+    return false
+end
+function flowGuestStart(path, cls)
+    local pc = localPC()
+    local pawn = valid(pc) and try(function() return pc.Pawn end) or nil
+    local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+    if not (valid(pc) and valid(sm)) then log("story scene: " .. cls .. " -> no controller or scenario manager here") return end
+    local playing = valid(pawn) and try(function() return sm:IsScenarioPlaying(pawn) end)
+    local quit = "-"
+    if playing then
+        local okq, rq = pcall(function() return sm:ForceQuitScenario(pawn, 0) end)
+        quit = okq and tostring(rq) or ("ERROR " .. tostring(rq):sub(1, 80))
+        pcall(function() pc:ClearAllTemporaryInputMask() end)
+    end
+    local clsObj = StaticFindObject(path)
+    if not valid(clsObj) then
+        local pkg = path:match("^(.-)%.[^%.]+$")
+        if pkg then pcall(function() LoadAsset(pkg) end) end
+        clsObj = StaticFindObject(path)
+    end
+    if not valid(clsObj) then log("story scene: " .. cls .. " -> class not found here (" .. path .. "), not started") return end
+    local okx, rx = pcall(function() return sm:ExecuteFlowDiagram(pc, clsObj) end)
+    flowLastAt = os.clock()
+    log(string.format("story scene: the host's %s -> started here (our conversation open %s, quit %s; ExecuteFlowDiagram %s)", cls, tostring(playing), quit,
+        okx and tostring(rx) or ("ERROR " .. tostring(rx):sub(1, 80))))
+end
+function flowHostLineTick()
+    if not iniHas("story_scene_share=1") or grRoleNow() == 3 then return end
+    local now = os.clock()
+    if now - flowPosAt < 2 then return end
+    flowPosAt = now
+    local pos = stJournalPos()
+    if not pos then return end
+    if flowPosLast and pos > flowPosLast and now - flowLastAt > 60 and now - flowLineAt > 60 then
+        flowLineAt = now
+        log(string.format("story scene: our position %d -> %d from the host, no scene here -> indicator line", flowPosLast, pos))
+        pcall(hudNotice, "The host continued the story", 5)
+    end
+    flowPosLast = pos
+end
 function arrGateTick()
     if not iniHas("arrival_sync=1") then return end
     local role = grRoleNow()
@@ -6643,6 +6751,11 @@ pcall(function()
         local inm, inp, inb = nil, nil, nil
         if text then inm, inp, inb = text:match("^CoopIntro:([^:]+):([%d%.]+):?(.*)$") end
         if inm and iniHas("memory_intro_guest=1") then pcall(introGuestStart, inm, tonumber(inp), inb) end
+        local flowPath = text and text:match("^CoopFlow:(.+)$")
+        if flowPath and iniHas("story_scene_share=1") then
+            flowQueue[#flowQueue + 1] = { path = flowPath, at = os.clock() }
+            log("story scene: the host started " .. (flowPath:match("%.([^%.]+)$") or flowPath))
+        end
         local busy = text and text:match("^CoopBusy:(%d)$")
         if busy then vmCmd("otherbusy " .. busy) end
     end)
@@ -11142,6 +11255,8 @@ LoopAsync(200, function()
         pcall(myDeathTick)
         if not coopLoading then pcall(storyTimelineTick) end
         if not coopLoading then pcall(hudTraceTick) end
+        pcall(flowShareTick)
+        if not coopLoading then pcall(flowHostLineTick) end
         if next(introBaseCheck) then pcall(introBaseCheckTick) end
         if not coopLoading then pcall(namesTick) end
         if not coopLoading then pcall(enemyStateTick) end

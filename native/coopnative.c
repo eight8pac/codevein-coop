@@ -3787,6 +3787,31 @@ static void detour_dcheck(void *c) {
     g_orig_dcheck(c);
     if (a) phase_note("frame check", a, before, ret, -1, -1);
 }
+// (11-29 14:50, owner agreed: "cutscenes shared, conversations personal") story scenes started by a conversation run only on the PC that
+// started them (hb6: the host's Louis press -> ScenarioManager:ExecuteFlowDiagram(e02175) 14:12:30.552, never on the guest). Every start
+// through ExecuteFlowDiagram (impl 0x1408F2EF0(WorldContextObject, FlowDiagram class) -> bool; jmp thunk) is written to
+// CoopNative.flowexec as "<tick> <result> <package>.<class>" (the class's outer is its package, whose name is the long path), both PCs;
+// CoopProbe shares the host's story scenes with the guests (story_scene_share=1).
+#define ADDR_FLOW_EXEC 0x1408F2EF0ULL
+typedef uint8_t (*flowexec_fn)(void *ctx, void *cls);
+static flowexec_fn g_orig_flow_exec;
+static uint8_t detour_flow_exec(void *ctx, void *cls) {
+    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    uint8_t r = g_orig_flow_exec(ctx, cls);
+    uintptr_t c = (uintptr_t)cls;
+    char cn[160] = "?", pn[256] = "?";
+    if (c && ac_is_obj(c)) {
+        ac_name(c, cn, sizeof cn);
+        uintptr_t pk = *(uintptr_t *)(c + 0x20);
+        if (pk && ac_is_obj(pk)) ac_name(pk, pn, sizeof pn);
+    }
+    logf_("FLOW ExecuteFlowDiagram %s.%s -> %u (from 0x%llX)", pn, cn, r, (unsigned long long)ret);
+    char fp[MAX_PATH + 32];
+    snprintf(fp, sizeof fp, "%sCoopNative.flowexec", g_dir);
+    FILE *f = fopen(fp, "a");
+    if (f) { fprintf(f, "%llu %u %s.%s\n", (unsigned long long)GetTickCount64(), r, pn, cn); fclose(f); }
+    return r;
+}
 static void arr_wait_update(int kind, void *self, void *resp, dtupd_fn orig) {
     uintptr_t r = (uintptr_t)resp;
     if (!g_arr_on || !g_coop_on || !r || !readable(r + 0x68, 0x10)) { orig(self, resp); return; }
@@ -5931,6 +5956,8 @@ static DWORD WINAPI worker(LPVOID unused) {
     { install("DitherHide", ADDR_DITHER_IMPL, "\x48\x85\xC9\x0F\x84\x61\x01\x00\x00\x48\x89\x74\x24\x10\x57\x48", detour_dither, (void **)&g_orig_dither);
       install("DitherApply", ADDR_DITHER_APPLY, "\xE9\xCB\x32\x96\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_dapply, (void **)&g_orig_dapply);
       install("DitherFrameCheck", ADDR_DITHER_CHECK, "\x40\x57\x48\x83\xEC\x20\x80\xB9\x14\x0A\x00\x00\x00\x48\x89\xCF", detour_dcheck, (void **)&g_orig_dcheck); } }
+    { char fini[8192]; if (read_small_file("CoopNative.ini", fini, sizeof fini) && strstr(fini, "story_scene_share=1"))
+        install("FlowExecute", ADDR_FLOW_EXEC, "\xE9\x3B\x27\x74\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_flow_exec, (void **)&g_orig_flow_exec); }
     install("PolyPrepareWait", ADDR_POLY_WAIT_UPDATE, "\xE9\xCB\x32\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_pw_update, (void **)&g_orig_pw_update);
     install("MemoryResidueWait", ADDR_MEM_WAIT_UPDATE, "\xE9\x4B\x2F\x71\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_mw_update, (void **)&g_orig_mw_update);
     install("InterfaceLookup", ADDR_IFACE_LOOKUP, "\xE9\x1B\xD5\x45\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_ifl, (void **)&g_orig_ifl);
