@@ -4754,12 +4754,17 @@ end
 -- exists but never played, he stood beside the host's unanimated character). The host sends the sequence's name and position when its
 -- intro starts; his PC plays its own copy from that position (the sequence's camera takes his view), and the host's character is hidden
 -- on his screen while it plays. Which character his copy animates is traced natively (SEQ lines) for the next step.
-introSent, introAt = {}, nil
+introSent, introAt, introScanAt = {}, nil, 0
 function introHostTick()
     if not iniHas("memory_intro_guest=1") or grRoleNow() ~= 3 then return end
     local st, kd = arrRead()
     if st ~= 0 and kd == 2 then introAt = os.clock() end
-    if not introAt or os.clock() - introAt > 40 then return end
+    -- (11-29 08:50, owner: "start a round with just the guest going to the memory so you can log what animation is playing on their
+    -- end") without co-op there is no memory gate: a slow scan (1 s) finds the intro too, so a solo game logs its own intro the same way
+    if not introAt or os.clock() - introAt > 40 then
+        if os.clock() - introScanAt < 1 then return end
+        introScanAt = os.clock()
+    end
     for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do
         local n = valid(a) and name(a) or ""
         if n:match("^Memory_.-_ex") and not introSent[n] then
@@ -4785,6 +4790,11 @@ function introHostTick()
                 end
                 fsToGuests(string.format("CoopIntro:%s:%.2f:%s", n, pos, bstr))
                 pcall(function() introLogSlots("our intro", introSlots(sp)) end)
+                -- the recorder (memory_intro_trace=1) follows our own intro too, also without co-op
+                if iniHas("memory_intro_trace=1") and not miAt then miAt, miLast = os.clock(), {}; log("memory intro: recording 25 s (our intro started)") end
+                local me = try(function() return localPC().Pawn end)
+                log("memory intro: our character " .. (valid(me) and name(me) or "?") .. " is " .. introGender(me) .. " (" ..
+                    tostring(try(function() return name(me.Mesh:GetAnimInstance()) end)) .. ")")
                 log(string.format("memory intro: ours %s plays (at %.2f s of %.1f) -> his PC plays it too", n, pos, try(function() return sp:GetLength() end) or -1))
             end
         end
@@ -4897,6 +4907,21 @@ function introGuestTick()
         -- and again whenever it is replaced
         local me = try(function() return localPC().Pawn end)
         local ma = valid(me) and name(me):find("BP_Player_C", 1, true) and try(function() return me:GetAddress() end) or nil
+        -- (11-29 08:53 solo round: alone, his game binds his female character to the same slot and the animation plays; in co-op the
+        -- game turns his new character's tick off at the memory start and memoryFloatFix, which turned it on again, waits during the
+        -- intro since round 4: no tick, no pose) our lead character and its mesh tick; its movement stays off
+        if valid(g.boundObj) and ma == g.boundTo then
+            if try(function() return g.boundObj:IsActorTickEnabled() end) == false then
+                local ta = pcall(function() g.boundObj:SetActorTickEnabled(true) end)
+                local tm = pcall(function() g.boundObj.Mesh:SetComponentTickEnabled(true) end)
+                g.ticked = (g.ticked or 0) + 1
+                if g.ticked <= 5 then log("memory intro: our lead character's tick was off -> on (actor " .. tostring(ta) .. ", mesh " .. tostring(tm) .. ")") end
+            elseif try(function() return g.boundObj.Mesh:IsComponentTickEnabled() end) == false then
+                pcall(function() g.boundObj.Mesh:SetComponentTickEnabled(true) end)
+                g.ticked = (g.ticked or 0) + 1
+                if g.ticked <= 5 then log("memory intro: our lead character's mesh tick was off -> on") end
+            end
+        end
         -- (round 3) the host's restore hold (flying) and its release (walking) switch our movement during the intro: off again at once
         if valid(g.boundObj) and ma == g.boundTo then
             local mm = try(function() return g.boundObj.CharacterMovement.MovementMode end)
@@ -4955,6 +4980,8 @@ function introGuestTick()
                 log("memory intro: our mesh was in animation mode " .. tostring(g.meshMode) .. " -> single node " .. tostring(okm))
                 pcall(function() me.CharacterMovement:DisableMovement() end)
                 pcall(function() me:SetActorEnableCollision(false) end)
+                pcall(function() me:SetActorTickEnabled(true) end)
+                pcall(function() me.Mesh:SetComponentTickEnabled(true) end)
                 g.boundObj = me
                 local okb, eb = pcall(function() g.a:SetBinding(g.bind, { me }, false) end)
                 g.boundTo, g.boundAt = ma, os.clock()
