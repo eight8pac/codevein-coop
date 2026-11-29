@@ -4735,8 +4735,9 @@ function memIntroTick()
             local qa = try(function() return q:GetAddress() end)
             local anim = try(function() return q.Mesh:GetAnimInstance() end)
             local mt = valid(anim) and try(function() return anim:GetCurrentActiveMontage() end) or nil
-            miLog(name(q), string.format("%s at %s hidden %s montage %s", qa == mine and "(ours)" or "(other)",
-                miLoc(try(function() return q:K2_GetActorLocation() end)), tostring(try(function() return q.bHidden end)), valid(mt) and name(mt) or "none"))
+            miLog(name(q), string.format("%s at %s hidden %s montage %s anim %s mode %s", qa == mine and "(ours)" or "(other)",
+                miLoc(try(function() return q:K2_GetActorLocation() end)), tostring(try(function() return q.bHidden end)), valid(mt) and name(mt) or "none",
+                valid(anim) and name(anim) or "none", tostring(try(function() return q.Mesh.AnimationMode end))))
         end
     end
     for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do
@@ -4858,7 +4859,14 @@ function introGuestTick()
                 if valid(g.boundObj) then
                     pcall(function() g.boundObj:SetActorEnableCollision(true) end)
                     pcall(function() g.boundObj.CharacterMovement:SetMovementMode(1, 0) end)
+                    pcall(function() g.boundObj.Mesh:SetAnimationMode(g.meshMode or 0) end)
                 end
+                -- (11-29 08:30 round 4: still, but no animation; his mesh played the sequence's animation as a montage in his animation
+                -- blueprint's slot, the host's showed no montage in its intro) his mesh leaves its blueprint while he has the lead role
+                -- (EAnimationMode: 0 blueprint, 1 single node), so the sequence animates it directly; the blueprint comes back after
+                g.meshMode = try(function() return me.Mesh.AnimationMode end)
+                local okm = iniHas("memory_intro_singlenode=0") or pcall(function() me.Mesh:SetAnimationMode(1) end)
+                log("memory intro: our mesh was in animation mode " .. tostring(g.meshMode) .. " -> single node " .. tostring(okm))
                 pcall(function() me.CharacterMovement:DisableMovement() end)
                 pcall(function() me:SetActorEnableCollision(false) end)
                 g.boundObj = me
@@ -4874,6 +4882,7 @@ function introGuestTick()
     if valid(g.boundObj) then
         pcall(function() g.boundObj:SetActorEnableCollision(true) end)
         pcall(function() g.boundObj.CharacterMovement:SetMovementMode(1, 0) end)
+        pcall(function() g.boundObj.Mesh:SetAnimationMode(g.meshMode or 0) end)
     end
     log(string.format("memory intro: ours %s %s after %.1f s -> %d character(s) shown again%s", g.n, playing and "still plays (60 s)" or "is over", os.clock() - g.at, #g.hidden,
         valid(g.boundObj) and (", our " .. name(g.boundObj) .. " walks again") or ""))
