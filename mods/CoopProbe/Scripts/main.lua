@@ -4845,6 +4845,30 @@ function introGuestTick()
                 if g.reheld <= 5 then log("memory intro: our lead character's movement was switched to " .. tostring(mm) .. " -> off again") end
             end
         end
+        -- (11-29 08:39 round 5) his mesh was on the intro's AnimSequencerInstance (mode 2, as the host's in its intro) for 0.4 s, then his
+        -- new character's appearance setup gave it its own animation blueprint again (ABP_PlayerFemale, mode 0) and the intro's animation
+        -- went back to an unseen montage: whenever that happens the mesh is handed to the intro again (binding off for one tick, then on,
+        -- so the sequence sets the mesh up fresh), 6 times at most
+        if g.rebindAt then
+            if os.clock() - g.rebindAt >= 0.15 then
+                g.rebindAt = nil
+                local okr = pcall(function() g.a:SetBinding(g.bind, { g.boundObj }, false) end)
+                log("memory intro: our lead character is bound again (" .. tostring(okr) .. ")")
+            end
+            return
+        end
+        if g.bind and ma and ma == g.boundTo and valid(g.boundObj) and (g.redo or 0) < 6 then
+            local am = try(function() return g.boundObj.Mesh.AnimationMode end)
+            if am ~= nil and am ~= 2 and os.clock() - (g.boundAt or 0) > 0.3 then
+                g.redo = (g.redo or 0) + 1
+                pcall(function() g.boundObj.Mesh:SetAnimationMode(1) end)
+                pcall(function() g.a:SetBinding(g.bind, {}, false) end)
+                g.rebindAt = os.clock()
+                log("memory intro: our lead character's animation went back to its blueprint (mode " .. tostring(am) .. ", " ..
+                    tostring(try(function() return name(g.boundObj.Mesh:GetAnimInstance()) end)) .. ") -> handed to the intro again (" .. g.redo .. ")")
+                return
+            end
+        end
         if g.bind and ma and ma ~= g.boundTo then
             local ml = try(function() return me:K2_GetActorLocation() end)
             local near = false
@@ -4871,7 +4895,7 @@ function introGuestTick()
                 pcall(function() me:SetActorEnableCollision(false) end)
                 g.boundObj = me
                 local okb, eb = pcall(function() g.a:SetBinding(g.bind, { me }, false) end)
-                g.boundTo = ma
+                g.boundTo, g.boundAt = ma, os.clock()
                 log(string.format("memory intro: our %s takes the lead role in our intro (SetBinding %s, %.1f s in)", name(me),
                     okb and "ok" or ("ERROR " .. tostring(eb):sub(1, 100)), try(function() return g.sp:GetPlaybackPosition() end) or -1))
             end
