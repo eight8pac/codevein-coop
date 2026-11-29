@@ -10,6 +10,20 @@ local function stamp()
 end
 local function log(s) print(TAG .. stamp() .. " " .. tostring(s) .. "\n") end
 local function try(f) local ok, v = pcall(f); if ok then return v end return nil end
+-- (11-29 10:55, owner: "go ahead and build it") stability pass. Every object search walks the game's object list, and during loads
+-- (join, memory start, the end of the blood code scene, the Home Base load) that list changes all the time; the guest's UE4SS crashes
+-- of the day came at exactly those moments (UE4SS.dll+0xC78649 / +0x2AE933 inside its object search). The game state was looked up in
+-- 71 places, often several times per tick: one lookup per second now, shared (a gone object is looked up again at once).
+appGSObj, appGSAt = nil, -100   -- (globals: the main chunk is at its 200-local limit)
+function appGS()
+    local now = os.clock()
+    if appGSObj and now - appGSAt < 1 then
+        local ok, v = pcall(function() return appGSObj:IsValid() end)
+        if ok and v then return appGSObj end
+    end
+    appGSObj, appGSAt = FindFirstOf("BP_AppGameState_C"), now
+    return appGSObj
+end
 
 -- Hands off while loading (2026-11-21; NOTES "11-21 crash review"). During every load, rest reset, join and teleport the game builds the
 -- new objects (enemies above all) on its loading thread, and FindAllOf / FindFirstOf already return them while they are half built.
@@ -85,7 +99,7 @@ local function name(o) return try(function() return o:GetFName():ToString() end)
 
 local function stateLine()
     local sm = FindFirstOf("AppSessionManager")
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not (valid(sm) and valid(gs)) then return "no world" end
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local players = {}
@@ -267,7 +281,7 @@ local function spectateWindow()
     -- 2026-11-02: after the memory his BossAreaState still said "fight running" (his story flags) and leftover memory characters
     -- counted as dead -> the spectate window opened: camera on the host, death filter and crisis music in the final cutscene
     if os.clock() < postBossUntil then return false end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) then return false end
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     if try(function() return gs.BossAreaState end) ~= 2 then return try(function() return fieldWindow(gs, helper) end) or false end
@@ -449,7 +463,7 @@ local function spectateCam(window)
     end
     -- 2026-11-06 (owner): spectating only in boss fights. In the field a dead player gets the normal death screen and respawns: the host
     -- by the game, a guest at the last Mistle either of them used (groupRespawn). Afterwards his death fade and input lock are lifted.
-    local gsw = FindFirstOf("BP_AppGameState_C")
+    local gsw = appGS()
     if window and try(function() return gsw.BossAreaState end) ~= 2 then
         if try(function() return gsw.Role end) ~= 3 then fieldDied = true end   -- only the guest needs the fade and input lifted
         return
@@ -475,13 +489,13 @@ local function spectateCam(window)
             log("spectate: camera back to " .. name(mine))
         end
         if next(hidden) and respawned and camTarget then
-            keepHiddenWorld = name(FindFirstOf("BP_AppGameState_C"))
+            keepHiddenWorld = name(appGS())
             unlockUntil, unlockedPawn = os.clock() + 15, nil
             log("spectate: respawned, death overlays stay hidden until the next map; unlocking input")
         elseif next(hidden) and not keepHiddenWorld then
             restoreOverlays()
         end
-        if keepHiddenWorld and name(FindFirstOf("BP_AppGameState_C")) ~= keepHiddenWorld then
+        if keepHiddenWorld and name(appGS()) ~= keepHiddenWorld then
             restoreOverlays(); keepHiddenWorld = nil
         end
         if bgmSaved then restoreDeathEffects() end
@@ -530,7 +544,7 @@ local lastReset, groupRestErr
 -- true once per host rest: the EnemyLevelResetByCheckPoint channel just closed (host only, not in boss fights)
 local function restEdge()
     local sm = FindFirstOf("AppSessionManager")
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not (valid(sm) and valid(gs)) then return false end
     if try(function() return gs.Role end) ~= 3 then return false end           -- host (authority) only
     local open = try(function() return sm:ExpectsBeOpenRaw(ENEMYRESET) end)
@@ -598,7 +612,7 @@ function bossKillRevive()
     bossReviveDue = false
     if os.clock() < bossReviveDoneUntil then return end   -- the rewards hook arms it a second time for the same kill
     bossReviveDoneUntil = os.clock() + 15
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local alive
@@ -653,7 +667,7 @@ bossMark, bossMarkAt = nil, -1000
 function bossDeadMark()
     if os.clock() - bossMarkAt < 1 then return end
     bossMarkAt = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     local now
     if try(function() return gs.BossAreaState end) == 2 then
@@ -698,7 +712,7 @@ local function respawnGuest(helper, deadPawn, hostPawn, withAppear, atMistle)
 end
 local function groupRespawn(rested)
     if not iniHas("group_respawn=1") then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     if try(function() return gs.BossAreaState end) == 2 then downed = {}; return end
     local pc = localPC()
@@ -1246,7 +1260,7 @@ function hbWatch()
         end
         -- 11-06: his ground streams away with the host's departure; twice he was already falling when the host moved him, and then the move
         -- did not stop him (the 08:49 run just won that race). So he is held in the air from the very start.
-        local gss = FindFirstOf("BP_AppGameState_C")
+        local gss = appGS()
         if f and valid(gss) and try(function() return gss.Role end) == 3 then
             hbHostHold, hbRelease = true, nil
             hbHoldFrom = os.clock() + 1.2
@@ -1441,14 +1455,14 @@ function hbWatch()
         hbRescueUntil = now + 20
         if hbEntryFade then hbEntryOffAt = now + 3 end   -- everything shown, a floor under us: the screen stays black 3 s more for the rest to come
         do
-            local gsr = FindFirstOf("BP_AppGameState_C")
+            local gsr = appGS()
             if hbLeave and valid(gsr) and try(function() return gsr.Role end) ~= 3 then
                 fsToHost(13, 0)
                 log("hb: told the host our floor is there")
             end
         end
         log("hb: the geometry is there after " .. string.format("%.1f", now - hbAt) .. " s -> walking, the guests can follow")
-        local gsb = FindFirstOf("BP_AppGameState_C")
+        local gsb = appGS()
         if not hbLeave and iniHas("hb_base_mode=1") and valid(mine) and valid(gsb) and try(function() return gsb.Role end) ~= 3 then
             local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
             local ok, e = pcall(function() hlp:SetRestrictedActionInBaseInfo(mine, hbBaseInfo()) end)
@@ -1506,7 +1520,7 @@ local tpTouchAt = -1000
 local function sendTpInfo()
     if os.clock() - tpInfoAt < 2 then return end
     tpInfoAt = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     -- 2026-10-31: a guest must not have a tpinfo (an old one made his CoopNative act as host)
     if valid(gs) and try(function() return gs.Role end) ~= 3 then
         os.remove(WIN64 .. "\\plugins\\CoopNative.tpinfo"); lastTpInfo = nil
@@ -2046,7 +2060,7 @@ function voteEnd(why, selfDeclined)
 end
 function voteTick()
     if not iniHas("teleport_vote=1") then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local host = valid(gs) and try(function() return gs.Role end) == 3
     local f = io.open(WIN64 .. "\\plugins\\CoopNative.votereq", "r")
     if f then
@@ -2214,7 +2228,7 @@ function enemyStateTick()
     if not iniHas("rest_census=1") then return end
     -- host only (2026-11-21): on a guest this probe reads every enemy right after a reload, while his game is still re-attaching them to
     -- the host's; his scripting layer crashed both times it ran there (11-20 09:50 teleport arrival, 11-21 10:34 rest reload, UE4SS+0xC77370)
-    local gsx = FindFirstOf("BP_AppGameState_C")
+    local gsx = appGS()
     if not (valid(gsx) and try(function() return gsx.Role end) == 3) then return end
     local now = os.clock()
     if now - esAt < 1 then return end
@@ -2369,12 +2383,12 @@ end
 function restReloadTick()
     if not iniHas("rest_reload=1") then return end
     local now = os.clock()
-    local gsr = FindFirstOf("BP_AppGameState_C")
+    local gsr = appGS()
     local roler = valid(gsr) and try(function() return gsr.Role end) or nil
     if roler ~= nil and roler ~= 3 then pcall(restReloadGuestTick, now); return end
     if not rrState then
         local ok, why = false, "not the host"
-        local gs = FindFirstOf("BP_AppGameState_C")
+        local gs = appGS()
         if valid(gs) and try(function() return gs.Role end) == 3 then
             local pc = localPC()
             local me = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -2482,7 +2496,7 @@ function mapCensusTick()
     if now - mcAt < 30 then return end
     if not streamSettled(now) or tpfOnAt ~= nil then return end
     mcAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local role = (valid(gs) and try(function() return gs.Role end) == 3) and "host" or "guest"
     local rows, sums, seen = {}, {}, {}
     for _, k in ipairs(MC_CLASSES) do
@@ -2555,7 +2569,7 @@ function mapMirrorHostTick()
     if now - mmHostAt < 2 then return end
     if not streamSettled(now) or tpfOnAt ~= nil then return end
     mmHostAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not (valid(gs) and try(function() return gs.Role end) == 3) then return end
     local guests = voteGuests()
     if #guests == 0 then mmSent, mmGuestKey = {}, nil; return end
@@ -2604,7 +2618,7 @@ function mapMirrorGuestTick()
     if now - mmGuestAt < 2 then return end
     if not streamSettled(now) or tpfOnAt ~= nil or not worldSettledAfterTravel(now) then return end
     mmGuestAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if valid(gs) and try(function() return gs.Role end) == 3 then return end
     local on, have, copiesOn = 0, 0, 0
     local itemsOwn = iniHas("item_own=1")
@@ -2837,7 +2851,7 @@ function itemMirrorHostTick()
     if now - imHostAt < 2 then return end
     if not streamSettled(now) or tpfOnAt ~= nil then return end
     imHostAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not (valid(gs) and try(function() return gs.Role end) == 3) then return end
     local guests = voteGuests()
     if #guests == 0 then imSent, imGuestKey = {}, nil; return end
@@ -2885,7 +2899,7 @@ function itemMirrorGuestTick()
     if now - imGuestAt < 1 then return end
     if not streamSettled(now) or tpfOnAt ~= nil then return end
     imGuestAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if valid(gs) and try(function() return gs.Role end) == 3 then return end
     local pc = localPC()
     local me = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -2936,7 +2950,7 @@ function itemGateHostTick()
     if now - igAt < 2 then return end
     if not streamSettled(now) or tpfOnAt ~= nil then return end
     igAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not (valid(gs) and try(function() return gs.Role end) == 3) then return end
     local guests = voteGuests()
     if #guests == 0 then igSent, igGuestKey = nil, nil; return end
@@ -2997,7 +3011,7 @@ function itemOwnTick()
     if now - ioAt < 2 then return end
     if not streamSettled(now) or tpfOnAt ~= nil or not worldSettledAfterTravel(now) then return end
     ioAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end
     if not igGatedSeen then return end   -- no copies before the host's list of story-gated items
     local gps = StaticFindObject("/Script/Engine.Default__GameplayStatics")
@@ -3105,7 +3119,7 @@ function mapOwnTick()
     if now - moAt < 2 then return end
     if not streamSettled(now) or tpfOnAt ~= nil or not worldSettledAfterTravel(now) then return end
     moAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end
     local pc = localPC()
     local me = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -3178,7 +3192,7 @@ function vestigeRelayGuestTick()
     local held = (f:read("*l") or ""):match("^hold (%x+)")
     f:close(); os.remove(path)
     if sym == "" then vrLog("our restoration started a memory, but its name was unreadable"); return end
-    local gsv = FindFirstOf("BP_AppGameState_C")
+    local gsv = appGS()
     local isHost = valid(gsv) and try(function() return gsv.Role end) == 3
     if held then
         memHeld = { sym = sym, actor = tonumber(held, 16), at = os.clock() }
@@ -3216,7 +3230,7 @@ function vestigeRelayPlay(sym, who)
     if os.clock() - vrPlayedAt < 30 then vrLog(who .. " asked for memory '" .. sym .. "' again within 30 s -> ignored"); return end
     vrPlayedAt = os.clock()
     local smc = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local ctx = valid(gs) and gs or localPC()
     local ok, e = pcall(function() smc:PlayMemoryResidue(ctx, sym) end)
     vrLog(who .. " restored a vestige: our game plays memory '" .. sym .. "' too -> " .. (ok and "started" or ("ERROR " .. tostring(e):sub(1, 120))))
@@ -3347,7 +3361,7 @@ function vmemRelease(why)
     vmLog("our teleport released (" .. why .. ") -> " .. (ok and "pause token withdrawn" or "token not reachable: CoopNative frees its key"))
 end
 function vmemSkip()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local mm = StaticFindObject("/Script/Extensions.Default__MuseumUtilityManager")
     local ok, e = false, "no MuseumUtilityManager"
     if valid(mm) and valid(gs) then ok, e = pcall(function() mm:SkipCurrentMuseum(gs) end) end
@@ -3419,7 +3433,7 @@ function vmemTick()
         end
     end
     if not (vmem and vmem.on) and not (vmRestAt and now - vmRestAt < 90) then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local isHost = valid(gs) and try(function() return gs.Role end) == 3
     local pc = localPC()
     local me = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -3468,7 +3482,7 @@ function restUiTick()
     local now = os.clock()
     if now - ruAt < 0.5 then return end
     ruAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local sm = FindFirstOf("AppSessionManager")
     local multi = valid(gs) and valid(sm) and try(function() return sm:IsOnlineMultiplay(gs) end) == true
     local isHost = valid(gs) and try(function() return gs.Role end) == 3
@@ -3531,7 +3545,7 @@ function rvTick()
     local f = io.open(path, "r")
     if not f then return end
     local s = f:read("*l") or ""; f:close(); os.remove(path)
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local isHost = valid(gs) and try(function() return gs.Role end) == 3
     if rvMine and os.clock() - rvMine.at < 35 then return end   -- already asking
     if isHost then
@@ -3607,7 +3621,7 @@ function pvSceneEndTick()
     if not e or os.clock() - e.at < 1 then return end
     pvSceneEnd = nil
     local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
-    local ctx = valid(e.sa) and e.sa or FindFirstOf("BP_AppGameState_C")
+    local ctx = valid(e.sa) and e.sa or appGS()
     local playing = try(function() return sm:IsScenarioPlaying(ctx) end)
     if playing ~= true then log("partner vote: the scene has ended (its own End ran; scene playing " .. tostring(playing) .. ")"); return end
     local ok, r = pcall(function() return sm:FinishScenario(ctx) end)
@@ -3666,7 +3680,7 @@ end
 mintroDone = {}
 function memIntroGuestTick()
     if not iniHas("guest_memory_intro_skip=1") then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end
     local f = io.open(WIN64 .. "\\plugins\\CoopNative.guestmem", "r"); if not f then return end
     local w = f:read("*l"); f:close()
@@ -3742,7 +3756,7 @@ function busyTick()
     local now = os.clock()
     if now - busyAt < 1 then return end
     busyAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) then return end
     local isHost = try(function() return gs.Role end) == 3
     local mine = false
@@ -3865,7 +3879,7 @@ function partnerTick()
     ty = tonumber(ty)
     if not ty then return end
     local story = caller and caller ~= "" and pvAbortScene(tonumber(caller, 16)) or false
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local isHost = valid(gs) and try(function() return gs.Role end) == 3
     if isHost then
         if voteState then log("partner vote: " .. partnerName(ty) .. " chosen while another vote runs -> not now"); votePopup("Changing the partner is not possible now: another vote is running"); return end
@@ -4023,7 +4037,7 @@ function chestBtnTick()
     local now = os.clock()
     if now - cbAt < 2 then return end
     cbAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end
     local pc = localPC()
     local me = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -4183,7 +4197,7 @@ function trigGuestTick()
     local now = os.clock()
     -- nothing is read from a world that is still loading or being torn down (the 11-24 join crash came from such reads)
     if not streamSettled(now) or not worldSettledAfterTravel(now) then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local asGuest = valid(gs) and tostring(try(function() return gs.Role end)) == "1"
     local pc = localPC()
     local me = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -4367,7 +4381,7 @@ function hostVestigeTick()
     local now = os.clock()
     if now - hvAt < 1 then return end
     hvAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     if not streamSettled(now) or not worldSettledAfterTravel(now) then return end
     local players = 0
@@ -4403,7 +4417,7 @@ function hostGuestMeshTick()
     local now = os.clock()
     if now - hgmAt < 5 then return end
     hgmAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
         local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
@@ -4676,7 +4690,7 @@ grRole, grRoleAt, grHcAt, chAt = nil, -1000, -1000, -1000
 function grRoleNow()
     if os.clock() - grRoleAt >= 2 then
         grRoleAt = os.clock()
-        local g = FindFirstOf("BP_AppGameState_C")
+        local g = appGS()
         grRole = valid(g) and try(function() return g.Role end) or nil
     end
     return grRole
@@ -5824,7 +5838,7 @@ end
 function chainFollowTick()
     if hostInControlNow() then hicSince = hicSince or os.clock() else hicSince = nil end
     if not iniHas("chain_follow=1") or not iniHas("group_teleport=1") or iniHas("guest_restore=1") then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     local pc = localPC()
     local p = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -6027,7 +6041,7 @@ local function groupTeleport()
             log("group teleport: host did not arrive within " .. limit .. " s, given up"); voteSendAll("CoopTeleportCancel"); pendingTp = nil; return
         end
     end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local pc = localPC()
@@ -6191,7 +6205,7 @@ local memHostOn, memFollowAt, memRespawnAt = false, nil, nil
 local memWalkSince = nil
 local function keepDying(rested)
     local list = {}
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local pc = localPC()
     local mine = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -6509,7 +6523,7 @@ local function arrivalTick(helper)
     end
 end
 local function guestTeleportFade()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end
     local pc = localPC()
     local mine = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -6759,7 +6773,7 @@ function veilWatch()
             if memHostOn then inMemory = true end
             -- 2026-11-25 playthrough: this also cleared the game's own modes on a solo character (mode 4 = the prologue's injured walk at
             -- 18:43:24, mode 1 later): the limp was gone. Only the memory mode (3) is ours to clear, and only in a co-op session.
-            local gs0 = FindFirstOf("BP_AppGameState_C")
+            local gs0 = appGS()
             local sm0 = FindFirstOf("AppSessionManager")
             local multi0 = valid(gs0) and valid(sm0) and try(function() return sm0:IsOnlineMultiplay(gs0) end) == true
             if ft and ft ~= 0 and ft ~= 3 then
@@ -6768,7 +6782,7 @@ function veilWatch()
                 log("special mode: " .. n .. " has mode 3 outside co-op -> left as it is")
             end
             if ft == 3 and multi0 and inBase ~= true and not inMemory then
-                local gs = FindFirstOf("BP_AppGameState_C")
+                local gs = appGS()
                 local isHost = valid(gs) and try(function() return gs.Role end) == 3
                 local mine = try(function() return localPC().Pawn end)
                 local own = valid(mine) and name(mine) == n
@@ -6807,7 +6821,7 @@ function difficultyTick()
     end
     local c = diffCfg
     if c.eh == 0 and c.ed == 0 and c.bh == 0 and c.bd == 0 then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     local players = 0
     for _, pc in ipairs(FindAllOf("ActionPlayerController_C") or {}) do if valid(pc) then players = players + 1 end end
@@ -6941,7 +6955,7 @@ end)
 local function sceneRelay()
     if os.clock() - relayAt < 0.2 then return end
     relayAt = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local isHost = valid(gs) and try(function() return gs.Role end) == 3
     local work = RELAY_PATH .. ".work"
     if os.rename(RELAY_PATH, work) then
@@ -7033,7 +7047,7 @@ local lastMyPawn, myPawnAt = nil, -1000
 local function writeMyPawn()
     if os.clock() - myPawnAt < 2 then return end
     myPawnAt = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end
     local pc = localPC()
     local p = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -7098,7 +7112,7 @@ visSent, visAt, visGuests = {}, -1000, 0
 function visMirrorHost()
     if os.clock() - visAt < 1 then return end   -- (owner: the NPCs/walls changed late; 3 s -> 1 s)
     visAt = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     local guests = {}
     for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
@@ -7264,7 +7278,7 @@ end
 function recTick()
     if not REC then return end
     if FLAVOR then pcall(flavorTick) end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local host = valid(gs) and try(function() return gs.Role end) == 3
     local now = os.clock()
     if not host then
@@ -7429,7 +7443,8 @@ function npcCensus(reason)
     for i = 1, math.min(#list, 40) do log("npc census:   " .. list[i]) end
 end
 function npcCensusTick()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    if not iniHas("npc_census=1") then return end   -- (11-29 stability pass) a diagnostic: off unless asked for
+    local gs = appGS()
     local sm = FindFirstOf("AppSessionManager")
     local multi = valid(sm) and valid(gs) and try(function() return sm:IsOnlineMultiplay(gs) end)
     if not multi then npcPawn = nil; return end
@@ -8418,7 +8433,7 @@ function flavorSyncTick()
     local now = os.clock()
     if now - fsAt < 0.2 then return end
     fsAt = now
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) then return end
     local host = try(function() return gs.Role end) == 3
     if host then fsHostIn() else fsGuestIn() end
@@ -8675,7 +8690,7 @@ local function resyncAfterMenu()
     pcall(fsToHost, 15, 0)
     -- 11-06 22:21: the host's game had crashed, he was back in his own world and this resync still ran: the game's join-time sender never returned (realloc fatal error).
     -- Only with a host: the game state has role 1 on a guest and 3 when he is alone.
-    local gsr = FindFirstOf("BP_AppGameState_C")
+    local gsr = appGS()
     if not valid(gsr) or tostring(try(function() return gsr.Role end)) ~= "1" then log("guest rest: no host any more, no resync"); return end
     local pc = localPC()
     local mine = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -8810,7 +8825,7 @@ local function guestOutro()
     local f = io.open(OUTRO_PATH, "r"); if not f then return end
     local t = f:read("*a") or ""; f:close(); os.remove(OUTRO_PATH)
     if not iniHas("guest_outro=1") then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end   -- guests only
     local want = tonumber(t:match("%x+") or "", 16)
     for _, a in ipairs(FindAllOf("BossAreaBase") or {}) do
@@ -8845,7 +8860,7 @@ end
 function bloodCodeSyncHost()
     if os.clock() - bcAt < 2 then return end
     bcAt = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     local pc = localPC()
     local mine = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -8936,7 +8951,7 @@ for _, spec in ipairs({
                 if chestStateLogs <= 60 then log("chest sync: " .. tostring(valid(ctx:get()) and name(ctx:get())) .. " Server_SetChestState(" .. tostring(v) .. ")") end
                 if v ~= 1 then return end
                 if iniHas("guest_chest=1") then
-                    local gsc = FindFirstOf("BP_AppGameState_C")
+                    local gsc = appGS()
                     if valid(gsc) and try(function() return gsc.Role end) ~= 3 then
                         local cn = valid(ctx:get()) and name(ctx:get()) or ""
                         local var, num = cn:match("^BP_ItemBox(%d*)_(%d+)$")
@@ -9059,7 +9074,7 @@ function chestSyncHost()
     pcall(chestWatchTick)
     if os.clock() - chestAt < 2 then return end
     chestAt = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then chestQueue = {}; return end
     if chestHooks > 0 then
         local q = chestQueue
@@ -9213,7 +9228,7 @@ end
 autoTpDone, autoTpSeen = false, nil
 function autoTeleportToMark()
     if autoTpDone or not iniHas("test_mark_autotp=1") then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) ~= 3 then return end
     local pc = localPC()
     local mine = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -9351,7 +9366,7 @@ function fogGameWalls(list)
                     local on = try(function() return w.IsEnabled end) == true or (valid(mist) and try(function() return mist.bProcessEnable end) == true)
                         or (valid(iw) and (try(function() return iw:GetCollisionEnabled() end) or 0) ~= 0)
                     gwState = gwState or {}
-                    local gsg = FindFirstOf("BP_AppGameState_C")
+                    local gsg = appGS()
                     if valid(gsg) and try(function() return gsg.Role end) == 3 and (gwState[n] ~= on or (on and os.clock() - (gwSentAt or -1000) > 10)) then
                         gwState[n] = on
                         for _, cg in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
@@ -9437,7 +9452,7 @@ function radarGuestTick()
     if now - rgAt < 1 then return end
     rgAt = now
     if tpfOnAt ~= nil or (iniHas("wall_settle=1") and not streamSettled(now)) then return end   -- (no NPC changes while loading)
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end
     local pc = localPC()
     local me = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -9570,7 +9585,7 @@ function fogOpenTick()
     pcall(fogFadeTick)
     if (gwWant and iniHas("gwall_mirror=1")) or iniHas("gwall_guard=1") then
         gwWant = gwWant or {}
-        local gsm = FindFirstOf("BP_AppGameState_C")
+        local gsm = appGS()
         if valid(gsm) and try(function() return gsm.Role end) ~= 3 then
             local shown = iniHas("gwall_guard=1") and alShownFields() or nil
             gwGuard = gwGuard or {}
@@ -9884,7 +9899,7 @@ pcall(function() RegisterHook("/Script/Engine.PlayerController:ClientTravelInter
 -- true during and 20 s after a world change: cached object addresses (volumes, levels, components) belong to the old world
 function coopWorldQuiet()
     local now = os.clock()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local a = valid(gs) and try(function() return gs:GetAddress() end) or nil
     if a ~= coopGs then coopGs = a; coopTravelAt = math.max(coopTravelAt, now) end
     return a == nil or now - coopTravelAt < 20
@@ -9964,7 +9979,7 @@ function fogStreamTick()
     local pc = localPC()
     local mine = valid(pc) and try(function() return pc.Pawn end) or nil
     if not valid(mine) or not name(mine):find("BP_Player", 1, true) then return end
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local host = valid(gs) and try(function() return gs.Role end) == 3
     if not host and iniHas("airlock=1") and now - alCurAt >= 2 then
         alCurAt = now
@@ -10430,7 +10445,7 @@ end
 local function probeCommands()
     local world = inWorldNow()
     do
-        local gsk = FindFirstOf("BP_AppGameState_C")
+        local gsk = appGS()
         if valid(gsk) and try(function() return gsk.Role end) == 3 then
             local guests = {}
             for _, ck in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
@@ -10560,7 +10575,7 @@ local function probeCommands()
         -- Memory with a guest (session 10): the museum spawns the host's memory character but never starts it (its tick is not
         -- registered, no BeginPlay), so its appear never ends and the memory's loading fade stays. Give the host a fresh character
         -- at the same spot with RequestPlayerSpawn (the path the group respawn uses; its characters tick and appear normally).
-        local gs = FindFirstOf("BP_AppGameState_C")
+        local gs = appGS()
         if not valid(gs) or try(function() return gs.Role end) ~= 3 then log("memrespawn: host only"); return end
         local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
         local pc = localPC()
@@ -10670,7 +10685,7 @@ local function probeCommands()
     elseif c == "bringspawn" then
         -- (11-27 test aid) bring each guest next to us with the game's own move (RequestPlayerSpawn, no appear effect): a host-side
         -- teleport ("bringto") does not reach his client (it kept its own position, the two fought: "invisible/visible twitching")
-        local gsb = FindFirstOf("BP_AppGameState_C")
+        local gsb = appGS()
         local our = try(function() return localPC().Pawn end)
         local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
         if not valid(gsb) or try(function() return gsb.Role end) ~= 3 or not valid(our) then log("bringspawn: host with a character only")
@@ -10691,7 +10706,7 @@ local function probeCommands()
         end
     elseif c:sub(1, 8) == "bringto " then
         local x, y, z = c:match("^bringto%s+(%-?[%d.]+)[,%s]+(%-?[%d.]+)[,%s]+(%-?[%d.]+)")
-        local gsb = FindFirstOf("BP_AppGameState_C")
+        local gsb = appGS()
         if not x then log("bringto: give X Y Z")
         elseif not valid(gsb) or try(function() return gsb.Role end) ~= 3 then log("bringto: host only")
         else
@@ -10709,7 +10724,7 @@ local function probeCommands()
             if k == 0 then log("bringto: no guest character") end
         end
     elseif c == "bring" then
-        local gs = FindFirstOf("BP_AppGameState_C")
+        local gs = appGS()
         if not valid(gs) or try(function() return gs.Role end) ~= 3 then log("bring: host only"); return end
         local pcb = localPC()
         local me = valid(pcb) and try(function() return pcb.Pawn end) or nil
@@ -10754,7 +10769,7 @@ local function probeCommands()
         if fl then fl:write(string.format("tpfade %X 1 64\n", al)); fl:close(); loadTest = { a = al, at = os.clock() } end
         log("loadtest: loading screen " .. (fl and "asked for, lifted in 6 s" or "FAILED (no character)"))
     elseif c == "bosshp1" then
-        local gs = FindFirstOf("BP_AppGameState_C")
+        local gs = appGS()
         if not valid(gs) or try(function() return gs.Role end) ~= 3 then log("bosshp1: host only"); return end
         local list, helper = bossesInFight()
         if #list == 0 then log("bosshp1: no boss fight running") end
@@ -10890,7 +10905,7 @@ pcall(function()
     RegisterHook("/Script/Engine.PlayerController:ClientTravelInternal", function() wgTravelAt = os.clock() end)
 end)
 local function worldSettled()
-    local gs = FindFirstOf("BP_AppGameState_C")
+    local gs = appGS()
     local ok, a = pcall(function() return gs:IsValid() and gs:GetAddress() end)
     a = ok and a or nil
     if a ~= wgGs then
@@ -10915,17 +10930,24 @@ end
 LoopAsync(200, function()
     if not coopEngineReady() then return false end
     ExecuteInGameThread(function()
+        -- (11-29 stability pass) our world still loading = only what must run now (see the skipped ticks below)
+        coopLoading = not (try(worldSettled) or false)
+        if coopLoading ~= coopLoadingLogged then
+            coopLoadingLogged = coopLoading
+            pcall(function() log(coopLoading and "stability: our world is loading -> doors, chests, items, maps, censuses and names wait" or "stability: our world has settled -> everything runs again") end)
+        end
         pcall(autoContinueTick)
-        pcall(tableGuardSend)
-        pcall(chestBtnTick)
+        if not coopLoading then pcall(tableGuardSend) end
+        if not coopLoading then pcall(chestBtnTick) end
         do
-            local okt, et = pcall(trigGuestTick)
+            local okt, et = true, nil
+            if not coopLoading then okt, et = pcall(trigGuestTick) end
             if not okt and not trigErr then trigErr = true; log("door/Mistle list ERROR " .. tostring(et):sub(1, 160)) end
         end
-        pcall(hostDoorTick)
-        pcall(hostVestigeTick)
-        pcall(hostGuestMeshTick)
-        pcall(trigCensusTick)
+        if not coopLoading then pcall(hostDoorTick) end
+        if not coopLoading then pcall(hostVestigeTick) end
+        if not coopLoading then pcall(hostGuestMeshTick) end
+        if not coopLoading then pcall(trigCensusTick) end
         local line = worldSettled() and (try(stateLine) or "state error") or last
         -- (11-29 10:38 guest: after a UE4SS "Ref was not function" error even this log failed every tick and took the rest of the loop
         -- with it: no restore report, no Home Base mode, no seats) a failing line no longer stops the loop
@@ -10939,14 +10961,14 @@ LoopAsync(200, function()
         pcall(levelResetProbe)
         pcall(restCensusTick)
         pcall(restReloadTick)
-        pcall(mapCensusTick)
-        pcall(mapMirrorHostTick)
-        pcall(mapMirrorGuestTick)
-        pcall(itemMirrorHostTick)
-        pcall(itemGateHostTick)
-        pcall(itemMirrorGuestTick)
-        pcall(itemOwnTick)
-        pcall(mapOwnTick)
+        if not coopLoading then pcall(mapCensusTick) end
+        if not coopLoading then pcall(mapMirrorHostTick) end
+        if not coopLoading then pcall(mapMirrorGuestTick) end
+        if not coopLoading then pcall(itemMirrorHostTick) end
+        if not coopLoading then pcall(itemGateHostTick) end
+        if not coopLoading then pcall(itemMirrorGuestTick) end
+        if not coopLoading then pcall(itemOwnTick) end
+        if not coopLoading then pcall(mapOwnTick) end
         pcall(vestigeRelayGuestTick)
         pcall(vmemTick)
         pcall(restUiTick)
@@ -10955,20 +10977,21 @@ LoopAsync(200, function()
         pcall(memIntroGuestTick)
         pcall(busyTick)
         pcall(myDeathTick)
-        pcall(storyTimelineTick)
-        pcall(namesTick)
-        pcall(enemyStateTick)
-        pcall(difficultyTick)
+        if not coopLoading then pcall(storyTimelineTick) end
+        if not coopLoading then pcall(namesTick) end
+        if not coopLoading then pcall(enemyStateTick) end
+        if not coopLoading then pcall(difficultyTick) end
         local ok, e = pcall(groupRest, rested)
         if not ok and not groupRestErr then groupRestErr = true; log("group rest ERROR " .. tostring(e):sub(1, 160)) end
-        local okc, ec = pcall(combatProbe)
+        local okc, ec = true, nil
+        if not coopLoading then okc, ec = pcall(combatProbe) end
         if not okc and not combatErr then combatErr = true; log("combat probe ERROR " .. tostring(ec):sub(1, 160)) end
-        pcall(sendMenuClass)
-        pcall(sendRestoreClass)
-        pcall(sendVestMenus)
+        if not coopLoading then pcall(sendMenuClass) end
+        if not coopLoading then pcall(sendRestoreClass) end
+        if not coopLoading then pcall(sendVestMenus) end
         local okc2, ec2 = pcall(probeCommands)
         if not okc2 then log("probe command ERROR " .. tostring(ec2):sub(1, 160)) end
-        whoTick = whoTick + 1; if whoTick % 50 == 1 then pcall(whoIsWho) end
+        whoTick = whoTick + 1; if whoTick % 50 == 1 and not coopLoading then pcall(whoIsWho) end
         local okr, er = pcall(groupRespawn, rested)
         local okk, ek = pcall(keepDying, rested)
         pcall(sendTpInfo)
