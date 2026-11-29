@@ -4735,9 +4735,11 @@ function memIntroTick()
             local qa = try(function() return q:GetAddress() end)
             local anim = try(function() return q.Mesh:GetAnimInstance() end)
             local mt = valid(anim) and try(function() return anim:GetCurrentActiveMontage() end) or nil
-            miLog(name(q), string.format("%s at %s hidden %s montage %s anim %s mode %s", qa == mine and "(ours)" or "(other)",
+            miLog(name(q), string.format("%s at %s hidden %s montage %s anim %s mode %s autoPose %s paused %s noSkel %s", qa == mine and "(ours)" or "(other)",
                 miLoc(try(function() return q:K2_GetActorLocation() end)), tostring(try(function() return q.bHidden end)), valid(mt) and name(mt) or "none",
-                valid(anim) and name(anim) or "none", tostring(try(function() return q.Mesh.AnimationMode end))))
+                valid(anim) and name(anim) or "none", tostring(try(function() return q.Mesh.AnimationMode end)),
+                tostring(try(function() return q.Mesh.bOnlyAllowAutonomousTickPose end)), tostring(try(function() return q.Mesh.bPauseAnims end)),
+                tostring(try(function() return q.Mesh.bNoSkeletonUpdate end))))
         end
     end
     for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do
@@ -4922,6 +4924,19 @@ function introGuestTick()
                 if g.ticked <= 5 then log("memory intro: our lead character's mesh tick was off -> on") end
             end
         end
+        -- (11-29 09:01 round 7: mesh ticking, on the intro's AnimSequencerInstance, still no motion) our character is an autonomous proxy:
+        -- its mesh's pose is ticked only by the character movement's moves (bOnlyAllowAutonomousTickPose), and the movement is off during
+        -- the intro, so the pose never advanced; on the host and in the solo round the character is the authority and its mesh ticks the
+        -- pose itself. The mesh ticks its own pose while the intro plays; the flag comes back afterwards
+        if valid(g.boundObj) and ma == g.boundTo then
+            local mesh = try(function() return g.boundObj.Mesh end)
+            if valid(mesh) and try(function() return mesh.bOnlyAllowAutonomousTickPose end) == true then
+                if g.autoPose == nil then g.autoPose = true end
+                local okp = pcall(function() mesh.bOnlyAllowAutonomousTickPose = false end)
+                g.posed = (g.posed or 0) + 1
+                if g.posed <= 5 then log("memory intro: our lead character's mesh ticks its own pose now (was only by its movement) " .. tostring(okp)) end
+            end
+        end
         -- (round 3) the host's restore hold (flying) and its release (walking) switch our movement during the intro: off again at once
         if valid(g.boundObj) and ma == g.boundTo then
             local mm = try(function() return g.boundObj.CharacterMovement.MovementMode end)
@@ -4996,6 +5011,7 @@ function introGuestTick()
         pcall(function() g.boundObj:SetActorEnableCollision(true) end)
         pcall(function() g.boundObj.CharacterMovement:SetMovementMode(1, 0) end)
         pcall(function() g.boundObj.Mesh:SetAnimationMode(g.meshMode or 0) end)
+        if g.autoPose ~= nil then pcall(function() g.boundObj.Mesh.bOnlyAllowAutonomousTickPose = g.autoPose end) end
     end
     log(string.format("memory intro: ours %s %s after %.1f s -> %d character(s) shown again%s", g.n, playing and "still plays (60 s)" or "is over", os.clock() - g.at, #g.hidden,
         valid(g.boundObj) and (", our " .. name(g.boundObj) .. " walks again") or ""))
