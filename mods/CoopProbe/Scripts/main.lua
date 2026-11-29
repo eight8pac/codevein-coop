@@ -3865,15 +3865,35 @@ end
 -- the multiplayer indicator's line (where "Sending a distress signal..." shows): our text for a few seconds, then what was there before
 hudNoticeState = nil
 function hudNotice(msg, secs)
-    -- (11-29 23:35, owner: "the message on the top left still doesnt appear and never did") the indicator line below was set and "shown"
-    -- but held "Sending a distress signal..." while he was joined: not on screen once a session runs. The game's own top-left line is
-    -- the active user message ("... has come to your aid"): UIHelper:ShowActiveUserMessage(WorldContext, Message, Duration)
-    local uih = StaticFindObject("/Script/Extensions.Default__UIHelper")
-    local pc = localPC()
-    if valid(uih) and valid(pc) then
-        local ok, e = pcall(function() uih:ShowActiveUserMessage(pc, FText(msg), secs or 6) end)
-        log("story notice: '" .. msg .. "' as the game's active user message (top left) " .. (ok and "ok" or ("ERROR " .. tostring(e):sub(1, 100))))
-        if ok then return true end
+    -- (11-29 23:35, owner: "the message on the top left still doesnt appear and never did"; 23:40: "It should appear on the top left where
+    -- the message 'A distress signal will be sent to other revenants' appears", not where "... has come to your aid" shows: that is the
+    -- middle) the indicator line below was set and "shown" but held "Sending a distress signal..." while he was joined: the game hides
+    -- the whole indicator during a session (HideMultiplayIcon). The game's own way to put a text in that line, icon included:
+    -- BP_NetworkIndicatorUIComponent_C:ShowMultiplayIcon(Message); afterwards the line goes back as it was (its text again if its icon
+    -- was showing, else HideMultiplayIcon)
+    local comp
+    for _, c in ipairs(FindAllOf("BP_NetworkIndicatorUIComponent_C") or {}) do
+        if valid(c) and not name(c):find("Default__", 1, true) then comp = c; break end
+    end
+    if comp then
+        local ind
+        for _, w in ipairs(FindAllOf("WDT_MultiplayIndicator_C") or {}) do
+            if valid(w) and not name(w):find("Default__", 1, true) then
+                if try(function() return w:IsVisible() end) then ind = w; break end
+                ind = ind or w
+            end
+        end
+        local icon = valid(ind) and try(function() return ind.MultiplayIcon end) or nil
+        local iconVis = valid(icon) and try(function() return icon:GetVisibility() end) or nil
+        local oldText = valid(ind) and try(function() return ind.NetworkStateText:GetText():ToString() end) or ""
+        local wasShown = iconVis ~= nil and iconVis ~= 1 and iconVis ~= 2   -- 1 Collapsed, 2 Hidden
+        local ok, e = pcall(function() comp:ShowMultiplayIcon(FText(msg)) end)
+        log(string.format("story notice: '%s' via the game's ShowMultiplayIcon on %s %s (before: icon visibility %s, text '%s')", msg, name(comp),
+            ok and "ok" or ("ERROR " .. tostring(e):sub(1, 100)), tostring(iconVis), oldText))
+        if ok then
+            hudNoticeState = { comp = comp, until_ = os.clock() + (secs or 6), msg = msg, wasShown = wasShown, text = oldText }
+            return true
+        end
     end
     local pick
     for _, w in ipairs(FindAllOf("WDT_MultiplayIndicator_C") or {}) do
@@ -3898,6 +3918,13 @@ function hudNoticeTick()
     local st = hudNoticeState
     if not st or os.clock() < st.until_ then return end
     hudNoticeState = nil
+    if st.comp then
+        local ok
+        if valid(st.comp) and st.wasShown and st.text ~= "" then ok = pcall(function() st.comp:ShowMultiplayIcon(FText(st.text)) end)
+        elseif valid(st.comp) then ok = pcall(function() st.comp:HideMultiplayIcon() end) end
+        log("story notice: the multiplayer line back as it was (" .. (st.wasShown and ("'" .. st.text .. "'") or "hidden") .. ") " .. tostring(ok))
+        return
+    end
     if valid(st.tb) and try(function() return st.tb:GetText():ToString() end) == st.msg then
         pcall(function() st.tb:SetText(FText(st.text)) end)
         if st.tvis then pcall(function() st.tb:SetVisibility(st.tvis) end) end
