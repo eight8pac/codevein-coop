@@ -560,6 +560,37 @@ end)
 -- NPC (host alone at 14:00, guest at 12:47, same stack). The flag diff below sees the changes anyway.
 
 -- The game's own co-op symbol sync and Haze RPCs (SDK), logged to learn when vanilla uses them in a two-player session:
+-- (11-29 22:00, story_mode=host) the conversation gate: while CoopProbe holds a story point of the host's for the guest to hear
+-- himself (plugins\CoopProgress.hold exists), the host's flags and position are collected here instead of set, and applied in the order
+-- they came once the file is gone (the position last, as the newest one; it implies the earlier main story points).
+local heldQueue, heldLogged = {}, {}
+local function gateHeld()
+    local f = io.open(PLUGINS .. "CoopProgress.hold", "r")
+    if not f then return false end
+    local s = f:read("*a") or ""; f:close()
+    return s:find("%S") ~= nil
+end
+local function gateQueue(kind, sym)
+    if kind == "pos" then
+        for i = #heldQueue, 1, -1 do if heldQueue[i].kind == "pos" then table.remove(heldQueue, i) end end
+    else
+        for _, e in ipairs(heldQueue) do if e.kind == kind and e.sym == sym then return end end
+    end
+    heldQueue[#heldQueue + 1] = { kind = kind, sym = sym }
+    local key = kind .. ":" .. sym
+    if not heldLogged[key] then heldLogged[key] = true; journal("GUEST", "held while the guest hears the host's conversation first: " .. key) end
+end
+local function gateApply()
+    if #heldQueue == 0 or gateHeld() then return end
+    local q = heldQueue
+    heldQueue, heldLogged = {}, {}
+    local pos
+    for _, e in ipairs(q) do
+        if e.kind == "flag" then pcall(setFlag, e.sym) else pos = e.sym end
+    end
+    if pos then pcall(moveProgress, pos) end
+    journal("GUEST", "released: " .. #q .. " held story change(s) applied (position " .. tostring(pos) .. ")")
+end
 -- the guest asks with ServerSetSyncedSymbols, the host answers everyone with MulticastSetSyncedSymbols (symbols, results).
 -- (11-06: ServerSetSyncedSymbols and the two FlowDiagram ones were logging only and are called from conversation scripts: see the freeze note above)
 for _, fn in ipairs({"ScenarioPlayerComponent:MulticastSetSyncedSymbols",
@@ -589,6 +620,7 @@ for _, fn in ipairs({"ScenarioPlayerComponent:MulticastSetSyncedSymbols",
         if fn:find("MulticastSetSyncedSymbols", 1, true) and parts[1] and parts[1]:find("^%[" .. FLAG_MARKER:gsub("%.", "%%.") .. ",")
            and isGuestSide() and cfg.guest_progress == "1" then
             local fl = parts[1]:match("^%[[^,]+,([^%]]+)%]")
+            if fl and iniHas("story_mode=host") and gateHeld() then gateQueue("flag", fl); fl = nil end
             if fl then
                 local ok, err = pcall(setFlag, fl)
                 if not ok then journal("GUEST", "host flag error: " .. tostring(err):sub(1, 120)) end
@@ -598,6 +630,7 @@ for _, fn in ipairs({"ScenarioPlayerComponent:MulticastSetSyncedSymbols",
         if fn:find("MulticastSetSyncedSymbols", 1, true) and parts[1] and parts[1]:find("^%[" .. MARKER:gsub("%.", "%%.") .. ",")
            and isGuestSide() and cfg.guest_progress == "1" then
             local sym = parts[1]:match("^%[[^,]+,([^,%]]+)")
+            if sym and iniHas("story_mode=host") and gateHeld() then gateQueue("pos", sym); sym = nil end
             if sym then
                 local ok, err = pcall(moveProgress, sym)
                 if not ok then journal("GUEST", "host position error: " .. tostring(err):sub(1, 120)) end
@@ -739,6 +772,7 @@ function coopLoopGT(ms, body)
     return false
 end
 coopLoopGT(DIFF_S * 1000, function()
+        if #heldQueue > 0 then pcall(gateApply) end
         if backupDone == nil and isGuestSide() and (cfg.guest_progress == "1" or cfg.guest_rewards == "1") and localPawn() then
             local t0 = os.clock()
             pcall(ensureBackup)

@@ -1795,7 +1795,7 @@ function voteLiftOwnFade()
     if c then c:write(string.format("tpfade %X 0\n", a)); c:close() end
 end
 VOTE_DIALOG_CLASSES = { "WDT_YesNoDialog_C", "WDT_CommonDialog_C" }
-function voteOpenDialog(text)
+function voteOpenDialog(text, onAnswer)
     local before = {}
     for _, cn in ipairs(VOTE_DIALOG_CLASSES) do
         for _, w in ipairs(FindAllOf(cn) or {}) do
@@ -1807,7 +1807,7 @@ function voteOpenDialog(text)
     local caller = FindFirstOf("BP_FieldIndicatorUIComponent_C")
     local uih = StaticFindObject("/Script/Extensions.Default__UIHelper")
     local ok, e = pcall(function() uih:OpenGeneralYesNoDialog(caller, FName("GeneralYesNoDialog"), 7, 0, FName("CoopTeleportVote"), "") end)
-    voteDialog = { at = os.clock(), text = text, before = before }
+    voteDialog = { at = os.clock(), text = text, before = before, onAnswer = onAnswer }
     log("teleport vote: yes/no dialog opened " .. tostring(ok) .. " (caller " .. tostring(valid(caller)) .. ", UIHelper " .. tostring(valid(uih)) .. ")" .. (ok and "" or (" " .. tostring(e):sub(1, 120))))
 end
 function voteStyle(w)
@@ -1881,7 +1881,10 @@ function voteCloseDialog()
         log("teleport vote: the vote is over -> our dialog closed " .. tostring(ok))
     end
 end
-function voteSendAnswer(host, yes)
+function voteSendAnswer(host, yes, d)
+    -- (11-29 22:00) a box opened with its own answer function (the story gate) answers there: true, false, or nil (closed / no answer)
+    if d and d.onAnswer then pcall(d.onAnswer, yes); return end
+    if yes == nil then yes = false end
     if host then voteAnswer(yes, "we")
     else log("teleport vote: our answer " .. (yes and "yes" or "no") .. " sent " .. tostring(fsToHost(17, yes and 1 or 0))) end
 end
@@ -1914,7 +1917,7 @@ function voteDialogTick(host)
         elseif now - d.at > 5 then
             log("teleport vote: no dialog widget appeared -> counted as no")
             voteDialog = nil
-            if not d.ignore then voteSendAnswer(host, false) end
+            if not d.ignore then voteSendAnswer(host, nil, d) end
         end
         return
     end
@@ -1939,7 +1942,7 @@ function voteDialogTick(host)
             if not okc then log("teleport vote: closing the dialog failed") end
         end
         voteDialog = nil
-        if not d.ignore then voteSendAnswer(host, yes) end
+        if not d.ignore then voteSendAnswer(host, yes, d) end
         return
     end
     local active = alive and try(function() return w.bIsActive end) == true
@@ -1947,12 +1950,15 @@ function voteDialogTick(host)
     if (active or inVp) and not d.seenOpen then d.seenOpen = true; log("teleport vote: dialog is open (active " .. tostring(active) .. ", in viewport " .. tostring(inVp) .. ")") end
     local closed = not alive or (d.seenOpen and not active and not inVp)
     if not closed then
-        if now - d.at > 45 then log("teleport vote: no answer from the dialog within 45 s -> closed"); voteCloseDialog(); voteDialog = nil end
+        if now - d.at > 45 then
+            log("teleport vote: no answer from the dialog within 45 s -> closed"); voteCloseDialog(); voteDialog = nil
+            if d.onAnswer then voteSendAnswer(host, nil, d) end
+        end
         return
     end
     log("teleport vote: dialog closed without a choice (cancelled) -> no" .. (d.ignore and " (vote already over, ignored)" or ""))
     voteDialog = nil
-    if not d.ignore then voteSendAnswer(host, false) end
+    if not d.ignore then voteSendAnswer(host, nil, d) end
 end
 function votePlayerName(c)
     local n = valid(c) and try(function() return c.PlayerState.PlayerName:ToString() end)
@@ -3897,15 +3903,128 @@ function stJournalPos()
     for n in tail:gmatch("\tPOSITION\t(%d+)/") do pos = tonumber(n) end
     return pos
 end
+-- (11-29 22:00, owner: "sounds good, let's go with that") story_mode=host, the conversation gate. A story conversation of the host's
+-- sets a main story point (Io -> e02150); CoopProgress used to hand it to the guest within 10 s, so his Io was "done" before he heard it.
+-- Host: a main story point its game sets while one of its own conversations runs (a _talk scene of Role 3 seen in the last 2 s) goes to
+-- the guests as CoopTalkPt:<symbol>:<npc>, before CoopProgress's own sync (0.5 s vs 2 / 10 s). Guest: the point is held
+-- (plugins\CoopProgress.hold; CoopProgress collects the host's story changes meanwhile and applies them in order once it is gone) and a
+-- Yes/No box asks: hear it yourself (yes: his NPCs keep their lines; a reminder top left every 90 s) or catch up now (no). Released when
+-- his own game sets the same point and his conversation is over, when he says no, or when a shared story scene is over (what he has
+-- seen then is past that point). All held points go together (the story line is ordered). Everyday talks (non-main flags) are not held.
+sgHolds, sgTalkSeen, sgHostSent, sgSceneRel, sgRemindAt, sgSkip = {}, nil, {}, nil, -1000, false
+os.remove(WIN64 .. "\\plugins\\CoopProgress.hold")
+function sgNpc(npc) return (npc and npc ~= "?" and (npc:sub(1, 1):upper() .. npc:sub(2))) or "a story character" end
+function sgWriteHold()
+    local p = WIN64 .. "\\plugins\\CoopProgress.hold"
+    if #sgHolds == 0 then os.remove(p); return end
+    local f = io.open(p, "w")
+    if not f then log("story gate: hold file not writable -> nothing held"); return end
+    for _, h in ipairs(sgHolds) do f:write(h.sym .. "\t" .. h.npc .. "\n") end
+    f:close()
+end
+function sgRelease(why)
+    if #sgHolds == 0 then return end
+    local list = {}
+    for _, h in ipairs(sgHolds) do list[#list + 1] = h.sym .. " (" .. sgNpc(h.npc) .. ")" end
+    sgHolds, sgSceneRel, sgSkip = {}, nil, false
+    sgWriteHold()
+    log("story gate: caught up with the host (" .. why .. "): " .. table.concat(list, ", "))
+    pcall(hudNotice, "Caught up with the host's story", 5)
+end
+function sgFlagLines(txt)
+    local now = os.clock()
+    stMainLoad()
+    local host = grRoleNow() == 3
+    for line in txt:gmatch("[^\r\n]+") do
+        local sym, who = line:match("^([^\t]+)\t?(.*)$")
+        local idx = sym and stMain and stMain[sym]
+        if idx and host then
+            local talk = sgTalkSeen and now - sgTalkSeen.at < 2 and sgTalkSeen.cls or nil
+            if talk and not sgHostSent[sym] then
+                sgHostSent[sym] = true
+                local npc = talk:match("^BP_Scenario_(%a+)_talk") or "?"
+                pcall(fsToGuests, "CoopTalkPt:" .. sym .. ":" .. npc)
+                log(string.format("story gate: our conversation %s set main story point %d (%s) -> the guests may hear it first", talk, idx, sym))
+            elseif not talk then
+                log(string.format("story gate: main story point %d (%s) set by %s, no conversation of ours -> not held", idx, sym, tostring(who)))
+            end
+        elseif sym and not host then
+            for _, h in ipairs(sgHolds) do
+                if h.sym == sym and not h.heard then
+                    h.heard = now
+                    log("story gate: our own game set " .. sym .. " (" .. sgNpc(h.npc) .. ") -> released once our conversation is over")
+                end
+            end
+        end
+    end
+end
+function sgGuestHold(sym, npc)
+    if not iniHas("story_mode=host") then return end
+    stMainLoad()
+    local idx = stMain and stMain[sym]
+    if not idx then return end
+    for _, h in ipairs(sgHolds) do if h.sym == sym then return end end
+    local pos = stJournalPos()
+    if pos and pos >= idx then log(string.format("story gate: the host's conversation point %s (%d) arrived after we already had it (position %d) -> nothing held", sym, idx, pos)); return end
+    sgHolds[#sgHolds + 1] = { sym = sym, npc = npc, idx = idx, at = os.clock() }
+    sgWriteHold()
+    log(string.format("story gate: the host's conversation with %s set %s (%d), we are at %s -> held", sgNpc(npc), sym, idx, tostring(pos)))
+    if sgSkip then sgRelease("we chose to catch up"); return end
+    if voteDialog then log("story gate: another question is open -> held without asking (the reminder follows)"); return end
+    pcall(voteOpenDialog, "The host had a story conversation you haven't heard yet (" .. sgNpc(npc) .. "). Hear it yourself?", function(yes)
+        if yes == false then
+            log("story gate: we chose to catch up now")
+            sgRelease("we chose to catch up")
+        else
+            log("story gate: we hear it ourselves" .. (yes == nil and " (no answer)" or ""))
+            sgRemindAt = os.clock()
+            pcall(hudNotice, "Behind the host's story: talk to " .. sgNpc(npc), 8)
+        end
+    end)
+end
+function sgTick()
+    if #sgHolds == 0 or grRoleNow() == 3 then return end
+    local now = os.clock()
+    -- his own conversation set a held point: released once no conversation of his has been seen for 1 s
+    local talking = sgTalkSeen and now - sgTalkSeen.at < 1
+    if not talking then
+        local keep = {}
+        for _, h in ipairs(sgHolds) do if not h.heard then keep[#keep + 1] = h end end
+        if #keep < #sgHolds then
+            if #keep == 0 then sgRelease("we heard the conversation ourselves")
+            else
+                sgHolds = keep; sgWriteHold()
+                log("story gate: one conversation heard, " .. #keep .. " still to hear")
+            end
+            return
+        end
+    end
+    -- a shared story scene is over: what we saw is past the held points
+    local r = sgSceneRel
+    if r then
+        local running = flowRunning(r.cls)
+        if running then r.seen, r.goneAt = true, nil
+        elseif r.seen then
+            r.goneAt = r.goneAt or now
+            if now - r.goneAt > 1.5 then sgRelease("the shared story scene " .. r.cls .. " is over"); return end
+        elseif now - r.at > 60 then sgSceneRel = nil end
+    end
+    if now - sgRemindAt > 90 then
+        sgRemindAt = now
+        pcall(hudNotice, "Behind the host's story: talk to " .. sgNpc(sgHolds[1].npc), 8)
+    end
+end
 function stTalkEndTick()
     pcall(hudNoticeTick)
     local ff = io.open(WIN64 .. "\\plugins\\CoopNative.flagset", "r")
     if not ff then return end
     local txt = ff:read("*a") or ""
     ff:close(); os.remove(WIN64 .. "\\plugins\\CoopNative.flagset")
+    if iniHas("story_mode=host") then pcall(sgFlagLines, txt) end
     if grRoleNow() == 3 or not iniHas("guest_story_talk_host=1") then return end
     stMainLoad()
-    for fl in txt:gmatch("[^\r\n]+") do
+    for line in txt:gmatch("[^\r\n]+") do
+        local fl = line:match("^([^\t]+)") or line
         stFlagsSet[fl] = os.clock()
         local idx = stMain and stMain[fl]
         if idx and not stNoticed[fl] and not stTalkSyms[fl] then
@@ -3930,6 +4049,7 @@ function partnerTalkScenes(now)
     if now - ptsAt < 0.5 then return end
     ptsAt = now
     pcall(stTalkEndTick)
+    if iniHas("story_mode=host") then pcall(sgTick) end
     local parts = {}
     for _, sa in ipairs(FindAllOf("ScenarioActor") or {}) do
         local cls = valid(sa) and try(function() return sa:GetClass():GetFName():ToString() end) or ""
@@ -3937,6 +4057,7 @@ function partnerTalkScenes(now)
         if (lc:find("_talk", 1, true) or lc:find("_menu", 1, true)) and #parts < 16 then
             parts[#parts + 1] = string.format("%X", try(function() return sa:GetAddress() end) or 0)
         end
+        if lc:find("_talk", 1, true) and try(function() return sa.Role end) == 3 then sgTalkSeen = { cls = cls, at = now } end
         -- (11-28, owner chose "option 2": story conversations stay with the host) on a guest, a talk scene that moves the story on
         -- (BP_Scenario_<npc>_talk_e<number>, e.g. io_talk_e02150, which sets the story flag e02150 on his PC only, so the host's Louis
         -- never got his next lines) is ended at once with a message; everyday talks (_talk_normalNN) stay his
@@ -7079,12 +7200,16 @@ pcall(function()
         local inm, inp, inb = nil, nil, nil
         if text then inm, inp, inb = text:match("^CoopIntro:([^:]+):([%d%.]+):?(.*)$") end
         if inm and iniHas("memory_intro_guest=1") then pcall(introGuestStart, inm, tonumber(inp), inb) end
+        local tps, tpn = nil, nil
+        if text then tps, tpn = text:match("^CoopTalkPt:([^:]+):(.*)$") end
+        if tps then pcall(sgGuestHold, tps, tpn) end
         local imv = text and text:match("^CoopIntroMesh:(.+)$")
         if imv and iniHas("memory_intro_guest=1") then pcall(introMeshFromHost, imv) end
         local flowPath = text and text:match("^CoopFlow:(.+)$")
         if flowPath and iniHas("story_scene_share=1") then
             flowQueue[#flowQueue + 1] = { path = flowPath, at = os.clock() }
             flowHostSeenAt[flowPath:match("%.([^%.]+)$") or flowPath] = os.clock()
+            if #sgHolds > 0 then sgSceneRel = { cls = flowPath:match("%.([^%.]+)$") or flowPath, at = os.clock() } end
             log("story scene: the host started " .. (flowPath:match("%.([^%.]+)$") or flowPath))
         end
         local busy = text and text:match("^CoopBusy:(%d)$")

@@ -4812,8 +4812,20 @@ static void st_arg(uintptr_t s, char *str, size_t n, int *nidx) {
     }
 }
 static void st_note(int i, void *c, void *st) {
-    if (InterlockedIncrement(&g_st_count[i]) > 400) return;
     uintptr_t o = (uintptr_t)c, s = (uintptr_t)st;
+    // (11-29 22:00, story_mode=host) every story point a game script sets goes to CoopProbe, before the log cap (400 calls per hook
+    // would silence it in a long session), with the setting object's name: "<symbol>\t<object>". Our own Lua calls (CoopProgress's
+    // SetGameProgress) carry no script argument here and are not written.
+    if (strstr(g_st_name[i], ":SetProgressFlag") || strstr(g_st_name[i], ":SetGameProgress")) {
+        char a0[88]; int n0 = 0; st_arg(s, a0, sizeof a0, &n0);
+        if (a0[0]) {
+            char who[128] = "-";
+            if (o && ac_is_obj(o)) ac_name(o, who, sizeof who);
+            char fp[MAX_PATH + 32]; snprintf(fp, sizeof fp, "%sCoopNative.flagset", g_dir);
+            FILE *ff = fopen(fp, "a"); if (ff) { fprintf(ff, "%s\t%s\n", a0, who); fclose(ff); }
+        }
+    }
+    if (InterlockedIncrement(&g_st_count[i]) > 400) return;
     int oi = 0, on = 0, ci = 0, fi = 0, ui = 0, un = 0, ni = 0;
     if (o && readable(o + 0x10, 0x18)) {
         oi = *(int *)(o + 0x18); on = *(int *)(o + 0x1C);
@@ -4831,11 +4843,7 @@ static void st_note(int i, void *c, void *st) {
     FILE *f = fopen(p, "a");
     if (f) { fprintf(f, "STORY:%s %d %d %d %d %d %d %d %s\n", g_st_name[i], oi, on, ci, fi, ui, un, ni, a[0] ? a : "-"); fclose(f); }
     // (11-29 11:05) every story flag this game sets goes to CoopProbe (the guest's story notice: the game's own call, not a read-back;
-    // ScenarioActor:GetProgressFlag on the guest gave false before and after the conversation had set it)
-    if (a[0] && strstr(g_st_name[i], ":SetProgressFlag")) {
-        char fp[MAX_PATH + 32]; snprintf(fp, sizeof fp, "%sCoopNative.flagset", g_dir);
-        FILE *ff = fopen(fp, "a"); if (ff) { fprintf(ff, "%s\n", a); fclose(ff); }
-    }
+    // ScenarioActor:GetProgressFlag on the guest gave false before and after the conversation had set it): written above, before the cap
 }
 // (11-27 09:12, co-op chain trace) a flow the host starts at run time (ScenarioManager:ExecuteFlowDiagram, e.g. e02000_e02100 at the
 // memory end) is replicated: its copy reached the guest 19 ms later (Role SimulatedProxy, it never starts there: BP_Scenario starts
@@ -6046,8 +6054,9 @@ static DWORD WINAPI worker(LPVOID unused) {
                 if (strcmp(g_st_name[i], "ScenarioActor:InitAsFlowDiagram") == 0 || strcmp(g_st_name[i], "ScenarioManager:PlaySpecialPoly") == 0 ||
                     strcmp(g_st_name[i], "ScenarioActor:TakeArticle") == 0 || strcmp(g_st_name[i], "ScenarioActor:LocalFadeInEx") == 0 ||
                     // (11-29 11:05) the guest's story notice: which story flags his game sets (CoopNative.flagset)
-                    (strstr(ini, "guest_story_talk_host=1") && (strcmp(g_st_name[i], "ScenarioActor:SetProgressFlag") == 0 ||
-                                                                 strcmp(g_st_name[i], "ScenarioManager:SetProgressFlag") == 0)))
+                    ((strstr(ini, "guest_story_talk_host=1") || strstr(ini, "story_mode=host")) && (strcmp(g_st_name[i], "ScenarioActor:SetProgressFlag") == 0 ||
+                                                                 strcmp(g_st_name[i], "ScenarioManager:SetProgressFlag") == 0)) ||
+                    (strstr(ini, "story_mode=host") && strcmp(g_st_name[i], "AppSaveManager:SetGameProgress") == 0))
                     install(g_st_name[i], g_st_addr[i], g_st_expect[i], g_st_det[i], (void **)&g_st_orig[i]);
         }
         if (strstr(ini, "trigger_trace=1")) {
