@@ -5019,6 +5019,18 @@ function introOtherTick(g)
                 introOtherDone[qa] = e
                 pcall(function() q:SetActorHiddenInGame(false) end)
                 introDirectApply(g, q, "the other player")
+                -- (11-29 10:02 round 16: on the guest's screen the host stood half in the floor) the host's intro puts the host's actor at
+                -- the intro's root (z 0), the sequencer makes up for that by itself; played directly, the pose sits a capsule half-height
+                -- too low (bones z 50 instead of 135). On the guest's PC the host's mesh is lifted by that height while the intro plays.
+                if grRoleNow() ~= 3 and valid(m) then
+                    local rl = try(function() return m.RelativeLocation end)
+                    local hh = try(function() return q.CapsuleComponent:GetScaledCapsuleHalfHeight() end) or 0
+                    if rl and hh > 0 then
+                        e.rel = { X = rl.X, Y = rl.Y, Z = rl.Z }
+                        local okl = pcall(function() m:K2_SetRelativeLocation({ X = rl.X, Y = rl.Y, Z = rl.Z + hh }, false, {}, true) end)
+                        log(string.format("memory intro: the host's %s mesh lifted by %.0f for the intro (%s)", name(q), hh, okl and "ok" or "ERROR"))
+                    end
+                end
             elseif valid(m) then
                 local am = try(function() return m.AnimationMode end)
                 local pl = try(function() return m:IsPlaying() end)
@@ -5039,6 +5051,7 @@ function introOtherEnd()
         if valid(e.q) then
             pcall(function() e.q.Mesh:Stop() end)
             pcall(function() e.q.Mesh:SetAnimationMode(e.mode or 0) end)
+            if e.rel then pcall(function() e.q.Mesh:K2_SetRelativeLocation(e.rel, false, {}, true) end) end
             n = n + 1
         end
         introOtherDone[k] = nil
