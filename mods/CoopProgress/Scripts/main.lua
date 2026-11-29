@@ -9,7 +9,7 @@
 -- Both copy every .sav in the game's Saved\SaveGames folder to backups\<time>\ before their first write of a
 -- game run, and write nothing if that copy fails. solo_as_guest=1 runs the guest side in solo play, for tests only.
 -- Output: the UE4SS log, plus one line per event in journal.txt next to config.txt.
--- config.txt (read at load): enabled=1 journal=1 guest_rewards=0 guest_progress=0 host_publish=0 solo_as_guest=0 guest_save=1
+-- config.txt (read at load): enabled=1 journal=1 guest_rewards=0 guest_progress=0 host_publish=0 solo_as_guest=0 guest_save=1 progress_save=1
 -- Status 2026-10-28: all of it tested in solo play only (steps 2 and 3 and the position channel with solo_as_guest=1,
 -- the channel as a loopback on one PC). Nothing has run in a two-player session yet.
 local TAG = "[CoopProgress] "
@@ -95,7 +95,7 @@ local function valid(o) return o ~= nil and try(function() return o:IsValid() en
 -- cannot catch. name() checks the object first.
 local function name(o) if not valid(o) then return "?" end return try(function() return o:GetFName():ToString() end) or "?" end
 
-local cfg = {enabled = "1", journal = "1", guest_rewards = "0", guest_progress = "0", host_publish = "0", solo_as_guest = "0", guest_save = "1"}
+local cfg = {enabled = "1", journal = "1", guest_rewards = "0", guest_progress = "0", host_publish = "0", solo_as_guest = "0", guest_save = "1", progress_save = "1"}
 local f = io.open(MOD_DIR .. "\\config.txt", "r")
 if f then
     for line in f:lines() do
@@ -273,11 +273,15 @@ end
 -- position, before the game had saved, and both were gone at his next start while ledger.txt still said "given". Every write
 -- below now asks for the game's own save a few seconds later (AppSaveManager:SaveASync on the slot GetContinueSlotIndex
 -- returns, the loaded one; solo test 11-29: the slot file was rewritten in 0.3 s with the changed flag). guest_save=0 switches it off.
-local SAVE_DELAY = 3
+-- Own progress (2026-11-29 session): the guest played 10 min alone in Home Base (position 23 -> 27, talks with Louis and the
+-- companions), the game wrote nothing in that time, and his game crashed while joining the host: all of it was lost. Any story
+-- flag the game itself changes, in any role, now asks for the same save SAVE_DELAY_OWN seconds after the last change, so the
+-- save is on disk before a join or a crash. progress_save=0 switches it off.
+local SAVE_DELAY, SAVE_DELAY_OWN = 3, 10
 local saveAt, saveWhy = nil, {}
-local function requestSave(why)
-    if cfg.guest_save == "0" then return end
-    saveAt = os.time() + SAVE_DELAY
+local function requestSave(why, delay, key)
+    if cfg[key or "guest_save"] == "0" then return end
+    saveAt = os.time() + (delay or SAVE_DELAY)
     saveWhy[#saveWhy + 1] = why
 end
 local function saveIfAsked()
@@ -287,7 +291,7 @@ local function saveIfAsked()
     local slot = try(function() return sm:GetContinueSlotIndex(p) end)
     local ok, err = false, "no slot"
     if slot then ok, err = pcall(function() sm:SaveASync(p, slot) end) end
-    journal("GUEST", string.format("save after %s: slot %s %s", table.concat(saveWhy, ", "), tostring(slot),
+    journal("SAVE", string.format("after %s: slot %s %s", table.concat(saveWhy, ", "), tostring(slot),
         ok and "started" or ("FAILED " .. tostring(err):sub(1, 100))))
     saveAt, saveWhy = nil, {}
 end
@@ -768,6 +772,7 @@ local function diffFlags()
             journal("LOAD", #changes .. " flag changes at once: new baseline")
         else
             for _, c in ipairs(changes) do journal("FLAG", c) end
+            if #changes > 0 then requestSave(#changes .. " flag change(s)", SAVE_DELAY_OWN, "progress_save") end
             if hostPublishes() then
                 for k, v in pairs(now) do
                     local fl = k:match("^BoolMap:(.+)$")

@@ -43,6 +43,9 @@ defeat symbol: no network channel is needed for bosses. On the last boss phase o
   (`AppSaveManager:SaveASync` on the slot `GetContinueSlotIndex` returns), so a guest who closes or loses his game keeps
   what the session gave him; `ledger.txt` already counts a reward as given. `guest_save=0` switches it off. Added after the
   2026-11-28 two-PC session, where the guest lost the boss weapon and his position this way.
+- In any role, a story flag the game itself changes asks for the same save 10 s after the last change, so own progress is on
+  disk before a join or a crash (2026-11-29: 10 min of solo progress in Home Base were lost to a crash while joining).
+  `progress_save=0` switches it off.
 
 Only the guest needs steps 2 and 3 on; the host can keep them off.
 
