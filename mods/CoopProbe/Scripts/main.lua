@@ -423,7 +423,12 @@ local function unlockInput()
         -- RequestUnfade (a virtual call on component + 0x120): have CoopNative make that call on the game thread.
         local fade = FindFirstOf("BP_FadeUIComponent_C")
         local addr = valid(fade) and try(function() return fade:GetAddress() end)
-        if addr and not iniHas("keep_dying=1") then   -- with keep_dying no death fade ever starts: nothing to end
+        -- (11-29 09:18) not during a memory start (our memory gate, kind 2, or our intro): this unfade also took down the memory's
+        -- loading screen on the guest 1 s before the host's lifted, and he saw the world being built
+        local ast, akind = arrRead()
+        local memHeld = giIntro ~= nil or (ast ~= 0 and akind == 2)
+        if memHeld then e = "memory start: no unfade" end
+        if addr and not iniHas("keep_dying=1") and not memHeld then   -- with keep_dying no death fade ever starts: nothing to end
             local c = io.open(WIN64 .. "\\plugins\\CoopNative.cmd", "a")
             if c then c:write(string.format("unfade %X%s\n", addr, iniHas("respawn_fade=1") and " 1.2" or "")); c:close(); e = string.format("unfade sent for 0x%X", addr) end
         else
@@ -4757,7 +4762,10 @@ end
 -- exists but never played, he stood beside the host's unanimated character). The host sends the sequence's name and position when its
 -- intro starts; his PC plays its own copy from that position (the sequence's camera takes his view), and the host's character is hidden
 -- on his screen while it plays. Which character his copy animates is traced natively (SEQ lines) for the next step.
-introSent, introAt, introScanAt = {}, nil, 0
+introSent, introAt, introScanAt, hostIntroSp = {}, nil, 0, nil
+function introHostPlaying()
+    return hostIntroSp ~= nil and valid(hostIntroSp) and try(function() return hostIntroSp:IsPlaying() end) == true
+end
 function introHostTick()
     if not iniHas("memory_intro_guest=1") or grRoleNow() ~= 3 then return end
     local st, kd = arrRead()
@@ -4774,6 +4782,7 @@ function introHostTick()
             local sp = try(function() return a.SequencePlayer end)
             if valid(sp) and try(function() return sp:IsPlaying() end) then
                 introSent[n] = true
+                hostIntroSp = sp
                 local pos = try(function() return sp:GetPlaybackPosition() end) or 0
                 -- (step 2) the binding the memory level's script set with AddBinding (our character in the lead role): its id goes along,
                 -- so his PC binds its own character to the same slot
@@ -5089,7 +5098,7 @@ function introGuestTick()
                 local ql = try(function() return q:K2_GetActorLocation() end)
                 if ml and ql and (ml.X - ql.X) ^ 2 + (ml.Y - ql.Y) ^ 2 < 5000 * 5000 then near = true end
             end
-            if near then
+            if near or iniHas("memory_intro_direct=1") then
                 -- (11-28 22:32 round 2: bound, the sequence's animation ran, but his height flipped between z 60 and 106: the sequence put
                 -- him at the floor, his own movement and collision pushed him up; the host's character is held still in its intro) his
                 -- movement and collision are off while he has the lead role, back on when the intro ends
@@ -5174,7 +5183,13 @@ function arrGateTick()
         -- (11-28 21:58, owner: "going to memory" still off) his move next to us comes before the memory sequence starts, so both PCs
         -- start it with him already beside us (rec-1128-gate5: sequences 16 ms apart, but he was moved 1.1 s later, black, then beside us)
         if gs == 2 then
-            why = arrRestoreBusy()
+            -- (11-29 09:18) the go comes when our loading screen lifts (CoopNative.memlift), so his lifts with ours; his move next to us
+            -- waits until our intro is over (memory_intro_direct), his PC plays the intro on his character where ours stands
+            local lf = io.open(WIN64 .. "\\plugins\\CoopNative.memlift", "r")
+            local lifted = lf ~= nil
+            if lf then lf:close() end
+            if not iniHas("memory_intro_direct=1") then why = arrRestoreBusy()
+            elseif not lifted and now - (arrMineAt or now) < 4 then why = "our loading screen has not lifted yet" end
             goOwn, goHis = not why, not why
         elseif gs == 1 then why = "his PC is still loading its memory"
         elseif now - (arrMineAt or now) > 5 then goOwn = true
@@ -5457,6 +5472,11 @@ function guestRestoreTick()
             -- (11-27 22:23) not while our blood code scene runs: his new character arrived on his PC in the middle of it, his view lost the
             -- scene's overlay and he saw both of us standing in the air (the scene's invisible floor); his move comes when ours ends
             local bcBusy = busySent == true
+            -- (11-29) while our memory intro plays (memory_intro_direct) his move waits too: his PC plays the intro on his character
+            if iniHas("memory_intro_direct=1") and introHostPlaying() then
+                if not e.introLogged then e.introLogged = true; log("guest restore: our memory intro plays -> his move waits until it is over") end
+                bcBusy = true
+            end
             if bcBusy and e.askedAt and not e.bcLogged then e.bcLogged = true; log("guest restore: our blood code scene runs -> his move waits until it has ended") end
             -- (11-27 23:10 round 11) his move came 0.35 s after our blood code scene ended and the game's own trip to Home Base 0.2 s later:
             -- two placeholders at once, our Home Base teleport hung in WaitingForEndStreamingLevel (no Home Base level ever requested).

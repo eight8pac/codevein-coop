@@ -874,6 +874,22 @@ static void pn_in_append(int data);
 static ULONGLONG g_arr_go_due, g_arr_ready_at, g_arr_last_upd, g_arr_start_at;
 static uintptr_t g_arr_cur;
 static LONG g_arr_state, g_arr_kind, g_arr_pub = -1, g_arr_pub_kind = -1;
+// (11-29 09:18, owner: on the guest "they don't have that one second of loading and you can actually see them phase through stuff")
+// the first unfade within 20 s after PlayMemoryResidue is this PC's memory loading screen lifting: CoopNative.memlift "<tick>" (the
+// host's CoopProbe gives the memory go at its own lift); removed at the next memory start
+static volatile LONG g_mem_lift_done = 1;
+static void mem_lift_note(void) {
+    if (g_mem_lift_done || !g_memory_start_at || GetTickCount64() - g_memory_start_at > 20000) return;
+    if (InterlockedExchange(&g_mem_lift_done, 1)) return;
+    char p[MAX_PATH + 32]; snprintf(p, sizeof p, "%sCoopNative.memlift", g_dir);
+    FILE *f = fopen(p, "w"); if (f) { fprintf(f, "%llu\n", (unsigned long long)GetTickCount64()); fclose(f); }
+    logf_("memory start: our loading screen lifts (%.1f s after the start)", (GetTickCount64() - g_memory_start_at) / 1000.0);
+}
+static void mem_lift_reset(void) {
+    char p[MAX_PATH + 32]; snprintf(p, sizeof p, "%sCoopNative.memlift", g_dir);
+    DeleteFileA(p);
+    InterlockedExchange(&g_mem_lift_done, 0);
+}
 static void arr_go_clear(void) {
     char p[MAX_PATH + 32]; snprintf(p, sizeof p, "%sCoopNative.arrgo", g_dir);
     DeleteFileA(p);
@@ -4324,6 +4340,7 @@ static void gift_note(int i, void *c, void *st) {
     if (strstr(g_gift_name[i], "PlayMemoryResidue")) {
         g_memory_at = GetTickCount64(); g_memory_start_at = g_memory_at;
         InterlockedExchange(&g_mem_solo_over, 0);
+        mem_lift_reset();
         // 2026-11-02: a second memory in the same game session (save reloaded) still had the first memory's museum actor here;
         // it was gone, so "memory end" fired 70 ms after the start (no guest memory window, a group teleport back, v5 off)
         g_museum_actor = 0;
@@ -4820,6 +4837,7 @@ static int fade_hold_take(void *ctx, uintptr_t usage, uintptr_t flag) {
 #define FADE_DETOUR(i) static uint64_t fade_det_##i(void *a, void *b, void *c, void *d, void *e, void *f, void *g, void *h) { \
     uintptr_t ret = (uintptr_t)__builtin_return_address(0); \
     if (i == 1 && fade_hold_take(a, (uintptr_t)c, (uintptr_t)d)) return 0; \
+    if (i == 1) mem_lift_note(); \
     note_cover(i, a, c); \
     uint64_t r = g_fade_orig[i](a, b, c, d, e, f, g, h); \
     if (InterlockedIncrement(&g_fade_count[i]) <= 300) \
