@@ -4803,6 +4803,10 @@ end
 function introHostTick()
     if not iniHas("memory_intro_guest=1") or grRoleNow() ~= 3 then return end
     pcall(introHostPlaceTick)
+    if hostIntroG then
+        if introHostPlaying() then pcall(introOtherTick, hostIntroG)
+        else pcall(introOtherEnd); hostIntroG = nil end
+    end
     local st, kd = arrRead()
     if st ~= 0 and kd == 2 then introAt = os.clock() end
     -- (11-29 08:50, owner: "start a round with just the guest going to the memory so you can log what animation is playing on their
@@ -4846,6 +4850,8 @@ function introHostTick()
                 -- place gets there only as a correction to his moves, and he does not move during the intro)
                 local pstr = hostIntroPlace and string.format("|%.1f,%.1f,%.1f,%.1f", hostIntroPlace.l.X, hostIntroPlace.l.Y, hostIntroPlace.l.Z, hostIntroPlace.r.Yaw) or ""
                 fsToGuests(string.format("CoopIntro:%s:%.2f:%s%s", n, pos, bstr, pstr))
+                local A1, B1, C1, D1 = bstr:match("^(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+)")
+                hostIntroG = A1 and { sp = sp, bind = { Guid = { A = tonumber(A1), B = tonumber(B1), C = tonumber(C1), D = tonumber(D1) } } } or nil
                 pcall(function() introLogSlots("our intro", introSlots(sp)) end)
                 -- the recorder (memory_intro_trace=1) follows our own intro too, also without co-op
                 if iniHas("memory_intro_trace=1") and not miAt then miAt, miLast = os.clock(), {}; log("memory intro: recording 25 s (our intro started)") end
@@ -4995,6 +5001,50 @@ function introDirectApply(g, me, why)
         okp and "ok" or ("ERROR " .. tostring(ep):sub(1, 80))))
     return okp
 end
+-- (11-29 09:55, owner: "the guest spawned beside the host, so i think we can actually just turn on the visibility for both them at
+-- this part ... he has to play his animation the guest end and vice versa the guest needs to play the animation on his end")
+-- memory_intro_together=1: during the memory intro nobody is hidden, and each PC plays the intro's animation on the other player's
+-- character too (the host's sequence animates only the host's character there, the guest's PC only his own)
+introOtherDone = {}
+function introOtherTick(g)
+    if not iniHas("memory_intro_together=1") or not g then return end
+    local mine = try(function() return localPC().Pawn:GetAddress() end)
+    for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
+        local qa = valid(q) and not name(q):find("Default__", 1, true) and try(function() return q:GetAddress() end) or nil
+        if qa and qa ~= mine then
+            local e = introOtherDone[qa]
+            local m = try(function() return q.Mesh end)
+            if not e then
+                e = { q = q, mode = (valid(m) and try(function() return m.AnimationMode end)) or 0, redo = 0 }
+                introOtherDone[qa] = e
+                pcall(function() q:SetActorHiddenInGame(false) end)
+                introDirectApply(g, q, "the other player")
+            elseif valid(m) then
+                local am = try(function() return m.AnimationMode end)
+                local pl = try(function() return m:IsPlaying() end)
+                if (am ~= 1 or pl == false) and e.redo < 8 then
+                    e.redo = e.redo + 1
+                    introDirectApply(g, q, "the other player again (" .. e.redo .. ")")
+                else
+                    local want, have = introDirectPos(g), try(function() return m:GetPosition() end)
+                    if have and math.abs(have - want) > 0.2 then pcall(function() m:SetPosition(want, false) end) end
+                end
+            end
+        end
+    end
+end
+function introOtherEnd()
+    local n = 0
+    for k, e in pairs(introOtherDone) do
+        if valid(e.q) then
+            pcall(function() e.q.Mesh:Stop() end)
+            pcall(function() e.q.Mesh:SetAnimationMode(e.mode or 0) end)
+            n = n + 1
+        end
+        introOtherDone[k] = nil
+    end
+    if n > 0 then log("memory intro: the other player's character has its own animation again (" .. n .. ")") end
+end
 function introGender(q)
     local an = valid(q) and try(function() return name(q.Mesh:GetAnimInstance()) end) or ""
     if an:find("Female", 1, true) then return "F" elseif an:find("Male", 1, true) then return "M" end
@@ -5016,8 +5066,10 @@ function introGuestStart(n, pos, bind)
     local ok, e = pcall(function() sp:Play() end)
     local ok2 = pcall(function() sp:SetPlaybackPosition((pos or 0) + 0.15) end)
     local hidden = {}
-    for _, q in ipairs(introOthers()) do
-        if pcall(function() q:SetActorHiddenInGame(true) end) then hidden[#hidden + 1] = q end
+    if not iniHas("memory_intro_together=1") then
+        for _, q in ipairs(introOthers()) do
+            if pcall(function() q:SetActorHiddenInGame(true) end) then hidden[#hidden + 1] = q end
+        end
     end
     local placeStr
     bind, placeStr = (bind or ""):match("^([^|]*)|?(.*)$")
@@ -5058,8 +5110,10 @@ function introGuestTick()
     if not g then return end
     local playing = valid(g.sp) and try(function() return g.sp:IsPlaying() end)
     if playing and os.clock() - g.at < 60 then
-        -- (step 2) the host's character stays hidden here (its hidden flag comes from the host's PC and is set back there)
-        for _, q in ipairs(introOthers()) do
+        -- (step 2) the host's character stays hidden here (its hidden flag comes from the host's PC and is set back there);
+        -- with memory_intro_together it is shown and plays the intro's animation instead
+        if iniHas("memory_intro_together=1") then pcall(introOtherTick, g) end
+        for _, q in ipairs(iniHas("memory_intro_together=1") and {} or introOthers()) do
             if not try(function() return q.bHidden end) then
                 pcall(function() q:SetActorHiddenInGame(true) end)
                 local known = false
@@ -5213,6 +5267,7 @@ function introGuestTick()
         return
     end
     for _, q in ipairs(g.hidden) do if valid(q) then pcall(function() q:SetActorHiddenInGame(false) end) end end
+    pcall(introOtherEnd)
     if valid(g.boundObj) then
         if g.direct then pcall(function() g.boundObj.Mesh:Stop() end) end
         pcall(function() g.boundObj:SetActorEnableCollision(true) end)
@@ -5653,6 +5708,8 @@ function cutsceneHideTick()
         local vt = valid(pc) and try(function() return pc:GetViewTarget() end) or nil
         local pw = valid(pc) and try(function() return pc.Pawn end) or nil
         if valid(vt) and valid(pw) and try(function() return vt:GetAddress() end) == try(function() return pw:GetAddress() end) then playing = false end
+        -- (11-29) memory_intro_together: the memory intro shows everyone
+        if playing and iniHas("memory_intro_together=1") and introHostPlaying() then playing = false end
     end
     local now = os.clock()
     if playing then
