@@ -108,6 +108,7 @@ end
 -- sticky intent, set by what the player did in this game run
 local hostSticky, guestSticky, hostName = false, false, nil
 local allowSend = false            -- read by the IsSendRescueSignal override
+local allowReceive = false         -- read by the IsReceiveRescueSignal override (hb_session=1, Home Base only)
 local publicConnections = 3        -- what the vanilla field menu passes (BP_FieldMenuUIComponent bytecode); likely unused
 local calmSince, lastCreate, lastOpen, lastSearch = nil, -1e9, -1e9, -1e9
 local lastLine, lastPawnName = "", ""
@@ -502,6 +503,9 @@ local function tick()
 
     -- un-grey the menu entry wherever hosting makes sense, also before the first (manual) signal
     allowSend = cfg.host ~= "off" and s.online and s.prohib == false and s.boss == 0
+    -- (11-29 23:45, owner: "'search for distress signals' is greyed out so i cant start it manually") at Home Base, with hb_session=1, the
+    -- menu's search for other players' signals is allowed too (the game's IsReceiveRescueSignal says no there)
+    allowReceive = s.hideout == true and s.online and hbSessionOn()
     if isCalm(s) then calmSince = calmSince or now else calmSince = nil end
     if s.pawnName ~= lastPawnName then   -- respawn or travel: wait the full settle time again
         lastPawnName = s.pawnName
@@ -538,6 +542,12 @@ local okSend, errSend = pcall(function()
         function() if allowSend then return true end end)
 end)
 log("IsSendRescueSignal override " .. (okSend and "registered" or ("FAILED " .. tostring(errSend))))
+local okRecv, errRecv = pcall(function()
+    RegisterHook("/Script/Extensions.AppSessionManager:IsReceiveRescueSignal",
+        function() if allowReceive then return true end end,
+        function() if allowReceive then return true end end)
+end)
+log("IsReceiveRescueSignal override " .. (okRecv and "registered" or ("FAILED " .. tostring(errRecv))))
 
 -- Leaving: the menu's "cancel signal" / "leave" ends in the native DestroyOnlineSessionLatent (seen
 -- 2026-10-25), while vanilla boss and wipe teardowns do not call it (session 2). Hooks on Blueprint
