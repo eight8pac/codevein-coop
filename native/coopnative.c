@@ -5699,6 +5699,63 @@ static void cw_where(uintptr_t a, char *out, size_t n) {
     }
     snprintf(out, n, "?");
 }
+// (11-29 22:10, lua_crash_lines=1, test copies) the crashes inside UE4SS are in its Lua (UE4SS v3.0.1-1181, zDEV UE4SS.pdb: lua_getiuservalue,
+// getgeneric, an IsValid's get_userdata): the Lua lines running at that moment name the code of ours that made the call. With UE4SS's own
+// lua_getstack / lua_getinfo (offsets from its pdb, first bytes checked, so another UE4SS build gets nothing): lua_State candidates from
+// the registers and the stack (Lua 5.4: tt +8 == LUA_VTHREAD 8, top +0x10, l_G +0x18, ci +0x20, stack_last +0x28, stack +0x30), up to 3,
+// up to 10 levels each: "LUA state <addr>: | <what> <short_src>:<line> <name> | ...". Once per session, the game thread only.
+#define UE4SS_LUA_GETSTACK 0xC6EC30ULL
+#define UE4SS_LUA_GETINFO 0xC6E760ULL
+typedef int (*lua_getstack_fn)(void *L, int level, void *ar);
+typedef int (*lua_getinfo_fn)(void *L, const char *what, void *ar);
+static volatile LONG g_lua_dump_done;
+static int g_lua_crash_lines = -1;
+static void cw_lua_dump(CONTEXT *c) {
+    if (InterlockedExchange(&g_lua_dump_done, 1)) return;
+    HMODULE ue = GetModuleHandleA("UE4SS.dll");
+    if (!ue) return;
+    uintptr_t b = (uintptr_t)ue;
+    static const uint8_t gs_exp[8] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74};
+    static const uint8_t gi_exp[8] = {0x48, 0x89, 0x54, 0x24, 0x10, 0x53, 0x55, 0x56};
+    if (!readable(b + UE4SS_LUA_GETSTACK, 8) || memcmp((void *)(b + UE4SS_LUA_GETSTACK), gs_exp, 8) != 0 ||
+        !readable(b + UE4SS_LUA_GETINFO, 8) || memcmp((void *)(b + UE4SS_LUA_GETINFO), gi_exp, 8) != 0) {
+        logf_("LUA: this UE4SS build differs (lua_getstack / lua_getinfo bytes) -> no Lua lines");
+        return;
+    }
+    lua_getstack_fn gs = (lua_getstack_fn)(b + UE4SS_LUA_GETSTACK);
+    lua_getinfo_fn gi = (lua_getinfo_fn)(b + UE4SS_LUA_GETINFO);
+    uintptr_t cand[80]; int nc = 0;
+    uintptr_t regs[15] = {c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi, c->Rbp, c->R8, c->R9, c->R10, c->R11, c->R12, c->R13, c->R14, c->R15};
+    for (int i = 0; i < 15; i++) cand[nc++] = regs[i];
+    for (size_t i = 0; i < 0x800 && nc < 80; i += 8) { if (!readable(c->Rsp + i, 8)) break; cand[nc++] = *(uintptr_t *)(c->Rsp + i); }
+    uintptr_t seen[3]; int ns = 0;
+    for (int i = 0; i < nc && ns < 3; i++) {
+        uintptr_t L = cand[i];
+        if (L < 0x10000 || (L & 7) || !readable(L, 0x60) || *(volatile uint8_t *)(L + 8) != 8) continue;
+        uintptr_t top = *(uintptr_t *)(L + 0x10), G = *(uintptr_t *)(L + 0x18), ci = *(uintptr_t *)(L + 0x20);
+        uintptr_t last = *(uintptr_t *)(L + 0x28), stk = *(uintptr_t *)(L + 0x30);
+        if (!G || !readable(G, 0x10) || !ci || !readable(ci, 0x40) || !stk || stk > top || top > last + 0x200) continue;
+        int dup = 0;
+        for (int j = 0; j < ns; j++) if (seen[j] == L) dup = 1;
+        if (dup) continue;
+        seen[ns++] = L;
+        char out[1100] = "";
+        uint8_t ar[256];
+        for (int lv = 0; lv < 10; lv++) {
+            memset(ar, 0, sizeof ar);
+            if (!gs((void *)L, lv, ar)) break;
+            if (!gi((void *)L, "Sln", ar)) break;
+            const char *what = *(const char **)(ar + 24), *nm = *(const char **)(ar + 8);
+            int line = *(int *)(ar + 48);
+            char ss[64]; memcpy(ss, ar + 68, 60); ss[60] = 0;
+            char one[180];
+            snprintf(one, sizeof one, " | %s %s:%d %s", (what && readable((uintptr_t)what, 2)) ? what : "?", ss, line, (nm && readable((uintptr_t)nm, 2)) ? nm : "");
+            strcat_s(out, sizeof out, one);
+        }
+        logf_("LUA state 0x%llX:%s", (unsigned long long)L, out[0] ? out : " (no levels)");
+    }
+    if (!ns) logf_("LUA: no Lua state in the registers or on the stack");
+}
 static LONG CALLBACK cw_handler(PEXCEPTION_POINTERS ep) {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_STACK_OVERFLOW &&
@@ -5759,6 +5816,9 @@ static LONG CALLBACK cw_handler(PEXCEPTION_POINTERS ep) {
         }
         logf_("CRASH stack (other modules from rsp):%s", st);
     }
+    if (g_lua_crash_lines < 0) { char li[8192]; g_lua_crash_lines = read_small_file("CoopNative.ini", li, sizeof li) && strstr(li, "lua_crash_lines=1") ? 1 : 0; }
+    if (g_lua_crash_lines == 1 && g_game_tid && GetCurrentThreadId() == g_game_tid && code == EXCEPTION_ACCESS_VIOLATION && hm && hm == GetModuleHandleA("UE4SS.dll"))
+        cw_lua_dump(c);
     if (n == 1 && g_game_tid) {   // names only once the engine runs
         g_ac_regs[0] = c->Rbx; g_ac_regs[1] = c->Rsi; g_ac_regs[2] = c->Rdi; g_ac_regs[3] = c->Rbp;
         g_ac_regs[4] = c->R12; g_ac_regs[5] = c->R13; g_ac_regs[6] = c->R14; g_ac_regs[7] = c->R15;

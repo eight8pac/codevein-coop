@@ -5566,13 +5566,38 @@ function floatRecTick()
         end
     end
 end
-function introGuestStart(n, pos, bind)
-    introHostMesh, introMeshLines = nil, 0
+-- (11-29 22:12, owner: "the memory segment was just like before (he was stuck on the floor and guest could still move)") 22:09:54.75 the
+-- host's intro message came before his memory level had loaded its intro (his "preparing (memory)" 0.8 s later): it was looked for once,
+-- "not found here", and never again. Now the message waits up to 10 s for the intro to load; once it is there, ours starts at the host's
+-- position plus the time that has passed (the host's mesh values that came meanwhile are kept).
+introPending = nil
+function introPendingTick()
+    local p = introPending
+    if not p then return end
+    local age = os.clock() - p.at
+    local got
+    for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do if valid(a) and name(a) == p.n then got = a; break end end
+    local sp = valid(got) and try(function() return got.SequencePlayer end) or nil
+    if valid(sp) then
+        introPending = nil
+        log(string.format("memory intro: the host's intro %s is loaded here now (%.1f s after its message) -> ours starts at %.2f s", p.n, age, p.pos + age))
+        pcall(introGuestStart, p.n, p.pos + age, p.bind, true)
+    elseif age > 10 then
+        introPending = nil
+        log("memory intro: the host's intro " .. p.n .. " did not load here within 10 s -> no intro on our side")
+    end
+end
+function introGuestStart(n, pos, bind, retry)
+    if not retry then introHostMesh, introMeshLines = nil, 0 end
     pcall(floatRecArm)
     local got
     for _, a in ipairs(FindAllOf("LevelSequenceActor") or {}) do if valid(a) and name(a) == n then got = a; break end end
     local sp = valid(got) and try(function() return got.SequencePlayer end) or nil
-    if not valid(sp) then log("memory intro: the host's intro " .. n .. " -> not found here") return end
+    if not valid(sp) then
+        if not retry then introPending = { n = n, pos = pos or 0, bind = bind, at = os.clock() } end
+        log("memory intro: the host's intro " .. n .. " -> not loaded here yet" .. (retry and "" or " -> waiting for it (10 s at most)"))
+        return
+    end
     local ok, e = pcall(function() sp:Play() end)
     local ok2 = pcall(function() sp:SetPlaybackPosition((pos or 0) + 0.15) end)
     local hidden = {}
@@ -6612,6 +6637,7 @@ local function groupTeleport()
     pcall(hbPhaseTick)
     pcall(memIntroTick)
     pcall(introHostTick)
+    if introPending then pcall(introPendingTick) end
     pcall(introGuestTick)
     pcall(autoBossTick)
     pcall(cutsceneHideTick)
