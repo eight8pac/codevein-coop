@@ -10927,7 +10927,9 @@ LoopAsync(200, function()
         pcall(hostGuestMeshTick)
         pcall(trigCensusTick)
         local line = worldSettled() and (try(stateLine) or "state error") or last
-        if line ~= last then log("STATE " .. line); last = line end
+        -- (11-29 10:38 guest: after a UE4SS "Ref was not function" error even this log failed every tick and took the rest of the loop
+        -- with it: no restore report, no Home Base mode, no seats) a failing line no longer stops the loop
+        if line ~= last then pcall(function() log("STATE " .. tostring(line)) end); last = line end
         local w = try(spectateWindow) or false
         writeWindow(w)
         pcall(spectateCam, w)
