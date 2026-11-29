@@ -3942,37 +3942,64 @@ function sgFlagLines(txt)
     for line in txt:gmatch("[^\r\n]+") do
         local sym, who = line:match("^([^\t]+)\t?(.*)$")
         local idx = sym and stMain and stMain[sym]
-        if idx and host then
+        -- (11-29 22:35, owner: "it sort of worked but only once ... the host still overwrites the dialogue/progress for the guest") Io's
+        -- talk sets a main point (e02150, held), Louis's talks set plain story flags (louis_normal13/14/23/25, Get_LouisBC) that went to
+        -- him at once: every story flag a conversation of ours sets is reported now (item pickups IAF_ / WAF_ stay out), with the
+        -- conversation's class so his PC asks once per conversation
+        if sym and host and not sym:find("^IAF_") and not sym:find("^WAF_") then
             local talk = sgTalkSeen and now - sgTalkSeen.at < 2 and sgTalkSeen.cls or nil
             if talk and not sgHostSent[sym] then
                 sgHostSent[sym] = true
                 local npc = talk:match("^BP_Scenario_(%a+)_talk") or "?"
-                pcall(fsToGuests, "CoopTalkPt:" .. sym .. ":" .. npc)
-                log(string.format("story gate: our conversation %s set main story point %d (%s) -> the guests may hear it first", talk, idx, sym))
-            elseif not talk then
+                pcall(fsToGuests, "CoopTalkPt:" .. sym .. ":" .. npc .. ":" .. talk)
+                log(string.format("story gate: our conversation %s set %s (%s) -> the guests may hear it first", talk, sym, idx and ("main story point " .. idx) or "story flag"))
+            elseif not talk and idx then
                 log(string.format("story gate: main story point %d (%s) set by %s, no conversation of ours -> not held", idx, sym, tostring(who)))
             end
         elseif sym and not host then
-            for _, h in ipairs(sgHolds) do
-                if h.sym == sym and not h.heard then
-                    h.heard = now
-                    log("story gate: our own game set " .. sym .. " (" .. sgNpc(h.npc) .. ") -> released once our conversation is over")
+            local group
+            for _, h in ipairs(sgHolds) do if h.sym == sym and not h.heard then group = h.talk or h.sym end end
+            if group then
+                for _, h in ipairs(sgHolds) do
+                    if (h.talk or h.sym) == group and not h.heard then h.heard = now end
                 end
+                log("story gate: our own game set " .. sym .. " -> the conversation " .. group .. " is heard, released once our conversation is over")
             end
         end
     end
 end
-function sgGuestHold(sym, npc)
+-- our own story flag store (GameProgressFlagTable BoolMap, as CoopProgress reads it): is this flag already true here?
+function sgHaveFlag(sym)
+    local t = FindFirstOf("GameProgressFlagTable")
+    if not valid(t) then return nil end
+    local have
+    pcall(function() t.BoolMap:ForEach(function(k, v)
+        if have == nil then
+            local key = try(function() return k:get():ToString() end)
+            if key == sym then have = try(function() return v:get() end) == true end
+        end
+    end) end)
+    return have
+end
+function sgGuestHold(sym, npc, talk)
     if not iniHas("story_mode=host") then return end
     stMainLoad()
     local idx = stMain and stMain[sym]
-    if not idx then return end
+    talk = (talk and talk ~= "") and talk or nil
     for _, h in ipairs(sgHolds) do if h.sym == sym then return end end
-    local pos = stJournalPos()
-    if pos and pos >= idx then log(string.format("story gate: the host's conversation point %s (%d) arrived after we already had it (position %d) -> nothing held", sym, idx, pos)); return end
-    sgHolds[#sgHolds + 1] = { sym = sym, npc = npc, idx = idx, at = os.clock() }
+    if idx then
+        local pos = stJournalPos()
+        if pos and pos >= idx then log(string.format("story gate: the host's conversation point %s (%d) arrived after we already had it (position %d) -> nothing held", sym, idx, pos)); return end
+    else
+        local have = sgHaveFlag(sym)
+        if have then log("story gate: the host's conversation flag " .. sym .. " is already set here -> nothing held"); return end
+    end
+    local sameTalk = false
+    for _, h in ipairs(sgHolds) do if talk and h.talk == talk then sameTalk = true end end
+    sgHolds[#sgHolds + 1] = { sym = sym, npc = npc, idx = idx, talk = talk, at = os.clock() }
     sgWriteHold()
-    log(string.format("story gate: the host's conversation with %s set %s (%d), we are at %s -> held", sgNpc(npc), sym, idx, tostring(pos)))
+    log(string.format("story gate: the host's conversation with %s (%s) set %s (%s) -> held", sgNpc(npc), tostring(talk), sym, idx and ("main story point " .. idx) or "story flag"))
+    if sameTalk then return end   -- the same conversation's other flags: one question per conversation
     if sgSkip then sgRelease("we chose to catch up"); return end
     if voteDialog then log("story gate: another question is open -> held without asking (the reminder follows)"); return end
     pcall(voteOpenDialog, "The host had a story conversation you haven't heard yet (" .. sgNpc(npc) .. "). Hear it yourself?", function(yes)
@@ -7231,8 +7258,9 @@ pcall(function()
         if text then inm, inp, inb = text:match("^CoopIntro:([^:]+):([%d%.]+):?(.*)$") end
         if inm and iniHas("memory_intro_guest=1") then pcall(introGuestStart, inm, tonumber(inp), inb) end
         local tps, tpn = nil, nil
-        if text then tps, tpn = text:match("^CoopTalkPt:([^:]+):(.*)$") end
-        if tps then pcall(sgGuestHold, tps, tpn) end
+        local tpt = nil
+        if text then tps, tpn, tpt = text:match("^CoopTalkPt:([^:]+):([^:]*):?(.*)$") end
+        if tps then pcall(sgGuestHold, tps, tpn, tpt) end
         local imv = text and text:match("^CoopIntroMesh:(.+)$")
         if imv and iniHas("memory_intro_guest=1") then pcall(introMeshFromHost, imv) end
         local flowPath = text and text:match("^CoopFlow:(.+)$")

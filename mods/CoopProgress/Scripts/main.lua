@@ -407,9 +407,16 @@ local PUBLISH_S = 10
 local function hostPublishes() return cfg.host_publish == "1" and (role() == "host" or (role() == "solo" and cfg.solo_as_guest == "1")) end
 local lastPublished, lastPublishAt = nil, 0
 local flagQueue = {}
+local flagQueuedAt = {}
 local function publishFlags(comp)
     while #flagQueue > 0 do
         local f = flagQueue[1]
+        -- (11-29 22:35, story_mode=host) a new flag waits 1 s, so CoopProbe's conversation report (every 0.5 s) reaches the guest first
+        if iniHas("story_mode=host") then
+            flagQueuedAt[f] = flagQueuedAt[f] or os.clock()
+            if os.clock() - flagQueuedAt[f] < 1.0 then return end
+        end
+        flagQueuedAt[f] = nil
         local ok, err = pcall(function() comp:MulticastSetSyncedSymbols({FLAG_MARKER, f}, {true, true}) end)
         if not ok then journal("HOST", "flag publish FAILED " .. tostring(err):sub(1, 100)); return end
         journal("HOST", "published flag " .. f)
