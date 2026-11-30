@@ -3833,38 +3833,55 @@ static int scene_gate_mode(void) {
     }
     return g_scene_gate;
 }
-// (11-30 19:30, Io study) which conversation a story NPC offers: the starter's StartTalkScenario (impl 0x1470920A0) asks the NPC through
-// 0x140B44580 (body 0x148D848D0) = Execute ScenarioCharacterIF:SelectTalkScenario(MenuResult, Choice) -> the conversation class in *out;
-// the NPC's Blueprint decides, and on the guest's PC it chose the host's next talk (io_normal03 while his story still stood before
-// e02150). story_mode=host: while CoopProbe holds a host conversation of that NPC for the guest, it writes plugins\CoopNative.talkoverride
-// "<npc key> <class address hex>" lines; the NPC whose name holds "_<key>" (any case) gets that class instead.
-typedef void **(*seltalk_fn)(void **out, void *npc, uint8_t menu, int choice);
-static seltalk_fn g_orig_seltalk;
-static void **detour_seltalk(void **out, void *npc, uint8_t menu, int choice) {
-    void **r = g_orig_seltalk(out, npc, menu, choice);
-    char ov[1024];
-    if (!out || !npc || !read_small_file("CoopNative.talkoverride", ov, sizeof ov) || !ov[0]) return r;
-    char nn[160]; ac_name((uintptr_t)npc, nn, sizeof nn);
-    char lower[160]; size_t i = 0;
-    for (; nn[i] && i < sizeof lower - 1; i++) lower[i] = (char)tolower((unsigned char)nn[i]);
-    lower[i] = 0;
-    char *line = ov;
-    while (line && *line) {
-        char *nl = strchr(line, '\n'); if (nl) *nl = 0;
-        char key[64]; unsigned long long addr = 0;
-        if (sscanf(line, "%63s %llx", key, &addr) == 2 && addr) {
-            char pat[72]; snprintf(pat, sizeof pat, "_%s", key);
-            for (char *p = pat; *p; p++) *p = (char)tolower((unsigned char)*p);
-            if (strstr(lower, pat) && ac_is_obj((uintptr_t)addr)) {
-                char was[160] = "-", now[160] = "?";
-                if (*out && ac_is_obj((uintptr_t)*out)) ac_name((uintptr_t)*out, was, sizeof was);
-                ac_name((uintptr_t)addr, now, sizeof now);
-                *out = (void *)(uintptr_t)addr;
-                logf_("talk override: %s (menu %u, choice %d) offered %s -> %s (a host conversation held for us)", nn, menu, choice, was, now);
-                return r;
+// (11-30 22:30, v0.355) which conversation a story NPC offers is decided by its Blueprint from the story points: Io's greeting
+// (SelectCommonGreetingScenario) offers io_talk_e02150 while EvaluateExpression("e02150") is false. On the guest that answer followed the
+// host (true right after the host's talk, while CoopProgress still held the point), so his Io offered io_normal03 and e02150 could never
+// be heard (11-30 22:25, deadlock at the scene gate). story_mode=host + story_talk_override=1: ScenarioActor::EvaluateExpression
+// (stub 0x1408A29A0 -> impl 0x146F9F970: (context, FString expression) -> bool; every story check in the Blueprints is one symbol)
+// answers false for the symbols listed in plugins\CoopNative.heldsyms, which CoopProbe writes on the guest for the host's conversation
+// points he has not heard yet. His NPCs then offer what they would offer him in single player.
+// (v0.354 hooked SelectTalkScenario 0x140B44580 instead; Io's story talk never goes through it: removed.)
+typedef uint8_t (*evalexpr_fn)(void *ctx, void *expr);
+static evalexpr_fn g_orig_evalexpr;
+static char g_held_buf[4096];
+static ULONGLONG g_held_at;
+static char g_held_logged[120];
+static ULONGLONG g_held_logged_at;
+static uint8_t detour_evalexpr(void *ctx, void *expr) {
+    ULONGLONG now = GetTickCount64();
+    if (now - g_held_at > 300) {
+        g_held_at = now;
+        if (!read_small_file("CoopNative.heldsyms", g_held_buf, sizeof g_held_buf)) g_held_buf[0] = 0;
+    }
+    if (!g_held_buf[0]) return g_orig_evalexpr(ctx, expr);
+    // the expression is read BEFORE the call: the impl consumes (frees) the FString
+    char name[120] = "";
+    uintptr_t e = (uintptr_t)expr;
+    if (e && readable(e, 16)) {
+        const uint16_t *w = *(const uint16_t **)e;
+        int n = *(int *)(e + 8);
+        if (w && n > 0 && n < 110 && readable((uintptr_t)w, (size_t)n * 2)) {
+            int k = 0;
+            for (int i = 0; i < n - 1 && k < 110; i++) {
+                if (w[i] == ' ' || w[i] == '\t') continue;
+                name[k++] = (w[i] > 32 && w[i] < 127) ? (char)w[i] : '?';
             }
+            name[k] = 0;
         }
-        line = nl ? nl + 1 : NULL;
+    }
+    uint8_t r = g_orig_evalexpr(ctx, expr);
+    if (!r || !name[0]) return r;
+    size_t ln = strlen(name);
+    for (const char *p = g_held_buf; (p = strstr(p, name)) != NULL; p += ln) {
+        char after = p[ln];
+        if ((p == g_held_buf || p[-1] == '\n') && (after == 0 || after == '\n' || after == '\r')) {
+            if (strcmp(g_held_logged, name) != 0 || now - g_held_logged_at > 10000) {
+                snprintf(g_held_logged, sizeof g_held_logged, "%s", name);
+                g_held_logged_at = now;
+                logf_("held story point: EvaluateExpression(\"%s\") -> false here (a host conversation we have not heard yet)", name);
+            }
+            return 0;
+        }
     }
     return r;
 }
@@ -6236,9 +6253,9 @@ static DWORD WINAPI worker(LPVOID unused) {
     { install("DitherHide", ADDR_DITHER_IMPL, "\x48\x85\xC9\x0F\x84\x61\x01\x00\x00\x48\x89\x74\x24\x10\x57\x48", detour_dither, (void **)&g_orig_dither);
       install("DitherApply", ADDR_DITHER_APPLY, "\xE9\xCB\x32\x96\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_dapply, (void **)&g_orig_dapply);
       install("DitherFrameCheck", ADDR_DITHER_CHECK, "\x40\x57\x48\x83\xEC\x20\x80\xB9\x14\x0A\x00\x00\x00\x48\x89\xCF", detour_dcheck, (void **)&g_orig_dcheck); } }
+    { char tini[8192]; if (read_small_file("CoopNative.ini", tini, sizeof tini) && strstr(tini, "story_mode=host") && strstr(tini, "story_talk_override=1"))
+        install("EvaluateExpression", 0x1408A29A0ULL, "\xE9\xCB\xCF\x6F\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_evalexpr, (void **)&g_orig_evalexpr); }
     { char fini[8192]; if (read_small_file("CoopNative.ini", fini, sizeof fini) && strstr(fini, "story_scene_share=1"))
-    { char tini[8192]; if (read_small_file("CoopNative.ini", tini, sizeof tini) && strstr(tini, "story_mode=host"))
-        install("SelectTalkScenario", 0x140B44580ULL, "\xE9\x4B\x03\x24\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_seltalk, (void **)&g_orig_seltalk); }
     { install("FlowExecute", ADDR_FLOW_EXEC, "\xE9\x3B\x27\x74\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_flow_exec, (void **)&g_orig_flow_exec);
       install("ModelsReady", ADDR_MODELS_READY, "\x48\x89\x5C\x24\x08\x48\x89\x6C\x24\x10\x48\x89\x74\x24\x18\x57", detour_mready, (void **)&g_orig_mready);
       install("ReadyFlagSet", ADDR_SET_READY, "\xE9\x4B\x3B\x77\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_setready, (void **)&g_orig_setready);

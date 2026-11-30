@@ -3863,7 +3863,7 @@ function stMainLoad()
     log("story notice: " .. stMainN .. " main story symbols known")
 end
 -- the multiplayer indicator's line (where "Sending a distress signal..." shows): our text for a few seconds, then what was there before
-hudNoticeState = nil
+hudNoticeState, hudOurTexts, hudLastOriginal = nil, {}, nil
 function hudNotice(msg, secs)
     -- (11-29 23:35-23:55, owner: "the message on the top left still doesnt appear and never did"; "It should appear on the top left where the
     -- message 'A distress signal will be sent to other revenants' appears") three WDT_MultiplayIndicator exist; the one on screen is the one
@@ -3873,7 +3873,7 @@ function hudNotice(msg, secs)
     -- text, visibilities and opacities go back exactly as they were.
     -- (11-30 00:05: no indicator's full name held WDT_NetworkIndicator_C) the one on screen: its widget chain (GetParent up to the top)
     -- ends in a user widget (outer of the tree's outer) that is in the viewport; every candidate is logged once
-    local real
+    local real, realOwner
     local diag = {}
     for _, w in ipairs(FindAllOf("WDT_MultiplayIndicator_C") or {}) do
         if valid(w) and not name(w):find("Default__", 1, true) then
@@ -3887,7 +3887,7 @@ function hudNotice(msg, secs)
             local inVp = (valid(owner) and try(function() return owner:IsInViewport() end) == true) or try(function() return w:IsInViewport() end) == true
             diag[#diag + 1] = string.format("%s [top %s, owner %s, in viewport %s]", tostring(try(function() return w:GetFullName() end)):sub(1, 140),
                 name(top), valid(owner) and name(owner) or "-", tostring(inVp))
-            if inVp and not real then real = w end
+            if inVp and not real then real, realOwner = w, owner end
         end
     end
     if not hudDiagDone then hudDiagDone = true; log("story notice: multiplayer indicators: " .. table.concat(diag, " || ")) end
@@ -3897,31 +3897,45 @@ function hudNotice(msg, secs)
     -- original and put it back for good)
     secs = math.min(secs or 3, 3)
     if valid(rtb) then
+        -- (11-30 22:26, owner: the host's notice "is also still permanently there") the overlap check compared two Lua wrappers of the same
+        -- widget (never equal), so the second notice took the first one's text as the original and put it back for good: compared by
+        -- address now, and a text we wrote ourselves is never taken as the original
         local prev = hudNoticeState
-        local st = { w = real, tb = rtb, until_ = os.clock() + secs, msg = msg, chain = {},
-            text = try(function() return rtb:GetText():ToString() end) or "", tvis = try(function() return rtb:GetVisibility() end) }
-        if prev and prev.chain and prev.w == real then st.text, st.tvis, st.chain = prev.text, prev.tvis, prev.chain end
+        local addr = try(function() return real:GetAddress() end)
+        local cur = try(function() return rtb:GetText():ToString() end) or ""
+        local st = { w = real, addr = addr, tb = rtb, until_ = os.clock() + secs, msg = msg, chain = {},
+            text = cur, tvis = try(function() return rtb:GetVisibility() end) }
+        if prev and prev.chain and prev.addr and prev.addr == addr then st.text, st.tvis, st.chain = prev.text, prev.tvis, prev.chain
+        elseif hudOurTexts[cur] then st.text = hudLastOriginal or "" end
+        hudOurTexts[msg] = true
+        if not hudOurTexts[st.text] then hudLastOriginal = st.text end
         local ok1 = pcall(function() rtb:SetText(FText(msg)) end)
         if st.tvis == 1 or st.tvis == 2 then pcall(function() rtb:SetVisibility(4) end) end
-        local x, steps, shown = real, 0, {}
-        while valid(x) and steps < 12 do
-            steps = steps + 1
+        -- (11-30 22:25, guest: logged as set on the on-screen indicator, "nothing hidden", but he saw nothing) the chain of parents ends at
+        -- the widget tree's root; the user widget that owns the tree (WDT_NetworkIndicator, the one in the viewport) has its own visibility
+        -- and opacity and was never looked at: it is part of the chain now, and every element's state is logged with the notice
+        local list, steps, shown, seen = {}, 0, {}, {}
+        local x = real
+        while valid(x) and steps < 12 do steps = steps + 1; list[#list + 1] = x; x = try(function() return x:GetParent() end) end
+        if valid(realOwner) then list[#list + 1] = realOwner end
+        for _, x in ipairs(list) do
             local v = try(function() return x:GetVisibility() end)
             local op = try(function() return x:GetRenderOpacity() end)
-            local e = { x = x, v = v, op = op }
+            local xa = try(function() return x:GetAddress() end)
+            local e = { x = x, xa = xa, v = v, op = op }
+            seen[#seen + 1] = name(x) .. "(" .. tostring(v) .. "/" .. (type(op) == "number" and string.format("%.2f", op) or tostring(op)) .. ")"
             if v == 1 or v == 2 then pcall(function() x:SetVisibility(4) end); e.changed = true end
             if type(op) == "number" and op < 0.1 then pcall(function() x:SetRenderOpacity(1.0) end); e.opChanged = true end
             if e.changed or e.opChanged then
                 local known = false
-                for _, k in ipairs(st.chain) do if k.x == x then known = true end end
+                for _, k in ipairs(st.chain) do if k.xa and k.xa == xa then known = true end end
                 if not known then st.chain[#st.chain + 1] = e end
-                shown[#shown + 1] = name(x) .. "(" .. tostring(v) .. "/" .. tostring(op) .. ")"
+                shown[#shown + 1] = name(x)
             end
-            x = try(function() return x:GetParent() end)
         end
         hudNoticeState = st
-        log(string.format("story notice: '%s' in the on-screen multiplayer line %s (set %s; shown for it: %s; was '%s')", msg, name(real), tostring(ok1),
-            #shown > 0 and table.concat(shown, ", ") or "nothing hidden", st.text))
+        log(string.format("story notice: '%s' in the on-screen multiplayer line %s (set %s; shown for it: %s; was '%s'; chain %s)", msg, name(real), tostring(ok1),
+            #shown > 0 and table.concat(shown, ", ") or "nothing hidden", st.text, table.concat(seen, " < ")))
         return ok1
     end
     local pick
@@ -3992,10 +4006,11 @@ sgHolds, sgTalkSeen, sgHostSent, sgSceneRel, sgRemindAt, sgSkip, sgWasInHb = {},
 os.remove(WIN64 .. "\\plugins\\CoopProgress.hold")
 os.remove(WIN64 .. "\\plugins\\CoopNative.scenegate")
 os.remove(WIN64 .. "\\plugins\\CoopNative.talkoverride")
+os.remove(WIN64 .. "\\plugins\\CoopNative.heldsyms")
 os.remove(WIN64 .. "\\plugins\\CoopNative.sceneblocked")
 function sgNpc(npc) return (npc and npc ~= "?" and (npc:sub(1, 1):upper() .. npc:sub(2))) or "a story character" end
 function sgWriteHold()
-    if grRoleNow() ~= 3 then pcall(fsToHost, 43, #sgHolds); sgReportAt = os.clock(); pcall(sgWriteOverride) end
+    if grRoleNow() ~= 3 then pcall(fsToHost, 43, #sgHolds); sgReportAt = os.clock(); pcall(sgWriteHeld) end
     local p = WIN64 .. "\\plugins\\CoopProgress.hold"
     if #sgHolds == 0 then os.remove(p); return end
     local f = io.open(p, "w")
@@ -4065,7 +4080,21 @@ function sgFlagLines(txt)
                         end
                     end
                 end
+                pcall(sgWriteHeld)
                 log("story gate: our own game set " .. sym .. " -> the conversation " .. group .. " is heard" .. (#applied > 0 and (", set here at once: " .. table.concat(applied, ", ")) or "") .. "; released once our conversation is over")
+            else
+                -- (deadlock guard) our own conversation with an NPC set something else of its own while a main point of that NPC's
+                -- conversation is held: that NPC offered another talk, so the held one cannot be heard here -> that conversation is let go
+                local mine = sgTalkSeen and now - sgTalkSeen.at < 3 and sgTalkSeen.cls or nil
+                local myNpc = mine and mine:match("^BP_Scenario_(%a+)_talk")
+                if myNpc and not sym:find("^IAF_") and not sym:find("^WAF_") then
+                    for _, h in ipairs(sgHolds) do
+                        if h.idx and not h.heard and h.npc and h.npc:lower() == myNpc:lower() and h.talk ~= mine then
+                            sgReleaseGroup(h.talk or h.sym, string.format("our %s offered %s (set %s) instead of the held %s", sgNpc(myNpc), mine, sym, tostring(h.talk)))
+                            break
+                        end
+                    end
+                end
             end
         end
     end
@@ -4083,21 +4112,19 @@ function sgHaveFlag(sym)
     end) end)
     return have
 end
--- (11-30 19:30) the main-story talk override: CoopNative swaps the class an NPC's SelectTalkScenario returns while a host conversation of
--- that NPC is held here (plugins\CoopNative.talkoverride "<npc> <class address>"), so he can hear e.g. io_talk_e02150 after the host
-function sgWriteOverride()
-    local p = WIN64 .. "\\plugins\\CoopNative.talkoverride"
+-- (11-30 22:30, v0.355) which conversation an NPC offers is its Blueprint's choice from the story points (Io's greeting: io_talk_e02150
+-- while EvaluateExpression("e02150") is false); on the guest that answer followed the host. With story_talk_override=1, CoopNative's
+-- EvaluateExpression answers false here for the points in plugins\CoopNative.heldsyms: the host's conversation points (main points and
+-- story flags) we have not heard yet. A point leaves the list the moment our own game sets it.
+function sgWriteHeld()
+    local p = WIN64 .. "\\plugins\\CoopNative.heldsyms"
     local lines = {}
-    for _, h in ipairs(sgHolds) do if h.idx and h.clsAddr and not h.heard then lines[#lines + 1] = string.format("%s %X", h.npc, h.clsAddr) end end
+    if grRoleNow() ~= 3 and iniHas("story_talk_override=1") then
+        for _, h in ipairs(sgHolds) do if not h.heard then lines[#lines + 1] = h.sym end end
+    end
     if #lines == 0 then os.remove(p); return end
     local f = io.open(p, "w")
     if f then f:write(table.concat(lines, "\n") .. "\n"); f:close() end
-end
-function sgFindClass(path)
-    if not path or path == "" then return nil end
-    local c = StaticFindObject(path)
-    if not valid(c) then pcall(function() LoadAsset(path:match("^(.-)%.") or path) end); c = StaticFindObject(path) end
-    return valid(c) and try(function() return c:GetAddress() end) or nil
 end
 function sgGuestHold(sym, npc, talk, path)
     if not iniHas("story_mode=host") then return end
@@ -4105,13 +4132,11 @@ function sgGuestHold(sym, npc, talk, path)
     local idx = stMain and stMain[sym]
     talk = (talk and talk ~= "") and talk or nil
     for _, h in ipairs(sgHolds) do if h.sym == sym then return end end
-    local clsAddr
     if idx then
-        -- (11-30 00:20, deadlock: his Io offered io_normal03, e02150 could never be heard) held only when CoopNative can offer that
-        -- conversation's class here (the talk override); otherwise not held, so the scene gate cannot wait for something he cannot hear
-        clsAddr = iniHas("story_talk_override=1") and sgFindClass(path) or nil
-        if not clsAddr then
-            log(string.format("story gate: the host's main story point %s (%d) from its conversation with %s -> not held (no class to offer here: %s)", sym, idx, sgNpc(npc), tostring(path)))
+        -- (11-30 00:20, deadlock: his Io offered io_normal03, e02150 could never be heard) a main point is held only when his game can be
+        -- told it is not set yet (story_talk_override=1, CoopNative's EvaluateExpression); otherwise the scene gate would wait for good
+        if not iniHas("story_talk_override=1") then
+            log(string.format("story gate: the host's main story point %s (%d) from its conversation with %s -> not held (story_talk_override is off)", sym, idx, sgNpc(npc)))
             return
         end
         local pos = stJournalPos()
@@ -4123,9 +4148,8 @@ function sgGuestHold(sym, npc, talk, path)
     local sameTalk = false
     for _, h in ipairs(sgHolds) do if talk and h.talk == talk then sameTalk = true end end
     sgWasInHb = sgWasInHb or sgInHomeBase()
-    sgHolds[#sgHolds + 1] = { sym = sym, npc = npc, idx = idx, talk = talk, at = os.clock(), clsAddr = clsAddr }
+    sgHolds[#sgHolds + 1] = { sym = sym, npc = npc, idx = idx, talk = talk, at = os.clock() }
     sgWriteHold()
-    if clsAddr then sgWriteOverride(); log(string.format("story gate: %s will offer %s here until we have heard it (talk override, class 0x%X)", sgNpc(npc), tostring(talk), clsAddr)) end
     log(string.format("story gate: the host's conversation with %s (%s) set %s (%s) -> held", sgNpc(npc), tostring(talk), sym, idx and ("main story point " .. idx) or "story flag"))
     if sameTalk then return end   -- the same conversation's other flags: one line per conversation
     -- (11-29 23:55, owner: "its kind of annoying how it comes up everytime i speak to someone", chose "silent hold") no box: his NPCs keep
@@ -9877,12 +9901,16 @@ function bloodCodeSyncHost()
     for pth in pairs(now) do
         if not bcKnown[pth] then
             bcKnown[pth] = true
+            -- (11-30 22:30, owner: "when the host gets the blood code, the guest gets it too ... awkward for when you get a blood code via
+            -- dialogue. make it so that dialogue blood codes like this one are gotten independently") story_mode=host: a code our game
+            -- gave during one of our conversations goes with that conversation's name; the guest's PC keeps it until he has heard it
+            local talk = iniHas("story_mode=host") and sgTalkSeen and os.clock() - sgTalkSeen.at < 4 and sgTalkSeen.cls or nil
             for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
                 if valid(c) and not try(function() return c:IsLocalController() end) then
-                    pcall(function() c:ClientMessage("CoopBC:" .. pth, FName("None"), 0) end)
+                    pcall(function() c:ClientMessage("CoopBC:" .. pth .. (talk and ("\t" .. talk) or ""), FName("None"), 0) end)
                 end
             end
-            log("blood code sync: new blood code " .. pth .. " -> sent to the guests")
+            log("blood code sync: new blood code " .. pth .. (talk and (" from our conversation " .. talk .. " -> sent to the guests for when they hear it themselves") or " -> sent to the guests"))
         end
     end
 end
@@ -9892,8 +9920,29 @@ pcall(function()
         if text and text:find("^CoopBC:") then bcIn[#bcIn + 1] = text:sub(8) end
     end)
 end)
+-- story_mode=host: a code from a host conversation waits while that conversation is held here (his own game gives it when he hears it);
+-- once nothing of it is held any more (heard, or caught up without hearing it: leaving Home Base, a shared scene) and 6 s have passed,
+-- it is given if he still does not have it
+bcTalkWait = {}
+function bcTalkWaitTick(pc, mine, helper)
+    if #bcTalkWait == 0 then return end
+    local keep = {}
+    for _, d in ipairs(bcTalkWait) do
+        local held = false
+        for _, h in ipairs(sgHolds or {}) do if h.talk == d.talk then held = true end end
+        if held or os.clock() - d.at < 6 then keep[#keep + 1] = d
+        else
+            local a = StaticFindObject(d.pth)
+            if not valid(a) then pcall(function() a = LoadAsset(d.pth) end) end
+            local had = valid(a) and try(function() return helper:IsAcquiredBloodCode(mine, a) end)
+            local ok = valid(a) and not had and pcall(function() helper:AcquireBloodCode(mine, a, true, false) end)
+            log("blood code sync: " .. d.pth .. " (the host's conversation " .. d.talk .. ") " .. (not valid(a) and "NOT FOUND" or (had and "already ours from our own conversation" or ("not heard here, given now: " .. tostring(ok)))))
+        end
+    end
+    bcTalkWait = keep
+end
 function bloodCodeSyncGuest()
-    if #bcIn == 0 then return end
+    if #bcIn == 0 and #bcTalkWait == 0 then return end
     local pc = localPC()
     local mine = valid(pc) and try(function() return pc.Pawn end) or nil
     if not valid(mine) then return end
@@ -9901,7 +9950,17 @@ function bloodCodeSyncGuest()
     -- otherwise unlock at once, so the message comes at the host's moment like in vanilla (the 2 s wait felt late, owner)
     if try(function() return pc:IsMoveInputIgnored() end) ~= false then return end
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
-    for _, pth in ipairs(bcIn) do
+    pcall(bcTalkWaitTick, pc, mine, helper)
+    if #bcIn == 0 then return end
+    local direct = {}
+    for _, e in ipairs(bcIn) do
+        local pth, talk = e:match("^([^\t]+)\t?(.*)$")
+        if pth and talk ~= "" and iniHas("story_mode=host") then
+            bcTalkWait[#bcTalkWait + 1] = { pth = pth, talk = talk, at = os.clock() }
+            log("blood code sync: " .. pth .. " came from the host's conversation " .. talk .. " -> ours when we hear it ourselves")
+        elseif pth then direct[#direct + 1] = pth end
+    end
+    for _, pth in ipairs(direct) do
         local a = StaticFindObject(pth)
         if not valid(a) then pcall(function() a = LoadAsset(pth) end) end
         local had = valid(a) and try(function() return helper:IsAcquiredBloodCode(mine, a) end)
