@@ -9041,6 +9041,13 @@ function fsHostIn()
             elseif kind == 19 then
                 local prev = rrGuest
                 rrGuest = { done = data // 2, busy = data % 2 == 1, at = os.clock() }
+                -- (11-30, Rikka's 11-29 session: after 19:01:47 every rest said "the guest's game is still loading the enemies of the last
+                -- reset") the guest's game had restarted at 19:04, so his count began at 0 again while we waited for 5+: a count that goes
+                -- DOWN is a restart of his game, and a reset we were waiting for can no longer be finished there
+                if prev and rrGuest.done < prev.done then
+                    log(string.format("rest reload: the guest's count went down (%d -> %d): his game restarted -> no longer waiting for an older reset", prev.done, rrGuest.done))
+                    rrNeed = nil
+                end
                 if (not prev or prev.done ~= rrGuest.done or prev.busy ~= rrGuest.busy) and rrLines < 150 then
                     rrLines = rrLines + 1
                     log("rest reload: the guest's game reports " .. rrGuest.done .. " reset(s) done" .. (rrGuest.busy and ", characters still in setup" or ", ready"))
