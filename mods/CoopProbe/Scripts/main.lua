@@ -2688,7 +2688,7 @@ local function tcNearest(cls, loc, filter)
     end
     return best, bd
 end
-function uiDump()
+function uiDump(suffix)
     local rows, classes, order = {}, {}, {}
     for _, w in ipairs(FindAllOf("UserWidget") or {}) do
         if valid(w) then
@@ -2706,13 +2706,25 @@ function uiDump()
         end
     end
     table.sort(rows)
-    local f = io.open(WIN64 .. "\\plugins\\CoopProbe.uidump.txt", "w")
+    -- (11-30, subtitle study) every visible text with something in it, and the widget it belongs to
+    local texts = {}
+    for _, tb in ipairs(FindAllOf("TextBlock") or {}) do
+        if #texts < 400 and valid(tb) and try(function() return tb:IsVisible() end) == true then
+            local t = try(function() return tb:GetText():ToString() end) or ""
+            if t ~= "" then
+                local ow = try(function() return tb:GetOuter():GetOuter() end)
+                texts[#texts + 1] = string.format("%s\t%s\t%s", valid(ow) and name(ow) or "-", name(tb), (t:gsub("[\r\n]+", " ")):sub(1, 90))
+            end
+        end
+    end
+    table.sort(texts)
+    local f = io.open(WIN64 .. "\\plugins\\CoopProbe.uidump" .. (suffix or "") .. ".txt", "w")
     if f then
-        f:write(table.concat(rows, "\n") .. "\n\n")
+        f:write(table.concat(rows, "\n") .. "\n\n== visible texts\n" .. table.concat(texts, "\n") .. "\n\n")
         for _, cn in ipairs(order) do f:write("== " .. cn .. "\n  " .. table.concat(classes[cn], "\n  ") .. "\n") end
         f:close()
     end
-    log("test: uidump: " .. #rows .. " widgets, " .. #order .. " game widget classes -> CoopProbe.uidump.txt")
+    log("test: uidump: " .. #rows .. " widgets, " .. #texts .. " visible texts, " .. #order .. " game widget classes -> CoopProbe.uidump" .. (suffix or "") .. ".txt")
 end
 function testCommand(c)
     if c == "uidump" then uiDump(); return end
@@ -6400,12 +6412,29 @@ function flowHostLineTick()
     end
     flowPosLast = pos
 end
+-- (11-30 23:40, owner: "he doesn't see the subtitles"; both PCs have both subtitle options on) subtitle_study=1: 3 s and 8 s after a
+-- cutscene starts playing on this PC, every widget and every visible text go to plugins\CoopProbe.uidump-cut<n>-<3|8>s.txt (both PCs)
+subStudyQ, subStudyN = {}, 0
+function subStudyTick(prev, mine, mkind, now)
+    if not iniHas("subtitle_study=1") then return end
+    if prev and prev ~= 0 and mine == 0 and mkind ~= 2 then
+        subStudyN = subStudyN + 1
+        subStudyQ[#subStudyQ + 1] = { at = now + 3, tag = "-cut" .. subStudyN .. "-3s" }
+        subStudyQ[#subStudyQ + 1] = { at = now + 8, tag = "-cut" .. subStudyN .. "-8s" }
+    end
+    local keep = {}
+    for _, q in ipairs(subStudyQ) do
+        if now >= q.at then pcall(uiDump, q.tag) else keep[#keep + 1] = q end
+    end
+    subStudyQ = keep
+end
 function arrGateTick()
     if not iniHas("arrival_sync=1") then return end
     local role = grRoleNow()
     if not role then return end
     local mine, mkind = arrRead()
     local now = os.clock()
+    pcall(subStudyTick, arrMine, mine, mkind, now)
     if role ~= 3 then
         if mine ~= arrMine or (mine ~= 0 and now - arrSentAt > 3) then
             if mine ~= arrMine then log("arrival gate: our PC is " .. arrStateText(mine) .. (mkind == 2 and " (memory)" or "") .. " -> telling the host") end
@@ -8056,6 +8085,7 @@ local function sceneRelay()
             -- (11-26 20:56) after the memory our character was let go in the air when our screen came back for the final scene (the
             -- host brings us only after it), fell and died: until we stand next to the host (3 minutes at most) the hold stays
             if text == "CoopMemoryEnd" then memEndHoldUntil = os.clock() + 180; memEndRelayAt = os.clock() end
+            memRelayInside = text == "CoopMemoryStart" and os.clock() or nil
             if text == "CoopMemoryStart" then pcall(guestWalkRelease) end
         elseif text == "CoopSkip" then
             flowSkipAt = os.clock()
@@ -8070,8 +8100,12 @@ local function sceneRelay()
                 local pw = valid(pc) and try(function() return pc.Pawn end) or nil
                 local camTaken = valid(vt) and (not valid(pw) or try(function() return vt:GetAddress() end) ~= try(function() return pw:GetAddress() end))
                 local memEnd = memEndRelayAt and os.clock() - memEndRelayAt < 3
-                if busySent == true and not memEnd then why = "our blood code scene runs"
-                elseif not camTaken and not memEnd then why = "no cutscene has our camera now" end
+                -- (11-30 23:29:48, Ridge, owner: "he was stuck in nothingness after the first skip") the host skipped its memory walk (the
+                -- game's own SkipCurrentMuseum); here it was dropped ("no cutscene has our camera"), so his memory went on while the host's
+                -- ended and its level went away around him. Inside the memory the host's skip counts: his memory skips the same way
+                local inMem = memRelayInside and os.clock() - memRelayInside < 900
+                if busySent == true and not memEnd and not inMem then why = "our blood code scene runs"
+                elseif not camTaken and not memEnd and not inMem then why = "no cutscene has our camera now" end
             end
             if on and valid(comp) and not why then local af = io.open(WIN64 .. "\\plugins\\CoopNative.allowskip", "w"); if af then af:write("1"); af:close() end end
             local ok = on and valid(comp) and not why and pcall(function() comp:RequestSkipEvent() end)
