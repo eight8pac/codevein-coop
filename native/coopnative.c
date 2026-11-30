@@ -5092,6 +5092,41 @@ static void late_note(int i, void *c, void *st) {
     }
     if (InterlockedIncrement(&g_late_count[i]) <= 100)
         logf_("LATE %s ctx=0x%llX param0=0x%llX", g_late_name[i], (unsigned long long)(uintptr_t)c, (unsigned long long)p0);
+    // (11-30 23:55, Ridge memory e06800, owner: "when you skip the first time in this particular memory, you get a cutscene of Mia
+    // seeing Nicola, then ... skip again to leave the memory") on both PCs the memory armed its leaving flow 0.4 s after the go (host
+    // 23:29:27.293, guest 27.310: SetScenarioFlowDiagram + SetEventSkipIndicator + the NoRet Nicola spawn), so the first skip left at
+    // once; in the 10-30 co-op runs it was armed only after the event (OnEventFinished -> 0.7 s -> arm). The level script reaches that
+    // from TriggerBox5's overlap or its ArchiveForceSuc event: the script frames behind this call (the caller's frame and every earlier
+    // frame found next to it) are logged with their function, object and first two locals (a BndEvt overlap: OverlappedActor, OtherActor)
+    if (strcmp(g_late_name[i], "MuseumUtilityActor:SetScenarioFlowDiagram") == 0 && st) {
+        static volatile LONG armn;
+        if (InterlockedIncrement(&armn) <= 8) {
+            uintptr_t f = (uintptr_t)st;
+            for (int depth = 0; depth < 4 && f && readable(f, 0x90); depth++) {
+                char fn[128] = "-", on[128] = "-", l0[128] = "-", l1[128] = "-";
+                uintptr_t node = *(uintptr_t *)(f + 0x10), obj = *(uintptr_t *)(f + 0x18), loc = *(uintptr_t *)(f + 0x28);
+                if (ac_is_obj(node)) ac_name(node, fn, sizeof fn);
+                if (ac_is_obj(obj)) ac_name(obj, on, sizeof on);
+                if (loc && readable(loc, 16)) {
+                    uintptr_t a0 = *(uintptr_t *)loc, a1 = *(uintptr_t *)(loc + 8);
+                    if (ac_is_obj(a0)) ac_name(a0, l0, sizeof l0);
+                    if (ac_is_obj(a1)) ac_name(a1, l1, sizeof l1);
+                }
+                logf_("memory arm frame %d: %s on %s (locals: %s, %s) code 0x%llX", depth, fn, on, l0, l1, (unsigned long long)*(uintptr_t *)(f + 0x20));
+                // the previous frame's place in FFrame differs between engine builds: take the first pointer after the flow stack that
+                // is itself a frame (readable, its node an object)
+                uintptr_t next = 0;
+                for (int off = 0x48; off <= 0x88 && !next; off += 8) {
+                    uintptr_t q = *(uintptr_t *)(f + off);
+                    if (q && q != f && readable(q, 0x30) && ac_is_obj(*(uintptr_t *)(q + 0x10)) && ac_is_obj(*(uintptr_t *)(q + 0x18))) {
+                        next = q;
+                        if (depth == 0) logf_("memory arm: previous frame found at +0x%X", off);
+                    }
+                }
+                f = next;
+            }
+        }
+    }
 }
 #define LATE_DETOUR(i) static void late_det_##i(void *c, void *st, void *r) { late_note(i, c, st); g_late_orig[i](c, st, r); }
 // MuseumUtilityActor::IsPlayerPlayable (thunk 0x140B09BD0): GetPlayerController(ctx, 0) -> its +0x388 -> a component interface
