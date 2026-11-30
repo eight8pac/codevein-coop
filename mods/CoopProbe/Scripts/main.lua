@@ -2345,6 +2345,7 @@ local function rrFinish(msg)
     rrLog("#" .. tostring(rrState and rrState.seq) .. " " .. msg .. " -> zone streaming back to the game's co-op behaviour")
     tgCmd("fieldstream 0")
     rrState = nil
+    pcall(rrFade, false, "the reset is over")
 end
 -- Guest part (2026-11-22, owner: "i tried resting twice in sucession and his game crashed"): the second reload unloaded his enemy levels
 -- 0.7 s after his game had shown them again, while their characters were still in setup ("Assertion failed: bRegistered",
@@ -2365,7 +2366,25 @@ function worldSettledAfterTravel(now)
     return true
 end
 grState, grDone, grSent, grSentAt, grLines = "idle", 0, nil, -1000, 0
+-- (12-01, owner: "when the host decides to rest, he actually sees the boss of the stage for a split second before disappearing") the rest
+-- reset reloads the enemy levels in view (single player has a fade there; the co-op rest has none), the defeated boss included until the
+-- game removes it. rest_reload_fade=1: while this PC's enemy levels reload for the reset, its screen is under the game's fade (8 s at most)
+rrFadeOnAt = nil
+function rrFade(on, why)
+    if not iniHas("rest_reload_fade=1") then return end
+    if on == (rrFadeOnAt ~= nil) then return end
+    local me = try(function() return localPC().Pawn end)
+    local ctx = valid(me) and try(function() return me:GetAddress() end) or nil
+    if not ctx then return end
+    local ok = tpfadeSendG and tpfadeSendG(ctx, on)
+    rrFadeOnAt = on and os.clock() or nil
+    log("rest reload: screen " .. (on and "under the fade" or "back") .. " (" .. why .. ") " .. tostring(ok))
+end
+function rrFadeTick()
+    if rrFadeOnAt and os.clock() - rrFadeOnAt > 8 then rrFade(false, "8 s at most") end
+end
 function restReloadGuestTick(now)
+    pcall(rrFadeTick)
     if not worldSettledAfterTravel(now) then return end
     local cur = rrEnemyLevels(false)
     local any, gone, back = false, false, true
@@ -2379,9 +2398,11 @@ function restReloadGuestTick(now)
     if f then f:close() end
     if grState == "idle" and gone then
         grState = "reloading"
+        pcall(rrFade, true, "the host's reset reloads our enemy levels")
         if grLines < 100 then grLines = grLines + 1; log("rest reload (guest): the host's reset reloads our enemy levels") end
     elseif grState == "reloading" and any and back and sc <= 0 and streamSettled(now) then
         grState, grDone = "idle", grDone + 1
+        pcall(rrFade, false, "our enemy levels are back")
         if grLines < 100 then grLines = grLines + 1; log("rest reload (guest): enemy levels back and every character set up (#" .. grDone .. ")") end
     end
     local v = grDone * 2 + ((grState == "reloading" or sc > 0) and 1 or 0)
@@ -2396,6 +2417,7 @@ function restReloadTick()
     local gsr = appGS()
     local roler = valid(gsr) and try(function() return gsr.Role end) or nil
     if roler ~= nil and roler ~= 3 then pcall(restReloadGuestTick, now); return end
+    pcall(rrFadeTick)
     if not rrState then
         local ok, why = false, "not the host"
         local gs = appGS()
@@ -2445,6 +2467,7 @@ function restReloadTick()
         local ea, en = rrEnemies()
         rrNeed = (rrGuest and rrGuest.done or 0) + 1
         rrState = { seq = seq, at = now, phase = "wait", lv = lv, names = names, ea = ea, en = en, sawClosed = false }
+        if #names > 0 then pcall(rrFade, true, "our rest reloads the enemy levels") end
         rrLog("#" .. seq .. " watching " .. (#names > 0 and table.concat(names, ", ") or "no enemy level") .. " (" .. en .. " enemies)")
         if #names == 0 then rrFinish("no enemy level loaded here"); return end
     end
@@ -6714,11 +6737,18 @@ function guestRestoreTick()
                 grList = kept
                 local staged = rest:find("S", 1, true) ~= nil
                 local check = rest:find("N", 1, true) ~= nil
+                -- (12-01 00:29:51, owner: after the first cutscene in the memory "he didnt teleport beside me until 3 seconds and when he did,
+                -- he had no control") the game's restore move after the in-memory cutscene left his character at the memory's origin
+                -- (0,0,70, 115 m away) with movement None: his own move cannot work there (our PC moves his character). Asking his PC first
+                -- (1.5 s quiet + answer) and respawning him cost 3-4 s and gave a new character without movement. Inside a memory his
+                -- existing character is put beside ours at once and set walking (memplace)
+                local memplace = check and valid(FindFirstOf("MuseumUtilityActor"))
+                if memplace then check = false end
                 local sx, sy, sz, syaw = rest:match("[SN]%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)")
-                grList[#grList + 1] = { pc = tonumber(pc, 16), old = tonumber(old, 16), at = os.clock(), staged = staged, check = check,
+                grList[#grList + 1] = { pc = tonumber(pc, 16), old = tonumber(old, 16), at = os.clock(), staged = staged, check = check, memplace = memplace,
                     spot = sx and { X = tonumber(sx), Y = tonumber(sy), Z = tonumber(sz), Yaw = tonumber(syaw) } or nil }
                 grReadyAt = nil
-                log("guest restore: " .. (check and ("our move is next to guest controller " .. pc .. " here -> asking his PC where its own character is") or staged and ("our move is far from guest controller " .. pc .. ": his old character is held where it is; his own move follows once our new character is here and his PC has loaded")
+                log("guest restore: " .. (memplace and ("inside the memory: guest controller " .. pc .. " is put beside our character once it is here") or check and ("our move is next to guest controller " .. pc .. " here -> asking his PC where its own character is") or staged and ("our move is far from guest controller " .. pc .. ": his old character is held where it is; his own move follows once our new character is here and his PC has loaded")
                     or ("the game moves guest controller " .. pc .. " with our move; his new character will be held until his PC has loaded")))
             end
         end
@@ -6733,6 +6763,32 @@ function guestRestoreTick()
         local p = valid(c) and try(function() return c.Pawn end) or nil
         local pa = valid(p) and name(p):find("BP_Player_C", 1, true) and try(function() return p:GetAddress() end) or nil
         local gm = pa and try(function() return p.CharacterMovement end) or nil
+        if e.memplace then
+            local our = try(function() return localPC().Pawn end)
+            local ol = valid(our) and name(our):find("BP_Player_C", 1, true) and try(function() return our:K2_GetActorLocation() end) or nil
+            local playing = false
+            for _, sp in ipairs(FindAllOf("LevelSequencePlayer") or {}) do
+                if valid(sp) and try(function() return sp:IsPlaying() end) then playing = true; break end
+            end
+            if ol and pa and not playing then
+                local yaw = try(function() return our:K2_GetActorRotation().Yaw end) or 0
+                local r = { Pitch = 0, Yaw = yaw, Roll = 0 }
+                local placed = "at our own spot"
+                for _, a in ipairs({ 90, -90, 180, 0, 135, -135, 45, -45 }) do
+                    local yr = math.rad(yaw + a)
+                    pcall(function() p:K2_TeleportTo({ X = ol.X + math.cos(yr) * 90, Y = ol.Y + math.sin(yr) * 90, Z = ol.Z + 5 }, r) end)
+                    if grFloorOk(p) then placed = a .. " degrees from our facing, 0.9 m from us"; break end
+                end
+                if placed == "at our own spot" then pcall(function() p:K2_TeleportTo({ X = ol.X, Y = ol.Y, Z = ol.Z + 5 }, r) end) end
+                local okm = valid(gm) and pcall(function() gm:SetMovementMode(1, 0) end)
+                log("guest restore: inside the memory " .. name(p) .. " put beside us (" .. placed .. "), walking " .. tostring(okm))
+            elseif os.clock() - e.at > 20 then
+                log("guest restore: inside the memory, our character or his did not come within 20 s -> left as he is")
+            else
+                keep[#keep + 1] = e
+            end
+            goto grnext
+        end
         if e.check and not e.staged then
             local drop = false
             if not e.checkSent then
@@ -8285,7 +8341,8 @@ function visMirrorGuest()
         local q, kind = e[1], e[2]
         local n = name(q)
         local want = visWanted[n]
-        if want and want:sub(1, 1) == kind then
+        local dupHidden = memDupHidden[try(function() return q:GetAddress() end) or 0]
+        if want and want:sub(1, 1) == kind and not dupHidden then
             local on = want:sub(2, 2) == "1"
             local key = n .. "/" .. want
             if visState(q, kind) ~= (on and "1" or "0") or (kind == "W" and not visDone[key]) then
@@ -8587,7 +8644,49 @@ local memCtlPawn, memCtlAt, memCtlLog = nil, nil, -1000
 -- ground. For 90 s after the memory window opens, every player character whose tick is off gets its tick switched back on (actor,
 -- body mesh, movement component), the step the game's own character start would have done; each one is logged once.
 memWinAt, floatFixed, floatCheckAt, floatZ = nil, {}, -1000, nil
+-- (12-01 00:29:55) after the host's move his new character kept movement None (0) and he had no control: inside a memory (the host's
+-- CoopMemoryStart..End), our own character in None for 1 s outside any cutscene is set walking
+memOwnAt, memOwnNone = -1000, nil
+function memOwnMoveFix()
+    if not (memRelayInside and os.clock() - memRelayInside < 900) or giIntro or os.clock() - memOwnAt < 0.5 then return end
+    memOwnAt = os.clock()
+    local me = try(function() return localPC().Pawn end)
+    local cm = valid(me) and name(me):find("BP_Player_C", 1, true) and try(function() return me.CharacterMovement end) or nil
+    if not valid(cm) or try(function() return cm.MovementMode end) ~= 0 then memOwnNone = nil; return end
+    for _, sp in ipairs(FindAllOf("LevelSequencePlayer") or {}) do
+        if valid(sp) and try(function() return sp:IsPlaying() end) then memOwnNone = nil; return end
+    end
+    memOwnNone = memOwnNone or os.clock()
+    if os.clock() - memOwnNone < 1 then return end
+    memOwnNone = nil
+    local ok = pcall(function() cm:SetMovementMode(1, 0) end)
+    log("memory control: our character " .. name(me) .. " had no movement mode (None) outside a cutscene for 1 s -> walking " .. tostring(ok))
+end
+-- (12-01 00:29:52, owner: "saw two stone nicolas") his own memory spawned its Nicola (role 3) and the host's copy arrived too (role 1):
+-- inside a memory, a scenario character of the host's whose class we have spawned ourselves is hidden here (ours plays our memory)
+memDupAt, memDupHidden = -1000, {}
+function memDupTick()
+    if not (memRelayInside and os.clock() - memRelayInside < 900) or os.clock() - memDupAt < 1 then return end
+    memDupAt = os.clock()
+    local own, rep = {}, {}
+    for _, q in ipairs(FindAllOf("ScenarioCharacter") or {}) do
+        if valid(q) and not name(q):find("Default__", 1, true) then
+            local cls = try(function() return q:GetClass():GetFName():ToString() end)
+            local role = try(function() return q.Role end)
+            if cls and role == 3 then own[cls] = true elseif cls and role == 1 then rep[#rep + 1] = { q = q, cls = cls } end
+        end
+    end
+    for _, e in ipairs(rep) do
+        if own[e.cls] then
+            local a = try(function() return e.q:GetAddress() end)
+            if try(function() return e.q.bHidden end) ~= true then pcall(function() e.q:SetActorHiddenInGame(true) end) end
+            if a and not memDupHidden[a] then memDupHidden[a] = true; log("memory: the host's " .. name(e.q) .. " hidden here (our own " .. e.cls .. " plays our memory)") end
+        end
+    end
+end
 function memoryFloatFix()
+    pcall(memOwnMoveFix)
+    pcall(memDupTick)
     if not memWinAt or os.clock() - memWinAt > 90 or os.clock() - floatCheckAt < 1 then return end
     -- (11-28 22:38 intro round 3) not while our memory intro plays: it switched our lead character's movement back on (tick off ->
     -- movement true) and the host's (hidden) one to walking, and the intro's character went up and down
