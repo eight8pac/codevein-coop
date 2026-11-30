@@ -11805,6 +11805,36 @@ local function probeCommands()
         local p = try(function() return localPC().Pawn end)
         local d = valid(p) and try(function() return p.Death end) or nil
         log(string.format("deathvt: pawn %X death %X", valid(p) and p:GetAddress() or 0, valid(d) and d:GetAddress() or 0))
+    elseif c == "starters" then
+        -- (11-30 study: which talk a main-story NPC offers follows the host's world; NPCs have several ScenarioStarters and one is
+        -- elected) every conversation starter here: name, class, owner, elected, state, role, hidden, place; and every scenario actor
+        local n = 0
+        for _, st in ipairs(FindAllOf("ScenarioStarter") or {}) do
+            if valid(st) and not name(st):find("Default__", 1, true) then
+                n = n + 1
+                local cls = try(function() return st:GetClass():GetFName():ToString() end) or "?"
+                local own = try(function() return st:GetOwner() end)
+                local par = try(function() return st:GetAttachParentActor() end)
+                local l = try(function() return st:K2_GetActorLocation() end)
+                log(string.format("starters: %s (%s) owner %s attach %s elected %s state %s role %s hidden %s at %s", name(st), cls,
+                    valid(own) and name(own) or "-", valid(par) and name(par) or "-", tostring(try(function() return st.bElected end)),
+                    tostring(try(function() return st.State end)), tostring(try(function() return st.Role end)),
+                    tostring(try(function() return st.bHidden end)), l and string.format("%.0f,%.0f,%.0f", l.X, l.Y, l.Z) or "?"))
+            end
+        end
+        local m = 0
+        for _, sa in ipairs(FindAllOf("ScenarioActor") or {}) do
+            if valid(sa) and not name(sa):find("Default__", 1, true) then
+                local cls = try(function() return sa:GetClass():GetFName():ToString() end) or "?"
+                if cls:find("_talk", 1, true) or cls:find("_menu", 1, true) then
+                    m = m + 1
+                    local own = try(function() return sa:GetOwner() end)
+                    log(string.format("starters: scenario %s (%s) owner %s role %s hidden %s", name(sa), cls, valid(own) and name(own) or "-",
+                        tostring(try(function() return sa.Role end)), tostring(try(function() return sa.bHidden end))))
+                end
+            end
+        end
+        log("starters: " .. n .. " starter(s), " .. m .. " talk/menu scenario actor(s)")
     elseif c == "baseinfo" then
         -- Home Base mode research (item 1): the game's "restricted action in base" info (weapon visibility, attack, dash, menu, ...)
         -- per player, plus the field manager's IsInHideout and each player's anim instance bIsBaseMode
