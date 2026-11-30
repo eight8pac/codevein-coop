@@ -3904,6 +3904,17 @@ static uint8_t detour_flow_exec(void *ctx, void *cls) {
             char g[16];
             if (read_small_file("CoopNative.scenegate", g, sizeof g) && g[0] == '1') who = "host";
         }
+        // (11-30 22:50, owner: "his screen was just stuck and then after my loading screen was gone, the cutscene started without him")
+        // the host's shared e02175 reached him 2.3 s after his last press on Louis, so this gate took it for his own start and refused it
+        // (ExecuteFlowDiagram false at 22:50:08); the host's preparation gave up waiting and played it alone. A scene the partner shares
+        // is started by CoopProbe, which names it in plugins\CoopNative.sceneallow for the moment of the call: never blocked.
+        if (who) {
+            char al[512];
+            if (read_small_file("CoopNative.sceneallow", al, sizeof al) && al[0] && strstr(al, cn)) {
+                logf_("FLOW ExecuteFlowDiagram %s.%s: the partner's shared scene -> not held by story_scene_gate (%s; our press %lld ms before)", pn, cn, who, talk_ms);
+                who = NULL;
+            }
+        }
         if (who) {
             logf_("FLOW ExecuteFlowDiagram %s.%s NOT started (story_scene_gate, %s; our press %lld ms before)", pn, cn, who, talk_ms);
             char bp[MAX_PATH + 32]; snprintf(bp, sizeof bp, "%sCoopNative.sceneblocked", g_dir);

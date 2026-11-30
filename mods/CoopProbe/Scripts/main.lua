@@ -3920,7 +3920,8 @@ function hudNotice(msg, secs)
         if valid(realOwner) then list[#list + 1] = realOwner end
         for _, x in ipairs(list) do
             local v = try(function() return x:GetVisibility() end)
-            local op = try(function() return x:GetRenderOpacity() end)
+            -- (11-30 22:50: GetRenderOpacity answered nil for every element on the guest; UE 4.18 has no getter) the property itself
+            local op = try(function() return x:GetRenderOpacity() end) or try(function() return x.RenderOpacity end)
             local xa = try(function() return x:GetAddress() end)
             local e = { x = x, xa = xa, v = v, op = op }
             seen[#seen + 1] = name(x) .. "(" .. tostring(v) .. "/" .. (type(op) == "number" and string.format("%.2f", op) or tostring(op)) .. ")"
@@ -4007,6 +4008,7 @@ os.remove(WIN64 .. "\\plugins\\CoopProgress.hold")
 os.remove(WIN64 .. "\\plugins\\CoopNative.scenegate")
 os.remove(WIN64 .. "\\plugins\\CoopNative.talkoverride")
 os.remove(WIN64 .. "\\plugins\\CoopNative.heldsyms")
+os.remove(WIN64 .. "\\plugins\\CoopNative.sceneallow")
 os.remove(WIN64 .. "\\plugins\\CoopNative.sceneblocked")
 function sgNpc(npc) return (npc and npc ~= "?" and (npc:sub(1, 1):upper() .. npc:sub(2))) or "a story character" end
 function sgWriteHold()
@@ -6314,7 +6316,12 @@ function flowGuestStart(path, cls, whose)
         clsObj = StaticFindObject(path)
     end
     if not valid(clsObj) then log("story scene: " .. cls .. " -> class not found here (" .. path .. "), not started") return end
+    -- (11-30 22:50) the partner's scene is named for CoopNative's story_scene_gate during the call, so it is never taken for one our own
+    -- conversation starts (his press on Louis 2.3 s before had made the gate refuse the host's e02175 here)
+    local ap = WIN64 .. "\\plugins\\CoopNative.sceneallow"
+    local af = io.open(ap, "w"); if af then af:write(cls .. "\n"); af:close() end
     local okx, rx = pcall(function() return sm:ExecuteFlowDiagram(pc, clsObj) end)
+    os.remove(ap)
     flowLastAt = os.clock()
     if okx and rx and grRoleNow() ~= 3 then flowShared = { cls = cls, at = os.clock(), prep = false, done = false } end
     log(string.format("story scene: %s %s -> started here (our conversation open %s, quit %s; ExecuteFlowDiagram %s)", whose or "the host's", cls, tostring(playing), quit,
