@@ -6142,7 +6142,16 @@ function flowGuestEnd(why)
     local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
     local del = 0
     for _, o in ipairs(FindAllOf(sh.cls) or {}) do
-        if valid(o) and not name(o):find("Default__", 1, true) and pcall(function() sm:DeleteFlowDiagram(pc, o) end) then del = del + 1 end
+        -- only our own copy (role 3); the host's replicated one is not ours to delete
+        if valid(o) and not name(o):find("Default__", 1, true) and try(function() return o.Role end) == 3
+           and pcall(function() sm:DeleteFlowDiagram(pc, o) end) then del = del + 1 end
+    end
+    -- (11-30 23:30:15, Ridge: the stale e06900_Suc copy was ended with DestoryLargePoly + ForceQuitScenario + screen lift while the
+    -- e07000 cutscene played) when another scene of ours runs, only our stale copy is deleted
+    local other = flowOtherLocalRunning(sh.cls)
+    if other then
+        log(string.format("story scene: our copy of %s did not play (%s) -> %d flow(s) deleted; %s runs here, so its cutscene and screen are left alone", sh.cls, why, del, other))
+        return
     end
     local okd = pcall(function() sm:DestoryLargePoly(pc) end)
     local okq = valid(pawn) and pcall(function() sm:ForceQuitScenario(pawn, 0) end)
@@ -6294,7 +6303,7 @@ function flowShareTick()
                 log(string.format("story scene: the guest's %s is %.1f s old -> dropped", cls, age))
             elseif coopLoading then
                 log("story scene: the guest's " .. cls .. " while we load -> left to our level")
-            elseif flowRunning(cls) then
+            elseif flowRunning(cls, true) then
                 log("story scene: the guest's " .. cls .. " is already running here -> nothing to do")
             else
                 pcall(flowGuestStart, q.path, cls, "the guest's")
@@ -6315,9 +6324,13 @@ function flowShareTick()
             keep[#keep + 1] = q
         elseif age > 8 then
             log(string.format("story scene: %s from the host is %.1f s old -> dropped", cls, age))
+        elseif flowSkipAt and flowSkipAt >= q.at then
+            -- (11-30 23:29:48, Ridge: the host's e06900_Suc ended 2 ms after its start, the guest started his copy 1.2 s later, on top of
+            -- e07000) a scene the host ended before our copy started is not started here
+            log(string.format("story scene: %s from the host was over there before our copy started (ended %.1f s after it came) -> not started", cls, flowSkipAt - q.at))
         elseif coopLoading then
             log("story scene: " .. cls .. " from the host while we load -> left to our level")
-        elseif flowRunning(cls) then
+        elseif flowRunning(cls, true) then
             log("story scene: " .. cls .. " is already running here -> nothing to do")
         else
             pcall(flowGuestStart, q.path, cls)
@@ -6325,11 +6338,22 @@ function flowShareTick()
     end
     flowQueue = keep
 end
-function flowRunning(cls)
+-- (11-30 23:30, Ridge round: the host's post-memory e07000 never played on the guest) the host's copy of a scene actor replicates to
+-- the guest (role 1; CoopNative's guest_flow_dedupe keeps it out of his scenario manager), and this check took it for his own running
+-- copy: "e07000 is already running here -> nothing to do". localOnly: only copies his own game spawned (role 3) count.
+function flowRunning(cls, localOnly)
     for _, o in ipairs(FindAllOf(cls) or {}) do
-        if valid(o) and not name(o):find("Default__", 1, true) then return true end
+        if valid(o) and not name(o):find("Default__", 1, true) and (not localOnly or try(function() return o.Role end) == 3) then return true end
     end
     return false
+end
+-- another story scene of our own game runs (not cls)
+function flowOtherLocalRunning(cls)
+    for _, o in ipairs(FindAllOf("ScenarioActor") or {}) do
+        local c = valid(o) and try(function() return o:GetClass():GetFName():ToString() end) or ""
+        if c ~= cls and c:find("^BP_ScenarioFlowDiagram_") and not name(o):find("Default__", 1, true) and try(function() return o.Role end) == 3 then return c end
+    end
+    return nil
 end
 function flowGuestStart(path, cls, whose)
     flowOursAt[cls] = os.clock()
