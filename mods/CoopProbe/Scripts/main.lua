@@ -3914,7 +3914,8 @@ function hudNotice(msg, secs)
         -- (11-30 22:25, guest: logged as set on the on-screen indicator, "nothing hidden", but he saw nothing) the chain of parents ends at
         -- the widget tree's root; the user widget that owns the tree (WDT_NetworkIndicator, the one in the viewport) has its own visibility
         -- and opacity and was never looked at: it is part of the chain now, and every element's state is logged with the notice
-        local list, steps, shown, seen = {}, 0, {}, {}
+        -- (11-30 22:55, owner: he still saw nothing; every element's opacity had read nil) the text block itself is in the list too
+        local list, steps, shown, seen = { rtb }, 0, {}, {}
         local x = real
         while valid(x) and steps < 12 do steps = steps + 1; list[#list + 1] = x; x = try(function() return x:GetParent() end) end
         if valid(realOwner) then list[#list + 1] = realOwner end
@@ -3926,7 +3927,10 @@ function hudNotice(msg, secs)
             local e = { x = x, xa = xa, v = v, op = op }
             seen[#seen + 1] = name(x) .. "(" .. tostring(v) .. "/" .. (type(op) == "number" and string.format("%.2f", op) or tostring(op)) .. ")"
             if v == 1 or v == 2 then pcall(function() x:SetVisibility(4) end); e.changed = true end
-            if type(op) == "number" and op < 0.1 then pcall(function() x:SetRenderOpacity(1.0) end); e.opChanged = true end
+            if type(op) == "number" and op < 0.1 then
+                if not pcall(function() x:SetRenderOpacity(1.0) end) then pcall(function() x.RenderOpacity = 1.0 end) end
+                e.opChanged = true
+            end
             if e.changed or e.opChanged then
                 local known = false
                 for _, k in ipairs(st.chain) do if k.xa and k.xa == xa then known = true end end
@@ -3970,7 +3974,7 @@ function hudNoticeTick()
         for _, e in ipairs(st.chain) do
             if valid(e.x) then
                 if e.changed and e.v then pcall(function() e.x:SetVisibility(e.v) end) end
-                if e.opChanged and e.op then pcall(function() e.x:SetRenderOpacity(e.op) end) end
+                if e.opChanged and e.op then if not pcall(function() e.x:SetRenderOpacity(e.op) end) then pcall(function() e.x.RenderOpacity = e.op end) end end
             end
         end
         log("story notice: the on-screen multiplayer line back as it was ('" .. tostring(st.text) .. "', " .. #st.chain .. " parent(s) put back)")
@@ -4156,7 +4160,9 @@ function sgGuestHold(sym, npc, talk, path)
     if sameTalk then return end   -- the same conversation's other flags: one line per conversation
     -- (11-29 23:55, owner: "its kind of annoying how it comes up everytime i speak to someone", chose "silent hold") no box: his NPCs keep
     -- their lines until he talks to them; one line in the top-left multiplayer line per conversation
-    pcall(hudNotice, "New conversation: " .. sgNpc(npc), 6)
+    -- (11-30 22:55, owner: "i think its fine if he doesnt see the 'new conversation' thing. i think 'the host has to start this scene' is
+    -- sufficient") no notice for a held conversation; logged only
+    log("story gate: no notice for the held conversation with " .. sgNpc(npc) .. " (owner's choice)")
 end
 -- (11-30 00:15) story_scene_gate: the host keeps plugins\CoopNative.scenegate "1" while the guest reports held conversations (block mode;
 -- a report older than 20 s counts as none), and both show the message for a scene start CoopNative refused
