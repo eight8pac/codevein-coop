@@ -6415,8 +6415,27 @@ end
 -- (11-30 23:40, owner: "he doesn't see the subtitles"; both PCs have both subtitle options on) subtitle_study=1: 3 s and 8 s after a
 -- cutscene starts playing on this PC, every widget and every visible text go to plugins\CoopProbe.uidump-cut<n>-<3|8>s.txt (both PCs)
 subStudyQ, subStudyN = {}, 0
+-- (12-01) the cutscene subtitles are WDT_CommonDramaDialogWindow's: SetSpeechText -> Speech.Text, ShowCaption/HideCaption -> CaptionSizeBox
+-- (story/code); its text widget is not a TextBlock, so the dumps missed it. Every change of each window's speech text and visibilities
+subDramaLast = {}
+function subDramaTick()
+    for _, w in ipairs(FindAllOf("WDT_CommonDramaDialogWindow_C") or {}) do
+        if valid(w) and not name(w):find("Default__", 1, true) then
+            local sp = try(function() return w.Speech end)
+            local tw = valid(sp) and try(function() return sp.Text end)
+            local txt = valid(tw) and (try(function() return tw:GetText():ToString() end) or try(function() return tw.Text:ToString() end)) or "?"
+            local cap = try(function() return w.CaptionSizeBox end)
+            local line = string.format("viewport %s visible %s | speech vis %s '%s' | caption vis %s", tostring(try(function() return w:IsInViewport() end)),
+                tostring(try(function() return w:IsVisible() end)), tostring(valid(sp) and try(function() return sp:GetVisibility() end)),
+                tostring(txt):gsub("[\r\n]+", " "):sub(1, 80), tostring(valid(cap) and try(function() return cap:GetVisibility() end)))
+            local k = name(w)
+            if subDramaLast[k] ~= line then subDramaLast[k] = line; log("subtitle study: " .. k .. " " .. line) end
+        end
+    end
+end
 function subStudyTick(prev, mine, mkind, now)
     if not iniHas("subtitle_study=1") then return end
+    pcall(subDramaTick)
     if prev and prev ~= 0 and mine == 0 and mkind ~= 2 then
         subStudyN = subStudyN + 1
         subStudyQ[#subStudyQ + 1] = { at = now + 3, tag = "-cut" .. subStudyN .. "-3s" }
@@ -6586,7 +6605,11 @@ function guestRestoreTick()
                 end
             end
             local mode = ml and try(function() return me.CharacterMovement.MovementMode end) or nil
-            local code = (ml and best and best > 40 and 1 or 0) + (ml and mode == 0 and 2 or 0)
+            -- (12-01, owner: the move after the first cutscene in the memory "didn't follow the rule of 'when inside memory, after host has
+            -- been forcibly moved somewhere, the guest follows beside him'") 23:59:50 he stood 10 m away, under the 40 m of the field rule:
+            -- inside a memory more than 3 m counts as not with the host
+            local far = (memRelayInside and os.clock() - memRelayInside < 900) and 3 or 40
+            local code = (ml and best and best > far and 1 or 0) + (ml and mode == 0 and 2 or 0)
             fsToHost(32, code)
             log(string.format("guest restore: the host asked where our character is: %s at %s, %s m from the host's, movement %s -> %s",
                 valid(me) and name(me) or "none", ml and string.format("%.0f,%.0f,%.0f", ml.X, ml.Y, ml.Z) or "-", best and string.format("%.0f", best) or "?",
@@ -7772,8 +7795,18 @@ function memoryBaseLog()
         if valid(q) then
             local loc = try(function() return q:K2_GetActorLocation() end)
             local cm = try(function() return q.CharacterMovement end)
-            log(string.format("memory base: %s role=%s z=%s moveMode=%s base=%s", name(q), tostring(try(function() return q.Role end)),
-                tostring(loc and math.floor(loc.Z)), tostring(valid(cm) and try(function() return cm.MovementMode end)), baseOf(q)))
+            -- (12-01, owner: "he was floating in the air at the start (although for the guest he was on the floor)") his capsule stood on the
+            -- floor on the host's PC (z 100, walking): the mesh against the capsule, the character's base offset and the capsule size
+            local mesh = try(function() return q.Mesh end)
+            local mz = valid(mesh) and try(function() return mesh:K2_GetComponentLocation().Z end)
+            local rz = valid(mesh) and try(function() return mesh.RelativeLocation.Z end)
+            local bz = try(function() return q.BaseTranslationOffset.Z end)
+            local cap = try(function() return q.CapsuleComponent end)
+            local hh = valid(cap) and try(function() return cap:GetScaledCapsuleHalfHeight() end)
+            local function f1(v) return type(v) == "number" and string.format("%.1f", v) or "?" end
+            log(string.format("memory base: %s role=%s z=%s moveMode=%s base=%s | mesh z %s (rel %s, base offset %s, capsule half %s)", name(q),
+                tostring(try(function() return q.Role end)), tostring(loc and math.floor(loc.Z)), tostring(valid(cm) and try(function() return cm.MovementMode end)),
+                baseOf(q), f1(mz), f1(rz), f1(bz), f1(hh)))
         end
     end
 end

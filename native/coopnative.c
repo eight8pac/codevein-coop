@@ -291,6 +291,17 @@ static void run_levelup(void) {
             g_force_in_charge = 0;
             logf_("levelup (host, set): guest component 0x%llX level %d -> %d (stored, read while forced: %d)", (unsigned long long)ctx, lvl,
                   lvl + (int)n, after);
+            // (12-01 00:03:04, owner: "leveling up kills the character") right after the stat recompute his character counted as dead on
+            // both PCs (health 0) until his PC's keep-full set 1974: the recompute leaves current health at 0. He levels up at a Mistle,
+            // where he is full anyway: his health goes to the new maximum here, in the same call, before the game's next tick sees 0.
+            // CharacterHelper::GetMaxHealth 0x1404EA220(character) / SetHealth 0x14050D7B0(character, value) (the exec thunks' calls)
+            {
+                float mx = ((float (*)(void *))0x1404EA220ULL)((void *)pawn);
+                if (mx > 1.0f && mx < 1000000.0f) {
+                    ((void (*)(void *, float))0x14050D7B0ULL)((void *)pawn, mx);
+                    logf_("levelup (host, set): his health set to the new maximum %.0f (the recompute leaves it at 0)", mx);
+                } else logf_("levelup (host, set): his maximum health reads %.1f -> health left alone", mx);
+            }
             g_lvlinfo_comp[0] = ctx; InterlockedExchange(&g_lvlinfo_pending, 1);
             return;
         }
@@ -5135,8 +5146,19 @@ static void late_note(int i, void *c, void *st) {
 static exec_fn g_orig_playable;
 static volatile LONG g_last_playable = -1;
 static volatile ULONGLONG g_last_playable_log;
+static volatile LONG g_playable_held_log;
 static void detour_playable(void *c, void *st, void *r) {
     g_orig_playable(c, st, r);
+    // (12-01, owner: "the start of the memory is still a bit off sync") the memory level script plays its intro sequence (Memory_e06800_001,
+    // with the camera move) on the first tick this answers yes: the guest's at 23:59:24.600, 1.3 s before the go, behind his loading
+    // screen; the host's 0.2 s before. While the arrival gate holds the memory start for the go, the script is told "not yet"; it asks
+    // every tick, so its intro starts with the go on both PCs. (Only the script's call comes through here; the game's own code is not.)
+    if (g_arr_on && g_arr_state && g_arr_kind == 2 && (!g_arr_go_due || GetTickCount64() < g_arr_go_due) && r && *(uint8_t *)r) {
+        *(uint8_t *)r = 0;
+        if (InterlockedIncrement(&g_playable_held_log) == 1) logf_("museum: IsPlayerPlayable held at 0 until the go (the memory's intro starts with it)");
+        return;
+    }
+    g_playable_held_log = 0;
     int v = r ? *(uint8_t *)r : -1;
     // session 10: on the host this stayed 0 for the whole memory while the guest was connected (his answered 1 at once); with
     // keep_outro the host's museum is told the player is playable so it starts its scenes and lifts the loading screen
@@ -6652,7 +6674,7 @@ static DWORD WINAPI worker(LPVOID unused) {
             logf_("late scenario trace: installing %d hooks (%s)", LATE_N, g_bosskill_at ? "after the boss kill" : g_memory_at ? "memory start" :
                   (g_talk_answers > 0 && !g_vest_menu_at && !g_restore_seen_at) ? "a talk with an NPC" : "restoration chosen in a talk menu");
             for (int i = 0; i < LATE_N; i++) install(g_late_name[i], g_late_addr[i], g_late_expect[i], g_late_det[i], (void **)&g_late_orig[i]);
-            if (g_diag_hooks) install("MuseumUtilityActor:IsPlayerPlayable", ADDR_EXEC_PLAYER_PLAYABLE,
+            if (g_diag_hooks || g_arr_on) install("MuseumUtilityActor:IsPlayerPlayable", ADDR_EXEC_PLAYER_PLAYABLE,
                     "\xE9\x1B\xA1\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_playable, (void **)&g_orig_playable);
         }
         // museum field dump every 3 s for 3 minutes after it began (raw reads on the worker)
