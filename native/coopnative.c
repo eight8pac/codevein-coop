@@ -5193,10 +5193,66 @@ LATE_DETOUR(19)
 LATE_DETOUR(20)
 LATE_DETOUR(21)
 LATE_DETOUR(22)
-LATE_DETOUR(23)
+// (12-01 00:14:51, Ridge memory e06800; owner: "skipping within the memory at the start causes it to go straight to the end") the trace:
+// TriggerBox5's overlap came from BP_ScenarioStarter_Sphere_Memory (the talk sphere of the memory's Nicola) on both PCs, as the level
+// script hid that Nicola for its intro; the script does not check who overlapped, so it armed the leaving flow (FlowDiagramForSuc) before
+// the memory's own event (e06900, Mia sees Nicola) had played, and the first skip ran the leaving flow. In the 10-30 runs and round 2 it
+// was armed by the player's character after the event (OnEventFinished -> 0.7 s). memory_arm_guard=1: an arming from a level trigger
+// whose other actor is not a player character, while the museum still holds a flow (its event), is put back; the requested flow is set
+// when the museum's event finishes. The museum's next flow is +0x408 (SkipCurrentMuseum's decide 0x146DD30B0 runs it).
+static int g_arm_guard = -1;
+static volatile uintptr_t g_arm_museum, g_arm_deferred;
+static int arm_guard_on(void) {
+    if (g_arm_guard < 0) { char ini[8192]; g_arm_guard = read_small_file("CoopNative.ini", ini, sizeof ini) && strstr(ini, "memory_arm_guard=1") ? 1 : 0; }
+    return g_arm_guard;
+}
+// the caller's caller is a BndEvt__TriggerBox... overlap event whose other actor (second local) is not a BP_Player_C: 1, its name in out
+static int arm_from_non_player(void *st, char *out, size_t n) {
+    uintptr_t f = (uintptr_t)st;
+    if (!f || !readable(f + 0x70, 8)) return 0;
+    uintptr_t prev = *(uintptr_t *)(f + 0x70);
+    if (!prev || !readable(prev, 0x30)) return 0;
+    uintptr_t node = *(uintptr_t *)(prev + 0x10), loc = *(uintptr_t *)(prev + 0x28);
+    char fn[128] = "";
+    if (!ac_is_obj(node)) return 0;
+    ac_name(node, fn, sizeof fn);
+    if (strncmp(fn, "BndEvt__TriggerBox", 18) != 0 || !loc || !readable(loc, 16)) return 0;
+    uintptr_t other = *(uintptr_t *)(loc + 8);
+    snprintf(out, n, "?");
+    if (other && ac_is_obj(other)) ac_name(other, out, n);
+    return strncmp(out, "BP_Player_C", 11) != 0;
+}
+static void late_det_23(void *c, void *st, void *r) {
+    late_note(23, c, st);
+    g_late_orig[23](c, st, r);
+    uintptr_t m = g_arm_museum, d = g_arm_deferred;
+    if (d && m && (uintptr_t)c == m && readable(m + 0x408, 8)) {
+        g_arm_deferred = 0;
+        *(uintptr_t *)(m + 0x408) = d;
+        char cn[128] = "?"; if (ac_is_obj(d)) ac_name(d, cn, sizeof cn);
+        logf_("memory arm guard: the museum's event finished -> its leaving flow %s is set now", cn);
+    }
+}
+static void late_det_26(void *c, void *st, void *r) {
+    late_note(26, c, st);
+    uintptr_t m = (uintptr_t)c;
+    uintptr_t before = (m && readable(m + 0x408, 8)) ? *(uintptr_t *)(m + 0x408) : 0;
+    char other[128] = "";
+    int spurious = arm_guard_on() && arm_from_non_player(st, other, sizeof other);
+    g_late_orig[26](c, st, r);
+    if (!spurious || !before || !readable(m + 0x408, 8)) return;
+    uintptr_t after = *(uintptr_t *)(m + 0x408);
+    if (!after || after == before) return;
+    *(uintptr_t *)(m + 0x408) = before;
+    g_arm_museum = m; g_arm_deferred = after;
+    char bn[128] = "?", an[128] = "?";
+    if (ac_is_obj(before)) ac_name(before, bn, sizeof bn);
+    if (ac_is_obj(after)) ac_name(after, an, sizeof an);
+    logf_("memory arm guard: armed by %s (not a player) while the museum's event %s is pending -> the event stays the next skip; %s follows when it finishes",
+          other, bn, an);
+}
 LATE_DETOUR(24)
 LATE_DETOUR(25)
-LATE_DETOUR(26)
 LATE_DETOUR(27)
 LATE_DETOUR(28)
 LATE_DETOUR(29)
