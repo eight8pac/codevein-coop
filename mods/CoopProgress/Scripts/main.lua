@@ -604,6 +604,19 @@ local function gateQueue(kind, sym)
     local key = kind .. ":" .. sym
     if not heldLogged[key] then heldLogged[key] = true; journal("GUEST", "held while the guest hears the host's conversation first: " .. key) end
 end
+-- (11-30 23:10) the guest's session ended while host conversations were still held for him: CoopProbe writes
+-- plugins\CoopProgress.holddrop before it removes the hold file, and the collected host changes are dropped instead of applied
+-- (he did not hear them; his own world keeps those conversations for him)
+local function gateDropCheck()
+    local p = PLUGINS .. "CoopProgress.holddrop"
+    local f = io.open(p, "r")
+    if not f then return false end
+    f:close(); os.remove(p)
+    local n = #heldQueue
+    heldQueue, heldLogged = {}, {}
+    journal("GUEST", "session over: " .. n .. " held story change(s) of the host dropped, not applied (not heard here)")
+    return true
+end
 local function gateApply()
     if #heldQueue == 0 then return end
     local keep, done, pos = {}, 0, nil
@@ -797,6 +810,7 @@ function coopLoopGT(ms, body)
     return false
 end
 coopLoopGT(DIFF_S * 1000, function()
+        pcall(gateDropCheck)
         if #heldQueue > 0 then pcall(gateApply) end
         if backupDone == nil and isGuestSide() and (cfg.guest_progress == "1" or cfg.guest_rewards == "1") and localPawn() then
             local t0 = os.clock()

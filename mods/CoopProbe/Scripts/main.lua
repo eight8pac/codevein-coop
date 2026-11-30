@@ -3914,15 +3914,26 @@ function hudNotice(msg, secs)
         -- (11-30 22:25, guest: logged as set on the on-screen indicator, "nothing hidden", but he saw nothing) the chain of parents ends at
         -- the widget tree's root; the user widget that owns the tree (WDT_NetworkIndicator, the one in the viewport) has its own visibility
         -- and opacity and was never looked at: it is part of the chain now, and every element's state is logged with the notice
-        -- (11-30 22:55, owner: he still saw nothing; every element's opacity had read nil) the text block itself is in the list too
-        local list, steps, shown, seen = { rtb }, 0, {}, {}
+        -- (11-30 23:05, owner: he still saw nothing) the guest's game ran WDT_MultiplayIndicator.HideMultiplayIcon when he joined, which
+        -- collapses its MultiplayIcon (the box that holds the text, story/code WDT_MultiplayIndicator.txt); the chain started above the
+        -- indicator and never saw it. Now: the text and its own parents inside the indicator, MultiplayIcon, then the indicator upwards
+        local list, steps, shown, seen, have = {}, 0, {}, {}, {}
+        local function add(w)
+            local wa = valid(w) and try(function() return w:GetAddress() end)
+            if wa and not have[wa] then have[wa] = true; list[#list + 1] = w end
+        end
+        local y = rtb
+        while valid(y) and steps < 12 do steps = steps + 1; add(y); y = try(function() return y:GetParent() end) end
+        add(try(function() return real.MultiplayIcon end))
+        steps = 0
         local x = real
-        while valid(x) and steps < 12 do steps = steps + 1; list[#list + 1] = x; x = try(function() return x:GetParent() end) end
-        if valid(realOwner) then list[#list + 1] = realOwner end
+        while valid(x) and steps < 12 do steps = steps + 1; add(x); x = try(function() return x:GetParent() end) end
+        if valid(realOwner) then add(realOwner) end
         for _, x in ipairs(list) do
             local v = try(function() return x:GetVisibility() end)
             -- (11-30 22:50: GetRenderOpacity answered nil for every element on the guest; UE 4.18 has no getter) the property itself
             local op = try(function() return x:GetRenderOpacity() end) or try(function() return x.RenderOpacity end)
+            if type(op) ~= "number" then op = nil end
             local xa = try(function() return x:GetAddress() end)
             local e = { x = x, xa = xa, v = v, op = op }
             seen[#seen + 1] = name(x) .. "(" .. tostring(v) .. "/" .. (type(op) == "number" and string.format("%.2f", op) or tostring(op)) .. ")"
@@ -4200,8 +4211,26 @@ function sgInHomeBase()
     local fm = FindFirstOf("AppFieldManager")
     return valid(fm) and try(function() return fm:IsInHideout(fm) end) == true
 end
+-- (11-30 23:10, owner: "if he were to leave mid session after he talked to io, will it remember where he left off?") what he heard is
+-- in his save. What was still held when the session ended stayed held in his own world: CoopNative kept answering "not set" for it until
+-- a restart (his Io would offer e02150 again and again), and leaving his own Home Base would have applied the host's changes he never
+-- heard. Back in his own world (the game state is ours again), the held conversations are dropped: CoopProgress drops its collected
+-- host changes (CoopProgress.holddrop), and blood codes waiting for those conversations stay with them (his own NPCs give them).
+function sgDrop(why)
+    local list = {}
+    for _, h in ipairs(sgHolds) do list[#list + 1] = h.sym .. " (" .. sgNpc(h.npc) .. ")" end
+    local f = io.open(WIN64 .. "\\plugins\\CoopProgress.holddrop", "w")
+    if f then f:write("1"); f:close() end
+    sgHolds, sgSceneRel, sgSkip, sgWasInHb = {}, nil, false, nil
+    sgWriteHold()
+    pcall(sgWriteHeld)
+    local nb = bcTalkWait and #bcTalkWait or 0
+    bcTalkWait = {}
+    log("story gate: " .. why .. " -> held conversations dropped, not applied: " .. table.concat(list, ", ") .. (nb > 0 and (" (and " .. nb .. " blood code(s) from them)") or ""))
+end
 function sgTick()
-    if #sgHolds == 0 or grRoleNow() == 3 then return end
+    if #sgHolds == 0 then return end
+    if grRoleNow() == 3 then sgDrop("the session is over, this is our own world again"); return end
     local now = os.clock()
     if now - (sgReportAt or -100) > 5 then sgReportAt = now; pcall(fsToHost, 43, #sgHolds) end
     -- his own conversation set a held point: released once no conversation of his has been seen for 1 s
