@@ -3407,6 +3407,104 @@ static DWORD WINAPI pn_thread(LPVOID unused) {
     }
     return 0;
 }
+// (12-01, owner: "a debugging option/unstuck button for the guest/host to respawn the guest character beside the host by pressing one
+// of the function buttons ... useful in the early stages of its release") unstuck_key in CoopNative.ini (written from
+// seamless_coop_settings.ini; key names as for the piano: F1..F12, A..Z, Gamepad_* ..., several joined with + are pressed together):
+// the key going down while OUR window is in front writes CoopNative.unstuck, and CoopProbe does the rest (the guest asks the host, the
+// host moves him). Read here and not with UE4SS's key binds: those only look at the class of the window in front, so with two games on
+// one PC both would react.
+static DWORD WINAPI uk_thread(LPVOID unused) {
+    (void)unused;
+    uint32_t code[4]; int n = 0, was = 1, pad = 0, pads[4] = {0};
+    char cur[96] = "-";
+    ULONGLONG read_at = 0, scan_at = 0;
+    pn_xget_fn xget = NULL;
+    {
+        char sp[MAX_PATH + 40];
+        snprintf(sp, sizeof sp, "%sCoopNative.unstuck", g_dir);
+        DeleteFileA(sp);
+    }
+    for (;;) {
+        Sleep(n ? 30 : 500);
+        ULONGLONG now = GetTickCount64();
+        if (now - read_at >= 3000) {
+            read_at = now;
+            char ini[8192], val[96] = "";
+            if (read_small_file("CoopNative.ini", ini, sizeof ini)) {
+                char *q = strstr(ini, "unstuck_key=");
+                if (q) {
+                    q += 12; int i = 0;
+                    while (*q && *q != '\r' && *q != '\n' && i < (int)sizeof val - 1) val[i++] = *q++;
+                    val[i] = 0;
+                    while (i > 0 && (val[i - 1] == ' ' || val[i - 1] == '\t')) val[--i] = 0;
+                }
+            }
+            if (strcmp(val, cur) != 0) {
+                snprintf(cur, sizeof cur, "%s", val);
+                n = 0; pad = 0;
+                char tmp[96]; snprintf(tmp, sizeof tmp, "%s", val);
+                int bad = 0;
+                if (*tmp && _stricmp(tmp, "off") != 0) {
+                    for (char *k = strtok(tmp, "+"); k && n < 4; k = strtok(NULL, "+")) {
+                        while (*k == ' ') k++;
+                        char *e = k + strlen(k);
+                        while (e > k && e[-1] == ' ') *--e = 0;
+                        char up[48]; snprintf(up, sizeof up, "%s", k);
+                        if (strlen(up) <= 3) for (char *c = up; *c; c++) if (*c >= 'a' && *c <= 'z') *c = (char)(*c - 32);
+                        uint32_t c = pn_keycode(up);
+                        if (!c) { bad = 1; break; }
+                        if ((c >> 16) != 1) pad = 1;
+                        code[n++] = c;
+                    }
+                }
+                if (bad) { n = 0; logf_("unstuck key: '%s' holds a key name we do not know -> no unstuck key", val); }
+                else if (n) {
+                    if (pad && !xget) {
+                        HMODULE x = LoadLibraryA("xinput1_4.dll");
+                        if (!x) x = LoadLibraryA("xinput9_1_0.dll");
+                        if (x) xget = (pn_xget_fn)GetProcAddress(x, "XInputGetState");
+                    }
+                    logf_("unstuck key: %s (%d key%s)%s", val, n, n > 1 ? "s pressed together" : "",
+                          pad ? (xget ? ", gamepad read" : ", gamepad reader missing") : "");
+                } else logf_("unstuck key: off");
+                was = 1; scan_at = 0;
+            }
+        }
+        if (!n) continue;
+        HWND fg = GetForegroundWindow(); DWORD pid = 0;
+        if (fg) GetWindowThreadProcessId(fg, &pid);
+        if (pid != GetCurrentProcessId()) { was = 1; continue; }
+        WORD btn = 0; BYTE lt = 0, rt = 0;
+        if (pad && xget) {
+            // connected pads are looked up every 3 s (asking a missing pad is slow), as the piano does
+            if (now - scan_at > 3000) { scan_at = now; for (int i = 0; i < 4; i++) { pn_xstate s; pads[i] = xget((DWORD)i, &s) == 0; } }
+            for (int i = 0; i < 4; i++) if (pads[i]) {
+                pn_xstate s;
+                if (xget((DWORD)i, &s) == 0) { btn |= s.buttons; if (s.lt > lt) lt = s.lt; if (s.rt > rt) rt = s.rt; } else pads[i] = 0;
+            }
+        }
+        int all = 1;
+        for (int i = 0; i < n && all; i++) {
+            uint32_t c = code[i], v = c & 0xFFFF; int d = 0;
+            switch (c >> 16) {
+            case 1: d = (GetAsyncKeyState((int)v) & 0x8000) != 0; break;
+            case 2: d = (btn & v) != 0; break;
+            case 3: d = lt > 60; break;
+            case 4: d = rt > 60; break;
+            }
+            all = d;
+        }
+        if (all && !was) {
+            char sp[MAX_PATH + 40];
+            snprintf(sp, sizeof sp, "%sCoopNative.unstuck", g_dir);
+            FILE *f = fopen(sp, "w");
+            if (f) { fprintf(f, "%llu\n", (unsigned long long)now); fclose(f); }
+            logf_("unstuck key: pressed -> CoopNative.unstuck (%s)", f ? "written" : "COULD NOT WRITE");
+        }
+        was = all;
+    }
+    return 0;
+}
 static void pn_read(void) {
     char b[6144];
     if (!read_small_file("CoopNative.piano", b, sizeof b)) return;
@@ -6259,6 +6357,7 @@ static DWORD WINAPI worker(LPVOID unused) {
     {
         char lini[4096] = "";
         if (read_small_file("CoopNative.ini", lini, sizeof lini) && strstr(lini, "live_logs=1")) CreateThread(NULL, 0, live_thread, NULL, 0, NULL);
+        CreateThread(NULL, 0, uk_thread, NULL, 0, NULL);   // (12-01) the unstuck key; idle while unstuck_key is off
         if (strstr(lini, "lock_reset_tp=1")) { g_lock_reset_tp = 1; logf_("lock_reset_tp: stuck appear lock after a Mistle teleport is reset (v7)"); }
         if (strstr(lini, "rest_census=1"))
             install("EnemyCommonBase:Multicast_SpawnRPC thunk", 0x140ABD540ULL,
@@ -7031,6 +7130,10 @@ static void settings_apply(void) {
             ST_NEED_ONOFF();
             changed += st_set(ini, "CoopNative.ini", "rest_reload", b ? "1" : "0", key);
             changed += st_set(ini, "CoopNative.ini", "rest_reload_fade", b ? "1" : "0", key);
+        } else if (!_stricmp(key, "unstuck_key")) {
+            // (12-01) off, or a key name / names joined with + (checked when the key thread reads it)
+            if (!*val || strlen(val) > 90 || strchr(val, '=')) { logf_("settings: unstuck_key = '%s' is not a key name -> left as it is", val); continue; }
+            changed += st_set(ini, "CoopNative.ini", "unstuck_key", val, key);
         } else if (!_stricmp(key, "cooperative_password")) {
             logf_("settings: cooperative_password %s (CoopSeamless sets it as the game's matchmaking password)", *val ? "given" : "empty: the game's own setting stays");
         } else if (!_stricmp(key, "enemy_health_per_player") || !_stricmp(key, "enemy_damage_per_player") ||

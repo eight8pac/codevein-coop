@@ -36,6 +36,8 @@ Everyone in a group needs the same kit version; a different version is noted in 
 - **Guest:** search for distress signals once (or set `auto_join = always`). The search joins the first host with the
   same password and re-joins after a disconnect.
 - Mistle teleports and Home Base trips ask everyone first (vote). A memory also asks before it starts.
+- **Stuck?** Press **F8** (either player): the guest's character is put beside the host's, with the health it had.
+  It waits while a cutscene plays and works once every 20 seconds. The key can be changed (`unstuck_key`).
 
 ## Settings (`seamless_coop_settings.ini`)
 
@@ -51,6 +53,7 @@ Each line is explained in the file. The main ones:
 | Story | `story_mode` | `host` (the host's story, conversations kept for the guest), `off` |
 | Story | `story_scene_gate` | `block`, `warn`, `off` |
 | World | `rest_resets_enemies` | `on`, `off` |
+| Help | `unstuck_key` | a key (`F8`), keys joined with `+`, or `off` |
 
 ## Your saves
 

@@ -6888,6 +6888,14 @@ function guestRestoreTick()
             if valid(e.held) then
                 local hm = try(function() return e.held.CharacterMovement end)
                 if valid(hm) then pcall(function() hm:SetMovementMode(1, 0) end) end
+                if e.keepHp then
+                    -- (12-01) unstuck: the new character gets the health the old one had (the game spawns it at full health)
+                    local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+                    local mx = try(function() return hlp:GetMaxHealth(e.held) end)
+                    local v = (type(mx) == "number" and mx > 0) and math.min(e.keepHp, mx) or e.keepHp
+                    local okh = pcall(function() hlp:SetHealth(e.held, v) end)
+                    log(string.format("unstuck: his health on the new character back to %.0f (of %s) %s", v, tostring(mx), tostring(okh)))
+                end
             end
             log("guest restore: " .. (valid(e.held) and name(e.held) or "his character") .. " released (" ..
                 ((grReadyAt and grReadyAt >= e.heldAt) and "his PC has the levels" or "no report within 20 s") .. ")")
@@ -7616,6 +7624,10 @@ pcall(function()
         if text == "CoopTeleportCancel" then tpfCancelAt = os.clock() end
         if text == "CoopWhereCheck" then grWhereAt = os.clock(); grWhereQuiet = nil; log("guest restore: the host moved next to us -> it asks where our own character is (after the scene)") end
         if text == "CoopRestoreWait" then grWaitAt = os.clock(); grStable = nil; log("guest restore: the host moved us with its own move -> reporting once our levels are loaded") end
+        if text and text:sub(1, 12) == "CoopUnstuck:" then
+            local uc, un = text:match("^CoopUnstuck:(%d+):(%d+)")
+            if uc then pcall(unstuckAnswer, tonumber(uc), tonumber(un)) end
+        end
         if text == "CoopArriveGo" and iniHas("arrival_sync=1") then pcall(arrGo, 0); log("arrival gate: the host says GO -> our loading screen lifts") end
         local inm, inp, inb = nil, nil, nil
         if text then inm, inp, inb = text:match("^CoopIntro:([^:]+):([%d%.]+):?(.*)$") end
@@ -9316,6 +9328,9 @@ function fsHostIn()
                 sgGuestHoldN, sgGuestHoldAt = data, os.clock()
             elseif kind == 40 or kind == 41 or kind == 42 then
                 pcall(fsStrInMsg, kind, data)
+            elseif kind == 34 then
+                local oku, eu = pcall(unstuckHost, true)
+                if not oku then log("unstuck ERROR " .. tostring(eu):sub(1, 160)) end
             elseif kind == 31 then
                 grReadyAt = os.clock()
                 log("guest restore: the guest's PC reports its levels loaded")
@@ -10193,6 +10208,126 @@ function idMessage(msg)
     local comp = FindFirstOf("BP_NetworkIndicatorUIComponent_C")
     local ok = valid(comp) and pcall(function() comp:ShowActiveUserMessage(FText(msg), 8.0) end)
     if not ok then pcall(hudNotice, msg, 3) end
+end
+-- Unstuck key (12-01, owner: "a debugging option/unstuck button for the guest/host to respawn the guest character beside the host by
+-- pressing one of the function buttons ... useful in the early stages of its release"). unstuck_key (seamless_coop_settings.ini, F8 in the
+-- kit): CoopNative reads the key while our window is in front and writes CoopNative.unstuck. Either player's press puts the guest
+-- beside the host, done on the host with the guest restore's own staged move (his character held where it is, the game's
+-- RequestPlayerSpawn next to us, held until his PC has the levels, floor check, 3 tries); inside a memory his character is put beside
+-- ours instead (memplace), as the game's own move cannot work there. His health is kept on the new character (no free heal). Not while a
+-- scene plays, while a move for him is under way, while he is down (the game's restore brings him back), and once per 20 s. A guest's
+-- press goes to the host (kind 34), the host answers CoopUnstuck:<code>:<n> for his notice. Each press logs both characters' state, so
+-- the moment a player got stuck is easy to find in the logs.
+UNSTUCK_COOLDOWN = 20
+unstuckLast, unstuckAskAt, unstuckPressAt, unstuckFileAt = {}, nil, -1000, -1000
+function unstuckState(p)
+    if not valid(p) then return "none" end
+    local l = try(function() return p:K2_GetActorLocation() end)
+    return string.format("%s at %s, movement %s, hidden %s", name(p), l and string.format("%.0f,%.0f,%.0f", l.X, l.Y, l.Z) or "?",
+        tostring(try(function() return p.CharacterMovement.MovementMode end)), tostring(try(function() return p.bHidden end)))
+end
+function unstuckSeqPlaying()
+    for _, sp in ipairs(FindAllOf("LevelSequencePlayer") or {}) do
+        if valid(sp) and try(function() return sp:IsPlaying() end) then return true end
+    end
+    return false
+end
+function unstuckHost(fromGuest)
+    local our = try(function() return localPC().Pawn end)
+    local ourOk = valid(our) and name(our):find("BP_Player_C", 1, true) ~= nil
+    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local hp = ourOk and valid(helper) and try(function() return helper:GetHealth(our) end) or nil
+    local guests = {}
+    for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+        if valid(c) and not try(function() return c:IsLocalController() end) then guests[#guests + 1] = c end
+    end
+    log("unstuck: " .. (fromGuest and "the guest pressed his unstuck key" or "our unstuck key") .. " | our " .. unstuckState(our) ..
+        ", health " .. tostring(hp) .. " | " .. #guests .. " guest(s)")
+    if #guests == 0 then hudNotice("No partner in your world", 3); return end
+    local code, why
+    if not iniHas("guest_restore=1") then code, why = 3, "the guest restore is off in CoopNative.ini"
+    elseif not ourOk or (type(hp) == "number" and hp <= 0) then code, why = 3, "your character is not ready"
+    elseif unstuckSeqPlaying() then code, why = 2, "a scene is playing" end
+    local memplace = valid(FindFirstOf("MuseumUtilityActor"))
+    for _, c in ipairs(guests) do
+        local ca = try(function() return c:GetAddress() end)
+        local g = try(function() return c.Pawn end)
+        local gOk = valid(g) and name(g):find("BP_Player_C", 1, true) ~= nil
+        local ghp = gOk and valid(helper) and try(function() return helper:GetHealth(g) end) or nil
+        local ol = ourOk and try(function() return our:K2_GetActorLocation() end) or nil
+        local gl = gOk and try(function() return g:K2_GetActorLocation() end) or nil
+        local dist = (ol and gl) and math.sqrt((ol.X - gl.X) ^ 2 + (ol.Y - gl.Y) ^ 2 + (ol.Z - gl.Z) ^ 2) / 100 or nil
+        log("unstuck: guest controller " .. name(c) .. " | his " .. unstuckState(g) .. ", health " .. tostring(ghp) ..
+            (dist and string.format(", %.1f m from us", dist) or ""))
+        local ccode, cwhy, wait = code, why, 0
+        if not ccode then
+            for _, o in ipairs(grList) do if o.pc == ca then ccode, cwhy = 4, "a move for your partner is already under way" end end
+        end
+        if not ccode and type(ghp) == "number" and ghp <= 0 then ccode, cwhy = 6, "your partner is down" end
+        if not ccode and unstuckLast[ca] and os.clock() - unstuckLast[ca] < UNSTUCK_COOLDOWN then
+            wait = math.ceil(UNSTUCK_COOLDOWN - (os.clock() - unstuckLast[ca]))
+            ccode, cwhy = 5, "again in " .. wait .. " s"
+        end
+        if ccode then
+            log("unstuck: not now for " .. name(c) .. ": " .. cwhy)
+            if fromGuest then pcall(function() c:ClientMessage("CoopUnstuck:" .. ccode .. ":" .. wait, FName("None"), 0) end)
+            else hudNotice("Unstuck: " .. cwhy, 3) end
+        else
+            unstuckLast[ca] = os.clock()
+            local ga = gOk and try(function() return g:GetAddress() end) or nil
+            grList[#grList + 1] = { pc = ca, old = ga, at = os.clock(), staged = not memplace, check = false, memplace = memplace,
+                unstuck = true, keepHp = (type(ghp) == "number" and ghp > 0) and ghp or nil }
+            grReadyAt = nil
+            phaseArm = os.clock()
+            pcall(function() c:ClientMessage("CoopUnstuck:1:0", FName("None"), 0) end)
+            hudNotice(fromGuest and "Your partner is stuck: bringing them beside you" or "Bringing your partner beside you", 3)
+            log("unstuck: " .. name(c) .. " -> " .. (memplace and "inside a memory: his character is put beside ours (memplace)"
+                or "the restore's staged move: his character held, the game's RequestPlayerSpawn beside us, held until his PC has the levels"))
+        end
+    end
+end
+function unstuckAnswer(code, n)
+    unstuckAskAt = nil
+    local msgs = { [1] = "Moving you beside the host", [2] = "A scene is playing: try again after it",
+        [3] = "The host's character isn't ready: try again in a moment", [4] = "A move is already under way",
+        [5] = "Unstuck again in " .. tostring(n) .. " s", [6] = "You're down: the game brings you back itself" }
+    log("unstuck: the host's PC answers " .. tostring(code) .. " (" .. (msgs[code] or "?") .. ")")
+    hudNotice(msgs[code] or "Unstuck: the host's game said no", 3)
+end
+function unstuckTick(world)
+    if unstuckAskAt and os.clock() - unstuckAskAt > 8 then
+        unstuckAskAt = nil
+        log("unstuck: no answer from the host's PC within 8 s")
+        hudNotice("The host's game did not answer", 3)
+    end
+    if os.clock() - unstuckFileAt < 0.2 then return end
+    unstuckFileAt = os.clock()
+    local path = WIN64 .. "\\plugins\\CoopNative.unstuck"
+    local f = io.open(path, "r")
+    if not f then return end
+    f:close(); os.remove(path)
+    if not world then log("unstuck: key pressed outside the game world -> nothing to do"); return end
+    if os.clock() - unstuckPressAt < 1 then return end
+    unstuckPressAt = os.clock()
+    local gs, sm = appGS(), FindFirstOf("AppSessionManager")
+    local multi = valid(sm) and valid(gs) and try(function() return sm:IsOnlineMultiplay(gs) end)
+    if not multi then log("unstuck: key pressed outside a co-op session"); hudNotice("Unstuck works in a co-op session only", 3); return end
+    if grRoleNow() == 3 then pcall(unstuckHost, false); return end
+    local pc = localPC()
+    local me = valid(pc) and try(function() return pc.Pawn end) or nil
+    local ma = valid(me) and try(function() return me:GetAddress() end) or nil
+    local hostP
+    for _, b in ipairs(FindAllOf("BP_Player_C") or {}) do
+        if valid(b) and try(function() return b:GetAddress() end) ~= ma then hostP = b; break end
+    end
+    log("unstuck: our key | our " .. unstuckState(me) .. ", move input ignored " .. tostring(valid(pc) and try(function() return pc:IsMoveInputIgnored() end)) ..
+        ", look input ignored " .. tostring(valid(pc) and try(function() return pc:IsLookInputIgnored() end)) ..
+        ", scene playing " .. tostring(unstuckSeqPlaying()) .. " | the host's " .. unstuckState(hostP))
+    if unstuckAskAt then hudNotice("Already asked the host's game", 2); return end
+    local ok = fsToHost(34, 0)
+    unstuckAskAt = os.clock()
+    log("unstuck: asked the host's PC to bring us beside the host -> " .. tostring(ok))
+    hudNotice("Asking the host's game to bring you over", 3)
 end
 -- (12-01, Rikka's issue #1 point 3: the host's CodeVein.log had 6950 "Network saturated" warnings, 100-400 a minute for the whole session;
 -- our own traffic is small: his numbers reports go to the host, and the story multicasts are few) the engine's own bandwidth per guest
@@ -11883,6 +12018,7 @@ local function probeCommands()
     if world then pcall(bloodCodeSyncGuest) end
     if world then pcall(idGuardTick) end
     if world then pcall(netRateTick) end
+    pcall(unstuckTick, world)
     if world then pcall(chestSyncHost) end
     pcall(bossKillRevive)   -- not "world": a dead host may have no character
     pcall(bossForceTick)

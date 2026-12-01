@@ -73,3 +73,11 @@ story_scene_gate = block
 ; Resting at a Mistle brings the enemies back for everyone, as in single player (on), behind a short fade while they
 ; reload. off = the game's own co-op rule: enemies are not reset while a guest is there.
 rest_resets_enemies = on
+
+[Help]
+; The unstuck key. Either player presses it and the guest's character is put beside the host's (a guest's press asks the
+; host's game, which does the move). The guest keeps his health. It waits while a cutscene plays, works once every 20
+; seconds, and both players get a short notice in the top-left corner.
+; Key names: F1 to F12, A to Z, or gamepad buttons such as Gamepad_LeftThumbstick; several joined with + are pressed
+; together, for example Gamepad_LeftThumbstick+Gamepad_RightThumbstick (both sticks pressed in). off = no unstuck key.
+unstuck_key = F8

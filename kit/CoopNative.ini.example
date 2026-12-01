@@ -111,6 +111,8 @@ lua_crash_lines=1
 crash_watch=1
 save_identity_guard=1
 net_rate_boost=1
+; the unstuck key (set from seamless_coop_settings.ini, F8 in the kit)
+unstuck_key=F8
 
 ; ---- Not in the release yet (switched off here) ----
 ; guest_doors, guest_mistles: a guest opening doors and lighting Mistles in the host's world, not verified
