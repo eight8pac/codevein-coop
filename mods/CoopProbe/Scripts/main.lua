@@ -2373,12 +2373,18 @@ rrFadeOnAt = nil
 function rrFade(on, why)
     if not iniHas("rest_reload_fade=1") then return end
     if on == (rrFadeOnAt ~= nil) then return end
-    local me = try(function() return localPC().Pawn end)
-    local ctx = valid(me) and try(function() return me:GetAddress() end) or nil
-    if not ctx then return end
-    local ok = tpfadeSendG and tpfadeSendG(ctx, on)
+    -- (12-01 20:20 round, owner: "resting in the mistle was messed up though because it showed a loading screen for a second to both of
+    -- us") the game's teleport fade is its loading screen: now the engine's own camera fade to black (PlayerCameraManager:StartCameraFade),
+    -- 0.3 s in, held while the enemies reload, 0.6 s out
+    local pc = localPC()
+    local cm = valid(pc) and try(function() return pc.PlayerCameraManager end) or nil
+    if not valid(cm) then return end
+    local black = { R = 0, G = 0, B = 0, A = 1 }
+    local ok, er
+    if on then ok, er = pcall(function() cm:StartCameraFade(0.0, 1.0, 0.3, black, false, true) end)
+    else ok, er = pcall(function() cm:StartCameraFade(1.0, 0.0, 0.6, black, false, false) end) end
     rrFadeOnAt = on and os.clock() or nil
-    log("rest reload: screen " .. (on and "under the fade" or "back") .. " (" .. why .. ") " .. tostring(ok))
+    log("rest reload: screen " .. (on and "fading to black" or "back") .. " (" .. why .. ") " .. (ok and "ok" or tostring(er):sub(1, 100)))
 end
 function rrFadeTick()
     if rrFadeOnAt and os.clock() - rrFadeOnAt > 8 then rrFade(false, "8 s at most") end
@@ -6781,7 +6787,13 @@ function guestRestoreTick()
                 end
                 if placed == "at our own spot" then pcall(function() p:K2_TeleportTo({ X = ol.X, Y = ol.Y, Z = ol.Z + 5 }, r) end) end
                 local okm = valid(gm) and pcall(function() gm:SetMovementMode(1, 0) end)
-                log("guest restore: inside the memory " .. name(p) .. " put beside us (" .. placed .. "), walking " .. tostring(okm))
+                -- (12-01 20:17 round: after the Mia cutscene his own PC had his character at the memory's origin 0,0,70 while ours had it
+                -- beside us; a move made only here does not reach his PC, his own movement wins there) joint move: his PC is told the very
+                -- spot and puts its own character there too, so both copies agree
+                local fl = try(function() return p:K2_GetActorLocation() end)
+                local sent = fl and pcall(function() c:ClientMessage(string.format("CoopPlace:%.0f,%.0f,%.0f,%.0f", fl.X, fl.Y, fl.Z, yaw), FName("None"), 0) end)
+                log("guest restore: inside the memory " .. name(p) .. " put beside us (" .. placed .. "), walking " .. tostring(okm) ..
+                    ", his PC told the spot " .. (fl and string.format("%.0f,%.0f,%.0f", fl.X, fl.Y, fl.Z) or "?") .. " " .. tostring(sent))
             elseif os.clock() - e.at > 20 then
                 log("guest restore: inside the memory, our character or his did not come within 20 s -> left as he is")
             else
@@ -7624,6 +7636,13 @@ pcall(function()
         if text == "CoopTeleportCancel" then tpfCancelAt = os.clock() end
         if text == "CoopWhereCheck" then grWhereAt = os.clock(); grWhereQuiet = nil; log("guest restore: the host moved next to us -> it asks where our own character is (after the scene)") end
         if text == "CoopRestoreWait" then grWaitAt = os.clock(); grStable = nil; log("guest restore: the host moved us with its own move -> reporting once our levels are loaded") end
+        if text and text:sub(1, 10) == "CoopPlace:" then
+            local px, py, pz, pyaw = text:match("^CoopPlace:(%-?[%d.]+),(%-?[%d.]+),(%-?[%d.]+),(%-?[%d.]+)")
+            if px then
+                placeWant = { x = tonumber(px), y = tonumber(py), z = tonumber(pz), yaw = tonumber(pyaw), at = os.clock() }
+                log("joint move: the host put our character at " .. px .. "," .. py .. "," .. pz .. " -> ours goes there too")
+            end
+        end
         if text and text:sub(1, 12) == "CoopUnstuck:" then
             local uc, un = text:match("^CoopUnstuck:(%d+):(%d+)")
             if uc then pcall(unstuckAnswer, tonumber(uc), tonumber(un)) end
@@ -10366,6 +10385,66 @@ function unstuckTick(world)
     log("unstuck: asked the host's PC to bring us beside the host -> " .. tostring(ok))
     hudNotice("Asking the host's game to bring you over", 3)
 end
+-- Joint move, guest side (12-01 20:17 round: a move the host makes on our character does not reach this PC inside a memory; ours made
+-- alone is put back by the host): CoopPlace:x,y,z,yaw from the host after it put our character there -> our own character is put on
+-- the same spot here, walking, the camera back on it, the input unlock for 3 s; checked again 1 s later (our own copy of a scene can
+-- still move it, e.g. its restore move to the memory's origin), 4 tries in 10 s. Not while a scene plays here.
+placeWant = nil
+function placeTick()
+    local w = placeWant
+    if not w then return end
+    if os.clock() - w.at > 10 then placeWant = nil; log("joint move: given up after 10 s (" .. (w.tries or 0) .. " tries)"); return end
+    if w.next and os.clock() < w.next then return end
+    local pc = localPC()
+    local me = valid(pc) and try(function() return pc.Pawn end) or nil
+    if not (valid(me) and name(me):find("BP_Player_C", 1, true)) then return end
+    if unstuckSeqPlaying() then return end
+    local l = try(function() return me:K2_GetActorLocation() end)
+    local d = l and math.sqrt((l.X - w.x) ^ 2 + (l.Y - w.y) ^ 2 + (l.Z - w.z) ^ 2) or 99999
+    if d < 150 and (w.tries or 0) > 0 then
+        placeWant = nil
+        log(string.format("joint move: our %s is on the host's spot (%.1f m off) after %d try/tries", name(me), d / 100, w.tries))
+        return
+    end
+    w.tries = (w.tries or 0) + 1
+    if w.tries > 4 then placeWant = nil; log(string.format("joint move: still %.1f m from the spot after 4 tries -> left", d / 100)); return end
+    local r = { Pitch = 0, Yaw = w.yaw, Roll = 0 }
+    local ok, er = pcall(function() me:K2_TeleportTo({ X = w.x, Y = w.y, Z = w.z }, r) end)
+    local cm = try(function() return me.CharacterMovement end)
+    if valid(cm) then pcall(function() cm:SetMovementMode(1, 0) end) end
+    pcall(function() pc:SetViewTargetWithBlend(me, 0.2, 0, 0, false) end)
+    unlockUntil, unlockedPawn = os.clock() + 3, nil
+    w.next = os.clock() + 1
+    log(string.format("joint move: try %d: our %s from %s (%.1f m away) to the host's spot %.0f,%.0f,%.0f -> %s, walking, camera on it, input unlock 3 s",
+        w.tries, name(me), l and string.format("%.0f,%.0f,%.0f", l.X, l.Y, l.Z) or "?", d / 100, w.x, w.y, w.z, ok and "ok" or tostring(er):sub(1, 80)))
+end
+-- Mistle refresh, host side (12-01 20:20 round, owner: "the mistle is interactable for him but visibly its as though its still not
+-- activated (no glow, mistle is also closed)"): the boss Mistle opened in our world by the game's own flow; his game saved it as open but
+-- its copy was never told (Multicast_InitState only came with his own presses). Every 2 s while guests are here, a Mistle of ours whose
+-- state became open (2) gets Multicast_InitState(true), so every PC shows it open.
+mrState, mrAt = {}, -1000
+function mistleRefreshTick()
+    if os.clock() - mrAt < 2 then return end
+    mrAt = os.clock()
+    if grRoleNow() ~= 3 then return end
+    local guests = 0
+    for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+        if valid(c) and not try(function() return c:IsLocalController() end) then guests = guests + 1 end
+    end
+    if guests == 0 then mrState = {}; return end
+    for _, m in ipairs(FindAllOf("BP_CheckPoint_C") or {}) do
+        local a = valid(m) and try(function() return m:GetAddress() end)
+        local st = a and try(function() return m.CheckPointState end)
+        if a and st ~= nil then
+            local was = mrState[a]
+            mrState[a] = st
+            if was ~= nil and was ~= 2 and st == 2 then
+                local ok, er = pcall(function() m:Multicast_InitState(true) end)
+                log("Mistle refresh: " .. name(m) .. " opened in our world (state " .. tostring(was) .. " -> 2) -> shown open on every PC " .. (ok and "ok" or tostring(er):sub(1, 80)))
+            end
+        end
+    end
+end
 -- (12-01, Rikka's issue #1 point 3: the host's CodeVein.log had 6950 "Network saturated" warnings, 100-400 a minute for the whole session;
 -- our own traffic is small: his numbers reports go to the host, and the story multicasts are few) the engine's own bandwidth per guest
 -- (UE4 defaults: MaxClientRate 15000, MaxInternetClientRate 10000 bytes/s; the guest asks with ConfiguredInternetSpeed / "netspeed") is
@@ -12057,6 +12136,8 @@ local function probeCommands()
     if world then pcall(netRateTick) end
     pcall(unstuckTick, world)
     if world then pcall(unstuckMoveTick) end
+    if world then pcall(placeTick) end
+    if world then pcall(mistleRefreshTick) end
     if world then pcall(chestSyncHost) end
     pcall(bossKillRevive)   -- not "world": a dead host may have no character
     pcall(bossForceTick)

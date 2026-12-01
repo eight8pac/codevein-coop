@@ -3543,7 +3543,12 @@ static void lp_log(int i, unsigned long long a, unsigned long long b, unsigned l
     switch (i) {
     case 0: logf_("lobby probe: RequestLobbyList -> call %llu", r); break;
     case 1: lp_key((const char *)a, k, sizeof k); lp_text((const char *)b, v, sizeof v); logf_("lobby probe: search filter string '%s' %s cmp %d", k, v, (int)c); break;
-    case 2: lp_key((const char *)a, k, sizeof k); logf_("lobby probe: search filter number '%s' %d cmp %d", k, (int)b, (int)c); break;
+    case 2:
+        // (12-01 20:08) on the host this code is shared with another, unrelated caller (empty key, 9239112, ~30 calls a second): only
+        // calls with a key name are a search filter
+        lp_key((const char *)a, k, sizeof k);
+        if (!k[0]) { static int once; if (!once) { once = 1; logf_("lobby probe: calls without a key name on the numeric filter code are another caller of shared code -> not logged"); } break; }
+        logf_("lobby probe: search filter number '%s' %d cmp %d", k, (int)b, (int)c); break;
     case 3: logf_("lobby probe: search filter slots available >= %d", (int)a); break;
     case 4: logf_("lobby probe: search filter distance %d", (int)a); break;
     case 5: logf_("lobby probe: search filter result count %d", (int)a); break;
@@ -5468,6 +5473,14 @@ static void late_det_23(void *c, void *st, void *r) {
         *(uintptr_t *)(m + 0x408) = d;
         char cn[128] = "?"; if (ac_is_obj(d)) ac_name(d, cn, sizeof cn);
         logf_("memory arm guard: the museum's event finished -> its leaving flow %s is set now", cn);
+        // (12-01 20:20 round, owner: "i cant skip after the first skip anymore. i have to literally move to the actual end") the arming
+        // step also shows the skip prompt (SetEventSkipIndicator 0x146E30AE0: the UI is told the museum's accept-skip state, +0x3D0);
+        // that call came with the early arming, and the end of the event hid the prompt again, so the skip button had nothing to act on.
+        // The prompt is shown again here, after the event, as the game does when the player arms it himself.
+        if (readable(m + 0x3D0, 1)) {
+            ((void (*)(void *))0x146E30AE0ULL)((void *)m);
+            logf_("memory arm guard: skip prompt shown again (accept skip %u)", (unsigned)*(volatile uint8_t *)(m + 0x3D0));
+        }
     }
 }
 static void late_det_26(void *c, void *st, void *r) {
