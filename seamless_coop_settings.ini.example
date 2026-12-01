@@ -53,3 +53,23 @@ enemy_health_per_player = 0
 enemy_damage_per_player = 0
 boss_health_per_player = 0
 boss_damage_per_player = 0
+
+[Story]
+; Whose story counts in a session.
+;   host = the host's story: a conversation the host has is kept for the guest until he has heard it himself (his
+;          characters keep their lines meanwhile), cutscenes are watched together whoever starts them, and blood codes
+;          from conversations are each player's own (default)
+;   off  = no conversation hold; the guest's story simply follows the host's
+story_mode = host
+
+; A cutscene that a conversation would start while the other player has not caught up yet:
+;   block = it waits: the host's waits until the guest has heard the conversations before it; the guest's is left to
+;           the host to start (default)
+;   warn  = it starts anyway; the host gets a short notice
+;   off   = no check
+story_scene_gate = block
+
+[World]
+; Resting at a Mistle brings the enemies back for everyone, as in single player (on), behind a short fade while they
+; reload. off = the game's own co-op rule: enemies are not reset while a guest is there.
+rest_resets_enemies = on

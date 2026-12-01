@@ -3896,6 +3896,22 @@ static uint8_t detour_evalexpr(void *ctx, void *expr) {
     }
     return r;
 }
+// (12-01, Rikka's 11-29 session, issue #1 point 6) after the session ended his game built his own world with the host's look and code name
+// in memory, and the game's autosave wrote it into his save. The cause is open. save_identity_guard=1: CoopProbe compares our character's
+// code name / name / body type after every session with the ones seen while alone, and on a difference writes plugins\CoopNative.saveblock;
+// while it exists the game's saves are refused here (AppSaveManager::Save stub 0x1407C2D10 -> 0x146D46ED0, SaveASync stub 0x1407C3DA0 ->
+// 0x146D48210; with no task started SaveASyncIsDone answers done), so the save on disk keeps his own character until the game is restarted.
+typedef void (*save_fn)(void *ctx, int slot);
+static save_fn g_orig_save, g_orig_save_async;
+static int save_blocked(const char *what) {
+    char p[MAX_PATH + 32]; snprintf(p, sizeof p, "%sCoopNative.saveblock", g_dir);
+    if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) return 0;
+    static volatile LONG n;
+    if (InterlockedIncrement(&n) <= 50) logf_("save guard: %s refused (CoopNative.saveblock: our character's identity changed after a co-op session)", what);
+    return 1;
+}
+static void detour_save(void *ctx, int slot) { if (save_blocked("Save")) return; g_orig_save(ctx, slot); }
+static void detour_save_async(void *ctx, int slot) { if (save_blocked("SaveASync")) return; g_orig_save_async(ctx, slot); }
 static uint8_t detour_flow_exec(void *ctx, void *cls) {
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
     uintptr_t c = (uintptr_t)cls;
@@ -6377,6 +6393,9 @@ static DWORD WINAPI worker(LPVOID unused) {
     { install("DitherHide", ADDR_DITHER_IMPL, "\x48\x85\xC9\x0F\x84\x61\x01\x00\x00\x48\x89\x74\x24\x10\x57\x48", detour_dither, (void **)&g_orig_dither);
       install("DitherApply", ADDR_DITHER_APPLY, "\xE9\xCB\x32\x96\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_dapply, (void **)&g_orig_dapply);
       install("DitherFrameCheck", ADDR_DITHER_CHECK, "\x40\x57\x48\x83\xEC\x20\x80\xB9\x14\x0A\x00\x00\x00\x48\x89\xCF", detour_dcheck, (void **)&g_orig_dcheck); } }
+    { char sini[8192]; if (read_small_file("CoopNative.ini", sini, sizeof sini) && strstr(sini, "save_identity_guard=1")) {
+        install("AppSaveManager:Save", 0x1407C2D10ULL, "\xE9\xBB\x41\x58\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_save, (void **)&g_orig_save);
+        install("AppSaveManager:SaveASync", 0x1407C3DA0ULL, "\xE9\x6B\x44\x58\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_save_async, (void **)&g_orig_save_async); } }
     { char tini[8192]; if (read_small_file("CoopNative.ini", tini, sizeof tini) && strstr(tini, "story_mode=host") && strstr(tini, "story_talk_override=1"))
         install("EvaluateExpression", 0x1408A29A0ULL, "\xE9\xCB\xCF\x6F\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_evalexpr, (void **)&g_orig_evalexpr); }
     { char fini[8192]; if (read_small_file("CoopNative.ini", fini, sizeof fini) && strstr(fini, "story_scene_share=1"))
@@ -6990,6 +7009,28 @@ static void settings_apply(void) {
             const char *v = !_stricmp(val, "auto") ? "auto" : !_stricmp(val, "always") ? "always" : !_stricmp(val, "off") ? "off" : NULL;
             if (!v) { logf_("settings: %s = '%s' is not auto/always/off -> left as it is", key, val); continue; }
             changed += st_set(sl, "CoopSeamless config.txt", !_stricmp(key, "auto_host") ? "host" : "guest", v, key);
+        } else if (!_stricmp(key, "story_mode")) {
+            // (12-01 release prep) host = the story is the host's: its conversations wait for the guest to hear them himself, cutscenes
+            // started from either side are watched together, dialogue blood codes are each player's own; off = no conversation gate
+            const char *v = !_stricmp(val, "host") ? "host" : !_stricmp(val, "off") ? "off" : NULL;
+            if (!v) { logf_("settings: story_mode = '%s' is not host/off -> left as it is", val); continue; }
+            changed += st_set(ini, "CoopNative.ini", "story_mode", v, key);
+            if (!_stricmp(v, "host")) {
+                changed += st_set(ini, "CoopNative.ini", "story_talk_override", "1", key);
+                changed += st_set(ini, "CoopNative.ini", "story_scene_share", "1", key);
+                changed += st_set(ini, "CoopNative.ini", "story_scene_share_guest", "1", key);
+            } else {
+                changed += st_set(ini, "CoopNative.ini", "story_talk_override", "0", key);
+            }
+        } else if (!_stricmp(key, "story_scene_gate")) {
+            // (11-30, owner: "Block until he's caught up but this should be an option in the .ini file")
+            const char *v = !_stricmp(val, "block") ? "block" : !_stricmp(val, "warn") ? "warn" : !_stricmp(val, "off") ? "off" : NULL;
+            if (!v) { logf_("settings: story_scene_gate = '%s' is not block/warn/off -> left as it is", val); continue; }
+            changed += st_set(ini, "CoopNative.ini", "story_scene_gate", v, key);
+        } else if (!_stricmp(key, "rest_resets_enemies")) {
+            ST_NEED_ONOFF();
+            changed += st_set(ini, "CoopNative.ini", "rest_reload", b ? "1" : "0", key);
+            changed += st_set(ini, "CoopNative.ini", "rest_reload_fade", b ? "1" : "0", key);
         } else if (!_stricmp(key, "cooperative_password")) {
             logf_("settings: cooperative_password %s (CoopSeamless sets it as the game's matchmaking password)", *val ? "given" : "empty: the game's own setting stays");
         } else if (!_stricmp(key, "enemy_health_per_player") || !_stricmp(key, "enemy_damage_per_player") ||

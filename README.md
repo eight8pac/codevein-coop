@@ -1,6 +1,6 @@
 # Code Vein seamless co-op (work in progress)
 
-**Current kit: v0.358** (2026-12-01). The version is 0.<number of kits so far>; it goes up by one with every new kit, and the first number is kept for releases.
+**Current kit: v0.359** (2026-12-01). The version is 0.<number of kits so far>; it goes up by one with every new kit, and the first number is kept for releases.
 
 Mods that turn Code Vein (2019) co-op into one continuous session. The guest stays with the host through the deaths and boss
 kills that end a vanilla session: a dead guest spectates and comes back at the host's rest, the group teleports together, both
@@ -15,6 +15,8 @@ being made to play together (see Rest reset, Items per player and Vestige memori
 fixed (load guard). A first packaged prototype (v0.258, 2026-11-25) was played from a New Game to the first boss with a friend; the
 report and its fixes are under Playthrough fixes below. Players set the mod up in one file, `seamless_coop_settings.ini` (see Player
 settings below).
+
+**Players:** the short guide is [PLAYERS.md](PLAYERS.md); the release defaults for `CoopNative.ini` are drafted in [kit/CoopNative.ini.example](kit/CoopNative.ini.example).
 
 Findings, teardown table and QA live in the Co-op Anything write-up:
 <https://github.com/cranebeaker/coop-anything/tree/main/games/code-vein>

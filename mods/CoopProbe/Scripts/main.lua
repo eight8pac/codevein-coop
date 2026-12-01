@@ -10173,6 +10173,102 @@ function bcTalkWaitTick(pc, mine, helper)
     end
     bcTalkWait = keep
 end
+-- (12-01, Rikka's issue #1 point 6: his save took the host's look and code name after a session ended) save_identity_guard=1, both PCs:
+-- while we are alone (no online multiplay) our character's code name, name and body type are taken as ours (again after every session
+-- that ended with them unchanged); alone after a session with something different, plugins\CoopNative.saveblock stops the game's saves
+-- (CoopNative) and a message asks to restart the game, which loads the character from the save on disk. Removed when they match again.
+os.remove(WIN64 .. "\\plugins\\CoopNative.saveblock")
+idRec, idSession, idBlocked, idAt, idMsgAt = nil, false, false, -1000, -1000
+function idRead(me)
+    local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    if not valid(h) then return nil end
+    local function str(v) if v == nil then return nil end local ok, x = pcall(function() return v:ToString() end); if ok and x then return x end return tostring(v) end
+    local cn = str(try(function() return h:GetCodeName(me) end))
+    local nm = str(try(function() return h:GetCharacterName(me) end))
+    local male = try(function() return h:IsMaleByAppearance(me) end)
+    if cn == nil and nm == nil then return nil end
+    return string.format("code name '%s', name '%s', male %s", tostring(cn), tostring(nm), tostring(male))
+end
+function idMessage(msg)
+    local comp = FindFirstOf("BP_NetworkIndicatorUIComponent_C")
+    local ok = valid(comp) and pcall(function() comp:ShowActiveUserMessage(FText(msg), 8.0) end)
+    if not ok then pcall(hudNotice, msg, 3) end
+end
+-- (12-01, Rikka's issue #1 point 3: the host's CodeVein.log had 6950 "Network saturated" warnings, 100-400 a minute for the whole session;
+-- our own traffic is small: his numbers reports go to the host, and the story multicasts are few) the engine's own bandwidth per guest
+-- (UE4 defaults: MaxClientRate 15000, MaxInternetClientRate 10000 bytes/s; the guest asks with ConfiguredInternetSpeed / "netspeed") is
+-- logged once per session on both PCs; net_rate_boost=1: the host raises both caps to 100000 and the guest asks for 100000 (the game's
+-- own console command, which the host clamps to its cap)
+netRateSession, netRateAt = false, -1000
+function netRateTick()
+    if os.clock() - netRateAt < 3 then return end
+    netRateAt = os.clock()
+    local gs = appGS()
+    local sm = FindFirstOf("AppSessionManager")
+    local multi = valid(sm) and valid(gs) and try(function() return sm:IsOnlineMultiplay(gs) end)
+    if not multi then netRateSession, netRateAgainAt = false, nil; return end
+    if netRateAgainAt and os.clock() >= netRateAgainAt and iniHas("net_rate_boost=1") and grRoleNow() ~= 3 then
+        -- the host raises its caps at its own session start; asked again 10 s later in case ours came first
+        netRateAgainAt = nil
+        local pc, ksl = localPC(), StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+        local ok = valid(pc) and valid(ksl) and pcall(function() ksl:ExecuteConsoleCommand(pc, "netspeed 100000", pc) end)
+        log("net rate: guest asks for 100000 again (10 s later): " .. tostring(ok))
+    end
+    if netRateSession then return end
+    netRateSession = true
+    netRateAgainAt = os.clock() + 10
+    local host = grRoleNow() == 3
+    local nd = FindFirstOf("SteamNetDriver") or FindFirstOf("IpNetDriver") or FindFirstOf("NetDriver")
+    local lp = FindFirstOf("LocalPlayer")
+    local function num(o, f) return valid(o) and try(function() return o[f] end) or nil end
+    local before = string.format("net driver %s: MaxClientRate %s, MaxInternetClientRate %s, NetServerMaxTickRate %s | our player: ConfiguredInternetSpeed %s, ConfiguredLanSpeed %s",
+        valid(nd) and name(nd) or "-", tostring(num(nd, "MaxClientRate")), tostring(num(nd, "MaxInternetClientRate")), tostring(num(nd, "NetServerMaxTickRate")),
+        tostring(num(lp, "ConfiguredInternetSpeed")), tostring(num(lp, "ConfiguredLanSpeed")))
+    log("net rate: " .. (host and "host" or "guest") .. ", session start: " .. before)
+    if not iniHas("net_rate_boost=1") then return end
+    if host then
+        local a = valid(nd) and pcall(function() nd.MaxClientRate = 100000 end)
+        local b = valid(nd) and pcall(function() nd.MaxInternetClientRate = 100000 end)
+        log(string.format("net rate: host caps -> 100000 (%s, %s): now %s / %s", tostring(a), tostring(b), tostring(num(nd, "MaxClientRate")), tostring(num(nd, "MaxInternetClientRate"))))
+    else
+        local pc = localPC()
+        local ksl = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+        local ok = valid(pc) and valid(ksl) and pcall(function() ksl:ExecuteConsoleCommand(pc, "netspeed 100000", pc) end)
+        log(string.format("net rate: guest asks for 100000 (netspeed %s): ConfiguredInternetSpeed now %s", tostring(ok), tostring(num(lp, "ConfiguredInternetSpeed"))))
+    end
+end
+function idGuardTick()
+    if not iniHas("save_identity_guard=1") or os.clock() - idAt < 2 then return end
+    idAt = os.clock()
+    local gs = appGS()
+    local sm = FindFirstOf("AppSessionManager")
+    local multi = valid(sm) and valid(gs) and try(function() return sm:IsOnlineMultiplay(gs) end)
+    if multi then idSession = true; return end
+    if coopLoading or not streamSettled(os.clock()) then return end
+    local me = try(function() return localPC().Pawn end)
+    if not (valid(me) and name(me):find("BP_Player_C", 1, true)) then return end
+    local id = idRead(me)
+    if not id then return end
+    if not idRec or not idSession or id == idRec then
+        if idRec ~= id then log("save guard: our character while alone: " .. id .. (idRec and (" (was " .. idRec .. ")") or "")) end
+        if idBlocked then
+            idBlocked = false; os.remove(WIN64 .. "\\plugins\\CoopNative.saveblock")
+            log("save guard: our character matches again -> saves allowed")
+        elseif idSession then log("save guard: after the session our character is still " .. id) end
+        idRec, idSession = id, false
+        return
+    end
+    if not idBlocked then
+        idBlocked = true
+        local f = io.open(WIN64 .. "\\plugins\\CoopNative.saveblock", "w")
+        if f then f:write(idRec .. "\n" .. id .. "\n"); f:close() end
+        log("save guard: AFTER THE SESSION OUR CHARACTER CHANGED: " .. id .. " (before: " .. idRec .. ") -> the game's saves are stopped until the game is restarted")
+    end
+    if os.clock() - idMsgAt > 30 then
+        idMsgAt = os.clock()
+        pcall(idMessage, "Your character's data got mixed up in co-op. Saving is paused: restart the game to load your own character.")
+    end
+end
 function bloodCodeSyncGuest()
     if #bcIn == 0 and #bcTalkWait == 0 then return end
     local pc = localPC()
@@ -11785,6 +11881,8 @@ local function probeCommands()
     if not world then pcall(titleVersion) else titleDone = false end
     if world then pcall(bloodCodeSyncHost) end
     if world then pcall(bloodCodeSyncGuest) end
+    if world then pcall(idGuardTick) end
+    if world then pcall(netRateTick) end
     if world then pcall(chestSyncHost) end
     pcall(bossKillRevive)   -- not "world": a dead host may have no character
     pcall(bossForceTick)
