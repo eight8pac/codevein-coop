@@ -10279,15 +10279,52 @@ function unstuckHost(fromGuest)
                 unstuck = true, keepHp = (type(ghp) == "number" and ghp > 0) and ghp or nil }
             grReadyAt = nil
             phaseArm = os.clock()
-            pcall(function() c:ClientMessage("CoopUnstuck:1:0", FName("None"), 0) end)
+            pcall(function() c:ClientMessage("CoopUnstuck:1:" .. (memplace and 1 or 0), FName("None"), 0) end)
             hudNotice(fromGuest and "Your partner is stuck: bringing them beside you" or "Bringing your partner beside you", 3)
             log("unstuck: " .. name(c) .. " -> " .. (memplace and "inside a memory: his character is put beside ours (memplace)"
                 or "the restore's staged move: his character held, the game's RequestPlayerSpawn beside us, held until his PC has the levels"))
         end
     end
 end
+-- (12-01, owner: "does it rebuild the character too? because we've had instances where the guest gets no control over their character")
+-- Outside a memory the move is a new character (RequestPlayerSpawn), which renews the character's own movement. "No control" also came
+-- from locks on our controller that a new character keeps (a scene's temporary input mask, ignore-move flags, UI-only input mode after
+-- a hidden death screen, a death fade that never counted down), so once the move is done here the respawn's own unlock (unlockInput:
+-- view back on our character, masks and ignore flags cleared, input enabled, game input mode, the fade ended once) runs for 3 s.
+-- Not while a scene plays here or our memory intro runs; with no new character within 30 s it runs on the one we have.
+unstuckMove = nil
+function unstuckMoveTick()
+    local m = unstuckMove
+    if not m then return end
+    local pc = localPC()
+    local me = valid(pc) and try(function() return pc.Pawn end) or nil
+    local meOk = valid(me) and name(me):find("BP_Player_C", 1, true) ~= nil
+    local ma = meOk and try(function() return me:GetAddress() end) or nil
+    local ready
+    if m.memplace then ready = os.clock() - m.at > 2 and "put beside the host"
+    elseif ma and ma ~= m.old then ready = "new character"
+    elseif os.clock() - m.at > 30 then ready = "no new character within 30 s, the one we have" end
+    if not ready or not meOk then return end
+    if unstuckSeqPlaying() or giIntro then
+        if not m.waitLogged then m.waitLogged = true; log("unstuck: a scene plays here -> our input unlock waits for its end") end
+        if os.clock() - m.at < 90 then return end
+    end
+    unstuckMove = nil
+    local cm = try(function() return me.CharacterMovement end)
+    local mm = valid(cm) and try(function() return cm.MovementMode end) or nil
+    local before = string.format("move input ignored %s, look input ignored %s, movement %s",
+        tostring(try(function() return pc:IsMoveInputIgnored() end)), tostring(try(function() return pc:IsLookInputIgnored() end)), tostring(mm))
+    if mm == 0 then pcall(function() cm:SetMovementMode(1, 0) end) end
+    unlockUntil, unlockedPawn = os.clock() + 3, nil
+    log("unstuck: after the move (" .. ready .. "): our " .. unstuckState(me) .. " | " .. before .. " -> input unlock for 3 s" .. (mm == 0 and ", walking again" or ""))
+end
 function unstuckAnswer(code, n)
     unstuckAskAt = nil
+    if code == 1 then
+        local pc = localPC()
+        local me = valid(pc) and try(function() return pc.Pawn end) or nil
+        unstuckMove = { at = os.clock(), memplace = n == 1, old = valid(me) and try(function() return me:GetAddress() end) or nil }
+    end
     local msgs = { [1] = "Moving you beside the host", [2] = "A scene is playing: try again after it",
         [3] = "The host's character isn't ready: try again in a moment", [4] = "A move is already under way",
         [5] = "Unstuck again in " .. tostring(n) .. " s", [6] = "You're down: the game brings you back itself" }
@@ -12019,6 +12056,7 @@ local function probeCommands()
     if world then pcall(idGuardTick) end
     if world then pcall(netRateTick) end
     pcall(unstuckTick, world)
+    if world then pcall(unstuckMoveTick) end
     if world then pcall(chestSyncHost) end
     pcall(bossKillRevive)   -- not "world": a dead host may have no character
     pcall(bossForceTick)
