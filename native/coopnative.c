@@ -3505,6 +3505,129 @@ static DWORD WINAPI uk_thread(LPVOID unused) {
     }
     return 0;
 }
+// ---- Lobby probe (12-01, research for a third player; owner: "the whole reason i started this project is so i can play with 2 of
+// my friends ... start intense research on getting that to work") lobby_probe=1, log only. The engine accepts 16 players
+// (AppGameSession MaxPlayers 16) and the game's own logic only asks GetOnlineOtherPlayerNum > 0 (all 5 callers test > 0), so the
+// one-guest limit is most likely the Steam lobby the game creates. This logs, on both PCs, what the game asks Steam for:
+// CreateLobby (type, member limit), the member limit / joinable / type changes, the lobby data keys (values only when numeric:
+// a matchmaking password may be among them), the guest's search filters and JoinLobby; every 5 s the lobby's member count and limit.
+// ISteamMatchmaking (SteamMatchMaking009, Steamworks 1.42) is reached through SteamClient()->GetISteamMatchmaking; the vtable slots
+// are read from the SDK's own flat wrappers at run time (SteamAPI_ISteamMatchmaking_* = "mov rax,[rcx]; jmp/call [rax+N]"), and every
+// detour passes its four registers through unchanged.
+typedef unsigned long long (*lp_fn)(void *, unsigned long long, unsigned long long, unsigned long long);
+#define LP_N 12
+static const char *g_lp_name[LP_N] = { "RequestLobbyList", "AddRequestLobbyListStringFilter", "AddRequestLobbyListNumericalFilter",
+    "AddRequestLobbyListFilterSlotsAvailable", "AddRequestLobbyListDistanceFilter", "AddRequestLobbyListResultCountFilter", "CreateLobby",
+    "JoinLobby", "SetLobbyData", "SetLobbyMemberLimit", "SetLobbyType", "SetLobbyJoinable" };
+static lp_fn g_lp_orig[LP_N];
+static void *g_lp_mm;
+static volatile unsigned long long g_lp_lobby;
+static volatile LONG g_lp_data_lines;
+static void lp_text(const char *s, char *out, size_t n) {
+    // a short readable copy: the text when it is only digits / sign / dot, else its length (no free text in the log)
+    if (!s || (uintptr_t)s < 0x10000) { snprintf(out, n, "(null)"); return; }
+    size_t len = 0; int plain = 1;
+    if (!readable((uintptr_t)s, 1)) { snprintf(out, n, "(unreadable)"); return; }
+    while (len < 200 && readable((uintptr_t)s + len, 1) && s[len]) { char c = s[len]; if (!((c >= '0' && c <= '9') || c == '-' || c == '.')) plain = 0; len++; }
+    if (plain && len && len < 40) snprintf(out, n, "%.*s", (int)len, s);
+    else snprintf(out, n, "(text, %u chars)", (unsigned)len);
+}
+static void lp_key(const char *s, char *out, size_t n) {
+    if (!s || (uintptr_t)s < 0x10000) { snprintf(out, n, "(null)"); return; }
+    size_t len = 0;
+    while (len < 48 && readable((uintptr_t)s + len, 1) && s[len] >= 32 && s[len] < 127) len++;
+    snprintf(out, n, "%.*s", (int)len, s);
+}
+static void lp_log(int i, unsigned long long a, unsigned long long b, unsigned long long c, unsigned long long r) {
+    char k[64], v[64];
+    switch (i) {
+    case 0: logf_("lobby probe: RequestLobbyList -> call %llu", r); break;
+    case 1: lp_key((const char *)a, k, sizeof k); lp_text((const char *)b, v, sizeof v); logf_("lobby probe: search filter string '%s' %s cmp %d", k, v, (int)c); break;
+    case 2: lp_key((const char *)a, k, sizeof k); logf_("lobby probe: search filter number '%s' %d cmp %d", k, (int)b, (int)c); break;
+    case 3: logf_("lobby probe: search filter slots available >= %d", (int)a); break;
+    case 4: logf_("lobby probe: search filter distance %d", (int)a); break;
+    case 5: logf_("lobby probe: search filter result count %d", (int)a); break;
+    case 6: logf_("lobby probe: CreateLobby(type %d, member limit %d) -> call %llu", (int)a, (int)b, r); break;
+    case 7: g_lp_lobby = a; logf_("lobby probe: JoinLobby(lobby %llu) -> call %llu", a, r); break;
+    case 8:
+        g_lp_lobby = a;
+        if (InterlockedIncrement(&g_lp_data_lines) <= 120) {
+            lp_key((const char *)b, k, sizeof k); lp_text((const char *)c, v, sizeof v);
+            logf_("lobby probe: SetLobbyData(lobby %llu, '%s' = %s) -> %d", a, k, v, (int)(r & 0xFF));
+        }
+        break;
+    case 9: g_lp_lobby = a; logf_("lobby probe: SetLobbyMemberLimit(lobby %llu, %d) -> %d", a, (int)b, (int)(r & 0xFF)); break;
+    case 10: g_lp_lobby = a; logf_("lobby probe: SetLobbyType(lobby %llu, type %d) -> %d", a, (int)b, (int)(r & 0xFF)); break;
+    case 11: g_lp_lobby = a; logf_("lobby probe: SetLobbyJoinable(lobby %llu, %d) -> %d", a, (int)(b & 0xFF), (int)(r & 0xFF)); break;
+    }
+}
+#define LP_DET(i) static unsigned long long lp_det_##i(void *s, unsigned long long a, unsigned long long b, unsigned long long c) { \
+        unsigned long long r = g_lp_orig[i](s, a, b, c); lp_log(i, a, b, c, r); return r; }
+LP_DET(0) LP_DET(1) LP_DET(2) LP_DET(3) LP_DET(4) LP_DET(5) LP_DET(6) LP_DET(7) LP_DET(8) LP_DET(9) LP_DET(10) LP_DET(11)
+static void *g_lp_det[LP_N] = { (void *)lp_det_0, (void *)lp_det_1, (void *)lp_det_2, (void *)lp_det_3, (void *)lp_det_4, (void *)lp_det_5,
+    (void *)lp_det_6, (void *)lp_det_7, (void *)lp_det_8, (void *)lp_det_9, (void *)lp_det_10, (void *)lp_det_11 };
+static int lp_slot(HMODULE api, const char *name) {
+    // the vtable offset from the SDK's flat wrapper: FF 60 d8 / FF 50 d8 (jmp/call [rax+d8]) or FF A0 / FF 90 d32
+    char full[96]; snprintf(full, sizeof full, "SteamAPI_ISteamMatchmaking_%s", name);
+    const uint8_t *f = (const uint8_t *)GetProcAddress(api, full);
+    if (!f) return -1;
+    for (int k = 0; k < 20; k++) {
+        if (f[k] == 0xFF && (f[k + 1] == 0x60 || f[k + 1] == 0x50)) return f[k + 2] / 8;
+        if (f[k] == 0xFF && (f[k + 1] == 0xA0 || f[k + 1] == 0x90)) return (int)(*(const uint32_t *)(f + k + 2) / 8);
+    }
+    return -1;
+}
+static DWORD WINAPI lp_thread(LPVOID unused) {
+    (void)unused;
+    HMODULE api = NULL;
+    void *mm = NULL;
+    for (int t = 0; t < 90 && !mm; t++) {
+        Sleep(2000);
+        if (!api) api = GetModuleHandleA("steam_api64.dll");
+        if (!api) continue;
+        void *(*client)(void) = (void *(*)(void))GetProcAddress(api, "SteamClient");
+        int (*huser)(void) = (int (*)(void))GetProcAddress(api, "SteamAPI_GetHSteamUser");
+        int (*hpipe)(void) = (int (*)(void))GetProcAddress(api, "SteamAPI_GetHSteamPipe");
+        if (!client || !huser || !hpipe) { logf_("lobby probe: steam_api64.dll lacks SteamClient / GetHSteamUser / GetHSteamPipe -> off"); return 0; }
+        void *c = client();
+        int u = huser(), pp = hpipe();
+        if (!c || !u || !pp) continue;
+        int gi = -1;
+        const uint8_t *w = (const uint8_t *)GetProcAddress(api, "SteamAPI_ISteamClient_GetISteamMatchmaking");
+        if (w) for (int k = 0; k < 20; k++) if (w[k] == 0xFF && (w[k + 1] == 0x60 || w[k + 1] == 0x50)) { gi = w[k + 2] / 8; break; }
+        if (gi < 0) { logf_("lobby probe: GetISteamMatchmaking slot not found -> off"); return 0; }
+        void *(*get)(void *, int, int, const char *) = (void *(*)(void *, int, int, const char *))(*(void ***)c)[gi];
+        mm = get(c, u, pp, "SteamMatchMaking009");
+        if (!mm) { logf_("lobby probe: no SteamMatchMaking009 interface -> off"); return 0; }
+    }
+    if (!mm) { logf_("lobby probe: Steam not ready within 180 s -> off"); return 0; }
+    g_lp_mm = mm;
+    void **vt = *(void ***)mm;
+    int ok = 0;
+    for (int i = 0; i < LP_N; i++) {
+        int s = lp_slot(api, g_lp_name[i]);
+        if (s < 0 || s > 60) { logf_("lobby probe: %s: no vtable slot", g_lp_name[i]); continue; }
+        MH_STATUS cst = MH_CreateHook(vt[s], g_lp_det[i], (void **)&g_lp_orig[i]);
+        MH_STATUS est = cst == MH_OK ? MH_EnableHook(vt[s]) : cst;
+        if (est == MH_OK) ok++;
+        logf_("lobby probe: %s = slot %d at %p -> %s", g_lp_name[i], s, vt[s], est == MH_OK ? "hooked" : MH_StatusToString(est));
+    }
+    int s_num = lp_slot(api, "GetNumLobbyMembers"), s_lim = lp_slot(api, "GetLobbyMemberLimit");
+    logf_("lobby probe: %d of %d hooked; member count slot %d, limit slot %d", ok, LP_N, s_num, s_lim);
+    int last_n = -2, last_l = -2; unsigned long long last_lobby = 0;
+    for (;;) {
+        Sleep(5000);
+        unsigned long long lob = g_lp_lobby;
+        if (!lob || s_num < 0 || s_lim < 0) continue;
+        int n = ((int (*)(void *, unsigned long long))vt[s_num])(mm, lob);
+        int l = ((int (*)(void *, unsigned long long))vt[s_lim])(mm, lob);
+        if (n != last_n || l != last_l || lob != last_lobby) {
+            logf_("lobby probe: lobby %llu has %d member(s), limit %d", lob, n, l);
+            last_n = n; last_l = l; last_lobby = lob;
+        }
+    }
+    return 0;
+}
 static void pn_read(void) {
     char b[6144];
     if (!read_small_file("CoopNative.piano", b, sizeof b)) return;
@@ -6358,6 +6481,7 @@ static DWORD WINAPI worker(LPVOID unused) {
         char lini[4096] = "";
         if (read_small_file("CoopNative.ini", lini, sizeof lini) && strstr(lini, "live_logs=1")) CreateThread(NULL, 0, live_thread, NULL, 0, NULL);
         CreateThread(NULL, 0, uk_thread, NULL, 0, NULL);   // (12-01) the unstuck key; idle while unstuck_key is off
+        if (strstr(lini, "lobby_probe=1")) CreateThread(NULL, 0, lp_thread, NULL, 0, NULL);   // (12-01) research for a third player
         if (strstr(lini, "lock_reset_tp=1")) { g_lock_reset_tp = 1; logf_("lock_reset_tp: stuck appear lock after a Mistle teleport is reset (v7)"); }
         if (strstr(lini, "rest_census=1"))
             install("EnemyCommonBase:Multicast_SpawnRPC thunk", 0x140ABD540ULL,
