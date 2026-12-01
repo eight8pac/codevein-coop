@@ -15,6 +15,7 @@ its memory. Expect rough edges in later stages and tell us about them (see Repor
   conversations are each player's own.
 - Resting at a Mistle resets the enemies for everyone, as in single player. Everyone can open their own Mistle menu,
   level up and change gear.
+- The guest can open doors and light Mistles in the host's world; they count in his own world too.
 - Items on the ground are per player: each player sees what their own save has not picked up yet.
 - Boss rewards and the story position reached together also count in the guest's own world.
 
@@ -65,7 +66,6 @@ Each line is explained in the file. The main ones:
 ## Known issues
 
 - Rarely, a cutscene or a memory start is slightly out of step between the two screens.
-- A guest opening doors or lighting Mistles in the host's world is not verified yet, so it is off in the kit.
 
 ## Reporting a problem
 

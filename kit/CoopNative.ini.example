@@ -1,4 +1,4 @@
-; Code Vein seamless co-op - internal switches, release defaults (DRAFT, kit v0.358, 2026-12-01)
+; Code Vein seamless co-op - internal switches, release defaults (DRAFT, kit v0.360, 2026-12-01)
 ;
 ; Copied as <game>\CodeVein\Binaries\Win64\plugins\CoopNative.ini on every PC (host and guest).
 ; Players change the main choices in seamless_coop_settings.ini (password, auto host and join, votes, rewards,
@@ -105,6 +105,10 @@ vestige_relay=1
 memory_vote=1
 host_vestige=1
 
+; ---- Doors and Mistles: the guest opens doors and lights Mistles in the host's world ----
+guest_doors=1
+guest_mistles=1
+
 ; ---- Stability and protection ----
 lua_game_thread_loop=1
 lua_crash_lines=1
@@ -115,7 +119,6 @@ net_rate_boost=1
 unstuck_key=F8
 
 ; ---- Not in the release yet (switched off here) ----
-; guest_doors, guest_mistles: a guest opening doors and lighting Mistles in the host's world, not verified
 ; guest_vestige: the guest's own vestige restoration in co-op, does not play together yet
 ; group_rest: heal every player at the host's rest, untested
 ; chain_follow, sync_spawn, memory_intro_hostplace: earlier designs, replaced
