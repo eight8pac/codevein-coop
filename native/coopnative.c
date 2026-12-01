@@ -5736,6 +5736,127 @@ static void ac_name(uintptr_t p, char *out, size_t n) {
     }
 }
 
+// ---- Memory zones: the host decides (12-01, memory_zone_host=1; owner: "the host should decide. same applies to boss fights") ----
+// A memory's level script reacts to its trigger zones (273 overlap events in the 49 memories; only one of them looks at who walked in,
+// and it only checks for a player) on the assumption that only the player moves in a memory. In co-op more moves there: the guest's
+// character, our helpers, and on the Ridge the memory's own talk sphere, which armed the memory's exit at the start (the first skip then
+// left the whole memory). Now a zone event runs only when the host's character set it off, on every PC (on the guest's PC his copy of the
+// level script then follows the host's character, keeping both levels in step with the game's own logic). Everything else is dropped
+// before the script sees it, so the game's own step (arming the exit, the skip prompt, the NPC swap, the end) runs complete and at the
+// moment it was made for.
+// How: each overlap event is a script UFunction whose native pointer (Func) is UObject::ProcessInternal; its Func is pointed at mz_exec,
+// which reads the event's parameters (FFrame Locals +0x28: OverlappedActor, OtherActor) and calls ProcessInternal only for the host's
+// character. The host's character: a BP_Player_C that on the host (Role 3 at +0x118) is not a remote player's (RemoteRole at +0x8F is
+// not 2), and on a guest's PC is not his own (Role 1, simulated). Respawns need nothing: the roles come with every new character.
+#define MZ_PROCESS_INTERNAL 0x149F365F0ULL
+static volatile LONG g_mz_lines;
+static size_t g_mz_func_off;
+static int g_mz_on;
+static void mz_name(uintptr_t p, char *out, size_t n) {
+    // as ac_name, but the engine's string is freed (FMemory::Free 0x140BDF9B0): the scan names thousands of objects
+    struct ac_fstr s = { 0, 0, 0 };
+    out[0] = '?'; out[1] = 0;
+    ((ac_fname_tostring_t)0x140CC92D0ULL)((const void *)(p + 0x18), &s);
+    if (s.data && s.num > 0 && readable((uintptr_t)s.data, (size_t)s.num * 2)) {
+        size_t k = 0;
+        for (; k + 1 < n && k < (size_t)s.num && s.data[k]; k++) out[k] = (char)(s.data[k] < 128 ? s.data[k] : '?');
+        out[k] = 0;
+    }
+    if (s.data) ((void (*)(void *))0x140BDF9B0ULL)(s.data);
+}
+static int mz_host_char(uintptr_t o) {
+    if (!ac_is_obj(o) || !readable(o + 0x118, 1) || !readable(o + 0x8F, 1)) return 0;
+    char cn[64]; mz_name(*(uintptr_t *)(o + 0x10), cn, sizeof cn);
+    if (strcmp(cn, "BP_Player_C") != 0) return 0;
+    uint8_t role = *(uint8_t *)(o + 0x118), remote = *(uint8_t *)(o + 0x8F);
+    return role == 3 ? remote != 2 : role == 1;
+}
+static void mz_exec(void *ctx, void *stack, void *result) {
+    uintptr_t st = (uintptr_t)stack, loc = 0, other = 0, node = 0;
+    if (st && readable(st + 0x28, 8)) { loc = *(uintptr_t *)(st + 0x28); node = *(uintptr_t *)(st + 0x10); }
+    if (loc && readable(loc + 8, 8)) other = *(uintptr_t *)(loc + 8);
+    int host = other ? mz_host_char(other) : 1;
+    if (InterlockedIncrement(&g_mz_lines) <= 300) {
+        char fn[160] = "?", on[96] = "?";
+        if (ac_is_obj(node)) mz_name(node, fn, sizeof fn);
+        if (other && ac_is_obj(other)) mz_name(other, on, sizeof on);
+        logf_("memory zone: %s set off by %s -> %s", fn, on, host ? "runs (the host's character)" : "IGNORED (not the host's character)");
+    }
+    if (!host) return;
+    ((exec_fn)MZ_PROCESS_INTERNAL)(ctx, stack, result);
+}
+// open addressing: object pointer -> 1 yes / 2 no (class is "Function"; outer is a memory level script class)
+#define MZ_SLOTS 65536
+// two tables: [0] class -> is it "Function", [1] outer -> is it a memory level script class (a class can be asked both ways)
+static uintptr_t g_mz_key[2][MZ_SLOTS];
+static uint8_t g_mz_val[2][MZ_SLOTS];
+static int mz_memo(int tab, uintptr_t k, int set) {
+    size_t h = (size_t)((k >> 4) * 0x9E3779B97F4A7C15ULL) & (MZ_SLOTS - 1);
+    for (int i = 0; i < 64; i++, h = (h + 1) & (MZ_SLOTS - 1)) {
+        if (g_mz_key[tab][h] == k) { if (set) g_mz_val[tab][h] = (uint8_t)set; return g_mz_val[tab][h]; }
+        if (!g_mz_key[tab][h]) { if (set) { g_mz_key[tab][h] = k; g_mz_val[tab][h] = (uint8_t)set; } return set; }
+    }
+    return set;
+}
+static int mz_scan(const char *why) {
+    int num = *(volatile int *)0x14429EC5CULL;
+    uintptr_t items = *(volatile uintptr_t *)0x14429EC50ULL;
+    if (!items || num <= 0 || num > 4000000) return 0;
+    memset(g_mz_key, 0, sizeof g_mz_key);
+    int funcs = 0, patched = 0, already = 0, odd = 0;
+    char nm[192];
+    for (int i = 0; i < num; i++) {
+        uintptr_t it = items + (uintptr_t)i * 0x18;
+        if (!readable(it, 8)) continue;
+        uintptr_t o = *(volatile uintptr_t *)it;
+        if (!o || !readable(o + 0x20, 8)) continue;
+        uintptr_t cls = *(uintptr_t *)(o + 0x10), outer = *(uintptr_t *)(o + 0x20);
+        if (!cls || !outer) continue;
+        int c = mz_memo(0, cls, 0);
+        if (!c) { if (!ac_is_obj(cls)) continue; mz_name(cls, nm, sizeof nm); c = mz_memo(0, cls, strcmp(nm, "Function") == 0 ? 1 : 2); }
+        if (c != 1) continue;
+        int m = mz_memo(1, outer, 0);
+        if (!m) { if (!ac_is_obj(outer)) continue; mz_name(outer, nm, sizeof nm); m = mz_memo(1, outer, strncmp(nm, "Memory_e", 8) == 0 ? 1 : 2); }
+        if (m != 1) continue;
+        mz_name(o, nm, sizeof nm);
+        if (strncmp(nm, "BndEvt__", 8) != 0 || !strstr(nm, "ActorBeginOverlap")) continue;
+        funcs++;
+        if (!g_mz_func_off) {
+            // the native pointer of a script function is ProcessInternal: its slot in this UFunction is Func
+            for (size_t off = 0x80; off <= 0x180; off += 8)
+                if (readable(o + off, 8) && *(uintptr_t *)(o + off) == MZ_PROCESS_INTERNAL) { g_mz_func_off = off; break; }
+            if (g_mz_func_off) logf_("memory zones: UFunction::Func found at +0x%zX (%s)", g_mz_func_off, nm);
+            else { logf_("memory zones: no ProcessInternal pointer in %s -> left alone", nm); odd++; continue; }
+        }
+        uintptr_t slot = o + g_mz_func_off;
+        if (!readable(slot, 8)) continue;
+        uintptr_t cur = *(volatile uintptr_t *)slot;
+        if (cur == (uintptr_t)mz_exec) { already++; continue; }
+        if (cur != MZ_PROCESS_INTERNAL) { odd++; continue; }
+        InterlockedExchange64((volatile LONG64 *)slot, (LONG64)(uintptr_t)mz_exec);
+        patched++;
+    }
+    if (patched || odd) logf_("memory zones (%s): %d zone event(s) in memory scripts, %d now answer to the host's character only, %d already, %d left alone",
+                              why, funcs, patched, already, odd);
+    return patched;
+}
+static DWORD WINAPI mz_thread(LPVOID unused) {
+    (void)unused;
+    logf_("memory zones: on (memory_zone_host): zone events in memories run only for the host's character");
+    ULONGLONG seen = 0;
+    for (;;) {
+        Sleep(500);
+        ULONGLONG m = g_memory_at;
+        if (!m || m == seen) continue;
+        seen = m;
+        // the memory's level streams in after PlayMemoryResidue: three looks
+        Sleep(1000); mz_scan("memory start +1 s");
+        Sleep(3000); mz_scan("memory start +4 s");
+        Sleep(6000); mz_scan("memory start +10 s");
+    }
+    return 0;
+}
+
 // Boot trace (boot_trace=1; owner 2026-11-22: "put on a few hooks to see what exactly happens on boot up and when i press on
 // "continue". then we can work on calling only the "continue" function from the getgo"). plugins\CoopNative.tracelist (made by the
 // tools from local/mp-research/implmap.txt) names one native exec function per line: "<hex address> <Class:Function>". Each gets a
@@ -6495,6 +6616,7 @@ static DWORD WINAPI worker(LPVOID unused) {
         if (read_small_file("CoopNative.ini", lini, sizeof lini) && strstr(lini, "live_logs=1")) CreateThread(NULL, 0, live_thread, NULL, 0, NULL);
         CreateThread(NULL, 0, uk_thread, NULL, 0, NULL);   // (12-01) the unstuck key; idle while unstuck_key is off
         if (strstr(lini, "lobby_probe=1")) CreateThread(NULL, 0, lp_thread, NULL, 0, NULL);   // (12-01) research for a third player
+        if (strstr(lini, "memory_zone_host=1")) { g_mz_on = 1; CreateThread(NULL, 0, mz_thread, NULL, 0, NULL); }   // (12-01) the host decides
         if (strstr(lini, "lock_reset_tp=1")) { g_lock_reset_tp = 1; logf_("lock_reset_tp: stuck appear lock after a Mistle teleport is reset (v7)"); }
         if (strstr(lini, "rest_census=1"))
             install("EnemyCommonBase:Multicast_SpawnRPC thunk", 0x140ABD540ULL,
