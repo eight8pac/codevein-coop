@@ -65,7 +65,6 @@ Each line is explained in the file. The main ones:
 ## Known issues
 
 - Rarely, a cutscene or a memory start is slightly out of step between the two screens.
-- The Depths have not been tested in co-op yet.
 - A guest opening doors or lighting Mistles in the host's world is not verified yet, so it is off in the kit.
 
 ## Reporting a problem
