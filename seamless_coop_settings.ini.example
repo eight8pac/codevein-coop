@@ -70,8 +70,8 @@ story_mode = host
 story_scene_gate = block
 
 [World]
-; Resting at a Mistle brings the enemies back for everyone, as in single player (on), behind a short fade while they
-; reload. off = the game's own co-op rule: enemies are not reset while a guest is there.
+; Resting at a Mistle brings the enemies back for everyone, as in single player (on).
+; off = the game's own co-op rule: enemies are not reset while a guest is there.
 rest_resets_enemies = on
 
 [Help]

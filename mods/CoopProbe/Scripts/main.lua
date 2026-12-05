@@ -6748,8 +6748,15 @@ function guestRestoreTick()
                 -- (0,0,70, 115 m away) with movement None: his own move cannot work there (our PC moves his character). Asking his PC first
                 -- (1.5 s quiet + answer) and respawning him cost 3-4 s and gave a new character without movement. Inside a memory his
                 -- existing character is put beside ours at once and set walking (memplace)
-                local memplace = check and valid(FindFirstOf("MuseumUtilityActor"))
-                if memplace then check = false end
+                local museum = valid(FindFirstOf("MuseumUtilityActor"))
+                -- (12-05 18:47 round: at the start of the Mia cutscene the game re-created our character; his staged move then gave HIM a new
+                -- character in the middle of the cutscene, which on his PC never finished its setup: invisible, no control, and the joint
+                -- move afterwards moved only that empty shell) inside a running memory only the move INTO it (the first after our memory
+                -- start) makes him a new character; every later move puts his existing character beside ours (joint move)
+                local inMem = memHostActive and museum
+                if inMem then memHostEntries = (memHostEntries or 0) + 1 end
+                local memplace = (check and museum) or (inMem and memHostEntries >= 2)
+                if memplace then check = false; staged = false end
                 local sx, sy, sz, syaw = rest:match("[SN]%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)")
                 grList[#grList + 1] = { pc = tonumber(pc, 16), old = tonumber(old, 16), at = os.clock(), staged = staged, check = check, memplace = memplace,
                     spot = sx and { X = tonumber(sx), Y = tonumber(sy), Z = tonumber(sz), Yaw = tonumber(syaw) } or nil }
@@ -8168,8 +8175,8 @@ local function sceneRelay()
         for _, l in ipairs(lines) do
             local msg
             if l == "skip" then msg = "CoopSkip"; if isHost and memHostOn then memFollowAt = os.clock() end
-            elseif l == "memstart" then msg = "CoopMemoryStart"; memHostOn = true; memBaseLogUntil = os.clock() + 60
-            elseif l == "memend" then msg = "CoopMemoryEnd"; memHostOn = false; memFollowAt = nil
+            elseif l == "memstart" then msg = "CoopMemoryStart"; memHostOn = true; memBaseLogUntil = os.clock() + 60; memHostActive, memHostEntries = true, 0
+            elseif l == "memend" then msg = "CoopMemoryEnd"; memHostOn = false; memFollowAt = nil; memHostActive = false
             else
                 local ni, nn, ci, ev = l:match("^event (%-?%d+) (%-?%d+) (%-?%d+) (.+)$")
                 if ev then
@@ -8227,9 +8234,21 @@ local function sceneRelay()
                 if busySent == true and not memEnd and not inMem then why = "our blood code scene runs"
                 elseif not camTaken and not memEnd and not inMem then why = "no cutscene has our camera now" end
             end
-            if on and valid(comp) and not why then local af = io.open(WIN64 .. "\\plugins\\CoopNative.allowskip", "w"); if af then af:write("1"); af:close() end end
-            local ok = on and valid(comp) and not why and pcall(function() comp:RequestSkipEvent() end)
-            log("scene relay: host skipped -> " .. (why and ("dropped here: " .. why) or on and ("skip " .. tostring(ok)) or "logged only (scene_relay off)"))
+            if on and not why then local af = io.open(WIN64 .. "\\plugins\\CoopNative.allowskip", "w"); if af then af:write("1"); af:close() end end
+            -- (12-05 18:48 round, owner: "he doesnt hear nicola say 'thanks'") inside the memory the skip prompt was not up on his screen
+            -- (RequestSkipEvent -> 0), so his memory never ran its own leaving scene (e06900_Suc: Nicola's line, then the end). Inside a
+            -- memory his game now skips the way the game's own skip does: MuseumUtilityManager:SkipCurrentMuseum (his museum runs the
+            -- scene it holds next, as the host's did)
+            local ok, how = false, "prompt"
+            local inMemNow = memRelayInside and os.clock() - memRelayInside < 900
+            if on and not why and inMemNow and valid(FindFirstOf("MuseumUtilityActor")) then
+                local mm = StaticFindObject("/Script/Extensions.Default__MuseumUtilityManager")
+                local gsk = appGS()
+                ok = valid(mm) and valid(gsk) and pcall(function() mm:SkipCurrentMuseum(gsk) end)
+                how = "the game's own memory skip"
+            end
+            if not ok and on and valid(comp) and not why then ok = pcall(function() comp:RequestSkipEvent() end); how = "prompt" end
+            log("scene relay: host skipped -> " .. (why and ("dropped here: " .. why) or on and ("skip " .. tostring(ok) .. " (" .. how .. ")") or "logged only (scene_relay off)"))
         else
             local cls, actorName, ev = text:match("^CoopEvent:([^|]*)|([^|]*)|(.+)$")
             local seen = ev and localEvents[ev] and os.clock() - localEvents[ev] < 20
@@ -10385,6 +10404,43 @@ function unstuckTick(world)
     log("unstuck: asked the host's PC to bring us beside the host -> " .. tostring(ok))
     hudNotice("Asking the host's game to bring you over", 3)
 end
+-- Memory zones (12-05: the native search of the object list found none of them in the 18:47 round): once a memory runs, the zone
+-- events of its level script (BndEvt__*ActorBeginOverlap* functions of the "Memory_e*" level script class) are listed with UE4SS's own
+-- ForEachFunction and handed to CoopNative (plugins\CoopNative.mzfuncs, one address per line), which gates each one (memory_zone_host)
+mzSentFor, mzAt, mzTries = nil, -1000, 0
+function mzTick()
+    if not iniHas("memory_zone_host=1") then return end
+    if os.clock() - mzAt < 2 then return end
+    mzAt = os.clock()
+    local mu = FindFirstOf("MuseumUtilityActor")
+    local ma = valid(mu) and try(function() return mu:GetAddress() end) or nil
+    if not ma then mzSentFor, mzTries = nil, 0; return end
+    if ma == mzSentFor or mzTries >= 15 then return end
+    mzTries = mzTries + 1
+    local list, classes = {}, {}
+    for _, a in ipairs(FindAllOf("LevelScriptActor") or {}) do
+        local cls = valid(a) and try(function() return a:GetClass() end) or nil
+        local cn = valid(cls) and try(function() return cls:GetFName():ToString() end) or ""
+        if cn:find("^Memory_e") then
+            classes[#classes + 1] = cn
+            pcall(function() cls:ForEachFunction(function(f)
+                local fname = try(function() return f:GetFName():ToString() end) or ""
+                if fname:find("^BndEvt__") and fname:find("ActorBeginOverlap", 1, true) then
+                    local fa = try(function() return f:GetAddress() end)
+                    if fa then list[#list + 1] = string.format("%X", fa) end
+                end
+            end) end)
+        end
+    end
+    if #list == 0 then
+        if mzTries == 1 or mzTries == 15 then log("memory zones: the memory runs, its level script " .. (#classes > 0 and ("(" .. table.concat(classes, ",") .. ") has no zone event") or "is not here yet") .. " (try " .. mzTries .. ")") end
+        return
+    end
+    local f = io.open(WIN64 .. "\\plugins\\CoopNative.mzfuncs", "w")
+    if f then f:write(table.concat(list, "\n") .. "\n"); f:close() end
+    mzSentFor = ma
+    log("memory zones: " .. #list .. " zone event(s) of " .. table.concat(classes, ",") .. " handed to CoopNative " .. tostring(f ~= nil))
+end
 -- Joint move, guest side (12-01 20:17 round: a move the host makes on our character does not reach this PC inside a memory; ours made
 -- alone is put back by the host): CoopPlace:x,y,z,yaw from the host after it put our character there -> our own character is put on
 -- the same spot here, walking, the camera back on it, the input unlock for 3 s; checked again 1 s later (our own copy of a scene can
@@ -12137,6 +12193,7 @@ local function probeCommands()
     pcall(unstuckTick, world)
     if world then pcall(unstuckMoveTick) end
     if world then pcall(placeTick) end
+    if world then pcall(mzTick) end
     if world then pcall(mistleRefreshTick) end
     if world then pcall(chestSyncHost) end
     pcall(bossKillRevive)   -- not "world": a dead host may have no character

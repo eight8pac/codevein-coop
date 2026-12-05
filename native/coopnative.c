@@ -5798,12 +5798,50 @@ static int mz_memo(int tab, uintptr_t k, int set) {
     }
     return set;
 }
+// gate one zone event: 1 patched, 0 already, -1 not a script zone event
+static int mz_patch(uintptr_t o, const char *nm) {
+    if (!g_mz_func_off) {
+        // the native pointer of a script function is ProcessInternal: its slot in this UFunction is Func
+        for (size_t off = 0x80; off <= 0x180; off += 8)
+            if (readable(o + off, 8) && *(uintptr_t *)(o + off) == MZ_PROCESS_INTERNAL) { g_mz_func_off = off; break; }
+        if (g_mz_func_off) logf_("memory zones: UFunction::Func found at +0x%zX (%s)", g_mz_func_off, nm);
+        else { logf_("memory zones: no ProcessInternal pointer in %s -> left alone", nm); return -1; }
+    }
+    uintptr_t slot = o + g_mz_func_off;
+    if (!readable(slot, 8)) return -1;
+    uintptr_t cur = *(volatile uintptr_t *)slot;
+    if (cur == (uintptr_t)mz_exec) return 0;
+    if (cur != MZ_PROCESS_INTERNAL) return -1;
+    InterlockedExchange64((volatile LONG64 *)slot, (LONG64)(uintptr_t)mz_exec);
+    return 1;
+}
+// (12-05) the list from CoopProbe (UE4SS ForEachFunction on the memory's level script class): plugins\CoopNative.mzfuncs
+static void mz_take_list(void) {
+    char b[8192];
+    if (!read_small_file("CoopNative.mzfuncs", b, sizeof b)) return;
+    char path[MAX_PATH + 40]; snprintf(path, sizeof path, "%sCoopNative.mzfuncs", g_dir); DeleteFileA(path);
+    int n = 0, patched = 0, already = 0, odd = 0;
+    char nm[192], first[192] = "";
+    for (char *line = strtok(b, "\r\n"); line; line = strtok(NULL, "\r\n")) {
+        uintptr_t o = (uintptr_t)strtoull(line, NULL, 16);
+        if (!o) continue;
+        n++;
+        if (!ac_is_obj(o)) { odd++; continue; }
+        mz_name(o, nm, sizeof nm);
+        if (strncmp(nm, "BndEvt__", 8) != 0) { odd++; continue; }
+        if (!first[0]) snprintf(first, sizeof first, "%s", nm);
+        int r = mz_patch(o, nm);
+        if (r > 0) patched++; else if (r == 0) already++; else odd++;
+    }
+    logf_("memory zones (list from CoopProbe): %d zone event(s), %d now answer to the host's character only, %d already, %d left alone (e.g. %s)",
+          n, patched, already, odd, first[0] ? first : "-");
+}
 static int mz_scan(const char *why) {
     int num = *(volatile int *)0x14429EC5CULL;
     uintptr_t items = *(volatile uintptr_t *)0x14429EC50ULL;
     if (!items || num <= 0 || num > 4000000) return 0;
     memset(g_mz_key, 0, sizeof g_mz_key);
-    int funcs = 0, patched = 0, already = 0, odd = 0;
+    int funcs = 0, patched = 0, already = 0, odd = 0, nfunc = 0, nmem = 0, seen = 0;
     char nm[192];
     for (int i = 0; i < num; i++) {
         uintptr_t it = items + (uintptr_t)i * 0x18;
@@ -5815,29 +5853,20 @@ static int mz_scan(const char *why) {
         int c = mz_memo(0, cls, 0);
         if (!c) { if (!ac_is_obj(cls)) continue; mz_name(cls, nm, sizeof nm); c = mz_memo(0, cls, strcmp(nm, "Function") == 0 ? 1 : 2); }
         if (c != 1) continue;
+        nfunc++;
         int m = mz_memo(1, outer, 0);
         if (!m) { if (!ac_is_obj(outer)) continue; mz_name(outer, nm, sizeof nm); m = mz_memo(1, outer, strncmp(nm, "Memory_e", 8) == 0 ? 1 : 2); }
         if (m != 1) continue;
+        nmem++;
         mz_name(o, nm, sizeof nm);
         if (strncmp(nm, "BndEvt__", 8) != 0 || !strstr(nm, "ActorBeginOverlap")) continue;
         funcs++;
-        if (!g_mz_func_off) {
-            // the native pointer of a script function is ProcessInternal: its slot in this UFunction is Func
-            for (size_t off = 0x80; off <= 0x180; off += 8)
-                if (readable(o + off, 8) && *(uintptr_t *)(o + off) == MZ_PROCESS_INTERNAL) { g_mz_func_off = off; break; }
-            if (g_mz_func_off) logf_("memory zones: UFunction::Func found at +0x%zX (%s)", g_mz_func_off, nm);
-            else { logf_("memory zones: no ProcessInternal pointer in %s -> left alone", nm); odd++; continue; }
-        }
-        uintptr_t slot = o + g_mz_func_off;
-        if (!readable(slot, 8)) continue;
-        uintptr_t cur = *(volatile uintptr_t *)slot;
-        if (cur == (uintptr_t)mz_exec) { already++; continue; }
-        if (cur != MZ_PROCESS_INTERNAL) { odd++; continue; }
-        InterlockedExchange64((volatile LONG64 *)slot, (LONG64)(uintptr_t)mz_exec);
-        patched++;
+        int r = mz_patch(o, nm);
+        if (r > 0) patched++; else if (r == 0) already++; else odd++;
     }
-    if (patched || odd) logf_("memory zones (%s): %d zone event(s) in memory scripts, %d now answer to the host's character only, %d already, %d left alone",
-                              why, funcs, patched, already, odd);
+    seen = num;
+    logf_("memory zones (%s, object search): %d objects, %d functions, %d in memory scripts, %d zone event(s): %d now gated, %d already, %d left alone",
+          why, seen, nfunc, nmem, funcs, patched, already, odd);
     return patched;
 }
 static DWORD WINAPI mz_thread(LPVOID unused) {
@@ -5846,6 +5875,7 @@ static DWORD WINAPI mz_thread(LPVOID unused) {
     ULONGLONG seen = 0;
     for (;;) {
         Sleep(500);
+        mz_take_list();
         ULONGLONG m = g_memory_at;
         if (!m || m == seen) continue;
         seen = m;
@@ -7388,7 +7418,8 @@ static void settings_apply(void) {
         } else if (!_stricmp(key, "rest_resets_enemies")) {
             ST_NEED_ONOFF();
             changed += st_set(ini, "CoopNative.ini", "rest_reload", b ? "1" : "0", key);
-            changed += st_set(ini, "CoopNative.ini", "rest_reload_fade", b ? "1" : "0", key);
+            // (12-05, owner: no fades to hide the boss flashing up at a rest) the setting no longer turns rest_reload_fade on
+            changed += st_set(ini, "CoopNative.ini", "rest_reload_fade", "0", key);
         } else if (!_stricmp(key, "unstuck_key")) {
             // (12-01) off, or a key name / names joined with + (checked when the key thread reads it)
             if (!*val || strlen(val) > 90 || strchr(val, '=')) { logf_("settings: unstuck_key = '%s' is not a key name -> left as it is", val); continue; }

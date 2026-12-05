@@ -23,7 +23,6 @@ rest_try=1
 levelup_relay=1
 hp_refill=1
 rest_reload=1
-rest_reload_fade=1
 
 ; ---- Teleports and travel together ----
 group_teleport=1
