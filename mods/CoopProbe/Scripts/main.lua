@@ -10404,6 +10404,43 @@ function unstuckTick(world)
     log("unstuck: asked the host's PC to bring us beside the host -> " .. tostring(ok))
     hudNotice("Asking the host's game to bring you over", 3)
 end
+-- Skip prompt on the guest's screen (12-05, owner: "hide the skip prompt"): only the host's skip counts (relayed to us), our own press
+-- is ignored (CoopNative), so the game's prompt (WDT_CommonDialogSkipTrigger) only looked broken here. guest_skip_prompt_hidden=1:
+-- while we are a guest in a session (our GameState's role 1) the prompt widget is hidden the moment the game enables it (hook on its
+-- EnableSkipIndicator, plus a once-a-second look); when we play alone again every prompt we hid gets its visibility back.
+skipHid, skipHideHooked, skipHideTry, skipHideAt = {}, false, -1000, -1000
+function skipHideOne(w)
+    local a = valid(w) and try(function() return w:GetAddress() end)
+    if not a then return end
+    local v = try(function() return w:GetVisibility() end)
+    if v == nil or v == 1 or v == 2 then return end
+    if skipHid[a] == nil then skipHid[a] = { w = w, v = v } end
+    pcall(function() w:SetVisibility(2) end)
+end
+function skipHideGuestTick()
+    if not iniHas("guest_skip_prompt_hidden=1") then return end
+    if grRoleNow() ~= 1 then
+        if next(skipHid) then
+            local n = 0
+            for _, e in pairs(skipHid) do if valid(e.w) then pcall(function() e.w:SetVisibility(e.v) end); n = n + 1 end end
+            skipHid = {}
+            log("skip prompt: we play alone again -> " .. n .. " prompt(s) shown as before")
+        end
+        return
+    end
+    if not skipHideHooked and os.clock() - skipHideTry > 5 then
+        skipHideTry = os.clock()
+        skipHideHooked = pcall(function()
+            RegisterHook("/Game/UserInterface/Event/WDT_CommonDialogSkipTrigger.WDT_CommonDialogSkipTrigger_C:EnableSkipIndicator", function(ctx)
+                if grRole == 1 then pcall(skipHideOne, ctx:get()) end
+            end)
+        end)
+        if skipHideHooked then log("skip prompt: hidden on our screen while we are a guest (only the host's skip counts)") end
+    end
+    if os.clock() - skipHideAt < 1 then return end
+    skipHideAt = os.clock()
+    for _, w in ipairs(FindAllOf("WDT_CommonDialogSkipTrigger_C") or {}) do pcall(skipHideOne, w) end
+end
 -- Memory zones (12-05: the native search of the object list found none of them in the 18:47 round): once a memory runs, the zone
 -- events of its level script (BndEvt__*ActorBeginOverlap* functions of the "Memory_e*" level script class) are listed with UE4SS's own
 -- ForEachFunction and handed to CoopNative (plugins\CoopNative.mzfuncs, one address per line), which gates each one (memory_zone_host)
@@ -12194,6 +12231,7 @@ local function probeCommands()
     if world then pcall(unstuckMoveTick) end
     if world then pcall(placeTick) end
     if world then pcall(mzTick) end
+    if world then pcall(skipHideGuestTick) end
     if world then pcall(mistleRefreshTick) end
     if world then pcall(chestSyncHost) end
     pcall(bossKillRevive)   -- not "world": a dead host may have no character

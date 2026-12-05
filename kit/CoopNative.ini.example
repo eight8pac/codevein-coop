@@ -98,6 +98,8 @@ memory_intro_ik_off=1
 memory_arm_guard=1
 ; memory zones react only to the host character (all memories; the arm guard above stays as a fallback)
 memory_zone_host=1
+; the skip prompt is hidden on a guest's screen (only the host's skip counts)
+guest_skip_prompt_hidden=1
 guest_memory_intro_skip=1
 guest_walk_release=1
 vestige_menu=1
