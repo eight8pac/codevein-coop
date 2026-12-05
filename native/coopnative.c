@@ -1577,6 +1577,11 @@ static void start_rest_log(const char *why) {
     for (int w = 0; w < 2; w++) for (int i = 0; i < MAX_CALLERS; i++) g_rest_seen[w][i] = 0;
     g_rest_log_from = GetTickCount64();
     logf_("rest window: logging co-op checks for 120 s (%s)", why);
+    // (12-05) boss watch: CoopProbe starts its 12 s boss log at a Mistle rest, also in single player
+    if (strstr(why, "CloseOnlineSession(8)")) {
+        char rp[MAX_PATH + 40]; snprintf(rp, sizeof rp, "%sCoopNative.reststart", g_dir);
+        FILE *rf = fopen(rp, "w"); if (rf) { fprintf(rf, "%llu\n", (unsigned long long)GetTickCount64()); fclose(rf); }
+    }
 }
 static void note_caller(int which, uintptr_t caller) {
     static const char *names[3] = {"IsOnlineMultiplay", "MultiPlayersCheck", "PromptBlock1"};

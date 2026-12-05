@@ -2405,6 +2405,7 @@ function restReloadGuestTick(now)
     if grState == "idle" and gone then
         grState = "reloading"
         pcall(rrFade, true, "the host's reset reloads our enemy levels")
+        pcall(bossWatchStart, "the host's reset reloads our enemy levels")
         if grLines < 100 then grLines = grLines + 1; log("rest reload (guest): the host's reset reloads our enemy levels") end
     elseif grState == "reloading" and any and back and sc <= 0 and streamSettled(now) then
         grState, grDone = "idle", grDone + 1
@@ -10404,6 +10405,89 @@ function unstuckTick(world)
     log("unstuck: asked the host's PC to bring us beside the host -> " .. tostring(ok))
     hudNotice("Asking the host's game to bring you over", 3)
 end
+-- Boss watch (12-05, owner: single player never shows the defeated boss at a rest, co-op does: "my suspicion lies in our logic behind
+-- resting ... the rest first respawns all the enemies, and then checks which ones are not supposed to be there") boss_watch=1: for 12 s
+-- from a rest start (the host's or a single player's own rest; on a guest's PC from the moment the host's reset reloads his enemy levels)
+-- every boss object is logged when it appears, changes and goes: enemies for which CharacterHelper:IsBoss says yes (name, level it
+-- belongs to, hidden, mesh visible, dead, health, place) and the boss area actors (BossAreaBase). Sampled every 0.1 s; the same logging
+-- in single player shows where co-op differs.
+bwUntil, bwStart, bwNext, bwSeen, bwIsBoss, bwAreas = nil, 0, 0, {}, {}, {}
+function bossWatchStart(why)
+    if not iniHas("boss_watch=1") then return end
+    if bwUntil and os.clock() - bwStart < 2 then return end   -- both start signals of one rest
+    bwUntil, bwStart, bwNext, bwSeen, bwAreas = os.clock() + 12, os.clock(), 0, {}, {}
+    log("boss watch: on for 12 s (" .. why .. ")")
+end
+function bwLevel(a)
+    local lv = try(function() return a:GetOuter() end)
+    local w = valid(lv) and try(function() return lv:GetOuter() end) or nil
+    return valid(w) and name(w) or "?"
+end
+bwFileAt = -1000
+function bossWatchTick()
+    if not bwUntil then
+        if not iniHas("boss_watch=1") or os.clock() - bwFileAt < 0.25 then return end
+        bwFileAt = os.clock()
+        local path = WIN64 .. "\\plugins\\CoopNative.reststart"
+        local f = io.open(path, "r")
+        if not f then return end
+        f:close(); os.remove(path)
+        pcall(bossWatchStart, "CoopNative: a Mistle rest started")
+        return
+    end
+    local now = os.clock()
+    if now > bwUntil then
+        local n = 0
+        for _ in pairs(bwSeen) do n = n + 1 end
+        log(string.format("boss watch: over (%d boss object(s) seen)", n))
+        bwUntil = nil
+        return
+    end
+    if now < bwNext then return end
+    bwNext = now + 0.1
+    local t = now - bwStart
+    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local present = {}
+    for _, e in ipairs(FindAllOf("EnemyCommonBase") or {}) do
+        local a = valid(e) and try(function() return e:GetAddress() end) or nil
+        if a then
+            if bwIsBoss[a] == nil then bwIsBoss[a] = try(function() return helper:IsBoss(e) end) == true end
+            if bwIsBoss[a] then
+                present[a] = true
+                local mesh = try(function() return e.Mesh end)
+                local l = try(function() return e:K2_GetActorLocation() end)
+                local hp = try(function() return helper:GetHealth(e) end)
+                local st = string.format("hidden %s, mesh visible %s, dead %s, health %s, at %s", tostring(try(function() return e.bHidden end)),
+                    tostring(valid(mesh) and try(function() return mesh:IsVisible() end)), tostring(try(function() return helper:IsDeath(e) end)),
+                    type(hp) == "number" and string.format("%.0f", hp) or "?", l and string.format("%.0f,%.0f,%.0f", l.X, l.Y, l.Z) or "?")
+                local o = bwSeen[a]
+                if not o then
+                    bwSeen[a] = { st = st, n = name(e) }
+                    log(string.format("boss watch: +%.2f s NEW %s (0x%X, level %s) | %s", t, name(e), a, bwLevel(e), st))
+                elseif o.st ~= st then
+                    o.st = st
+                    log(string.format("boss watch: +%.2f s %s | %s", t, o.n, st))
+                end
+            end
+        end
+    end
+    for a, o in pairs(bwSeen) do
+        if not present[a] and not o.gone then o.gone = true; log(string.format("boss watch: +%.2f s GONE %s", t, o.n)) end
+    end
+    local areas = {}
+    for _, b in ipairs(FindAllOf("BossAreaBase") or {}) do
+        local a = valid(b) and try(function() return b:GetAddress() end) or nil
+        if a then
+            areas[a] = true
+            local st = "hidden " .. tostring(try(function() return b.bHidden end))
+            if not bwAreas[a] then bwAreas[a] = { st = st, n = name(b) }; log(string.format("boss watch: +%.2f s boss area %s (level %s) | %s", t, name(b), bwLevel(b), st))
+            elseif bwAreas[a].st ~= st then bwAreas[a].st = st; log(string.format("boss watch: +%.2f s boss area %s | %s", t, bwAreas[a].n, st)) end
+        end
+    end
+    for a, o in pairs(bwAreas) do
+        if not areas[a] and not o.gone then o.gone = true; log(string.format("boss watch: +%.2f s boss area GONE %s", t, o.n)) end
+    end
+end
 -- Skip prompt on the guest's screen (12-05, owner: "hide the skip prompt"): only the host's skip counts (relayed to us), our own press
 -- is ignored (CoopNative), so the game's prompt (WDT_CommonDialogSkipTrigger) only looked broken here. guest_skip_prompt_hidden=1:
 -- while we are a guest in a session (our GameState's role 1) the prompt widget is hidden the moment the game enables it (hook on its
@@ -12232,6 +12316,7 @@ local function probeCommands()
     if world then pcall(placeTick) end
     if world then pcall(mzTick) end
     if world then pcall(skipHideGuestTick) end
+    pcall(bossWatchTick)
     if world then pcall(mistleRefreshTick) end
     if world then pcall(chestSyncHost) end
     pcall(bossKillRevive)   -- not "world": a dead host may have no character
@@ -12758,6 +12843,7 @@ coopLoopGT(200, function()
         pcall(spectateCam, w)
         pcall(unlockInput)
         local rested = try(restEdge) or false
+        if rested then pcall(bossWatchStart, "our rest started") end
         if rested then pcall(restCensusStart); pcall(levelResetProbe, true) end
         pcall(levelResetProbe)
         pcall(restCensusTick)
