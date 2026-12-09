@@ -1227,6 +1227,58 @@ static uint8_t detour_check_progress(void *symbol, void *ctx) {
     return r;
 }
 
+// ---- Boss arena on a guest's PC (12-09, boss_arena_guest=1) ----
+// Owner: "boss flash is still appearing on reload". Single player and the host never show it. The rest's enemy-level reload rebuilds
+// the arena (BP_BossArea_*, in the area's _Enemy level) with its pre-fight boss model (PreStartSKActorList +0x4E8, a
+// SkeletalMeshActor, Ridge: SK_RussianHatKnight_2). ABossAreaBase::BeginPlay (vtable 0x142D06FD0 slot 94, stub 0x14069FEF0, body
+// 0x14694D400) runs the arena's setup, among it the defeat check 0x1469771E0 (BossDefeatSymbol +0x3C0 through CheckGameProgress
+// 0x140792570; defeated -> the arena goes, its model with it), ONLY with authority (Role +0x118 == 3); on a guest it just sets
+// bIsActiveBossArea. So on his PC the model stood there (0.96-4.3 s in the 12-09 logs) until the host's removal came over the network.
+// Here, right after his arena's BeginPlay (the same step, before anything is drawn), his game asks the same question the host's
+// arena asks (CheckGameProgress with the arena's own BossDefeatSymbol, string copied by 0x141A7A240 as the game does) and, when the
+// boss is beaten, sets the pre-fight models hidden (AActor::SetActorHiddenInGame, vtable +0x2C0) as the host's game has them gone.
+// The arena itself is left to the host's removal (a client may not destroy it).
+#define ADDR_ARENA_BEGINPLAY 0x14069FEF0ULL
+typedef void (*arena_bp_fn)(void *arena);
+static arena_bp_fn g_orig_arena_bp;
+static void detour_arena_bp(void *arena) {
+    g_orig_arena_bp(arena);
+    uintptr_t a = (uintptr_t)arena;
+    if (!a || !readable(a + 0x118, 1) || !readable(a + 0x3C0, 0x10) || !readable(a + 0x4E8, 0x10)) return;
+    uint8_t role = *(uint8_t *)(a + 0x118);
+    char an[96];
+    mz_name(a, an, sizeof an);
+    char sym[80] = "";
+    const uint16_t *w = *(const uint16_t **)(a + 0x3C0);
+    int len = *(int *)(a + 0x3C8);
+    if (w && len > 1 && len < 70 && readable((uintptr_t)w, (size_t)len * 2)) {
+        int k = 0;
+        for (int i = 0; i < len - 1 && k < 70; i++) sym[k++] = (w[i] >= 32 && w[i] < 127) ? (char)w[i] : '?';
+        sym[k] = 0;
+    }
+    if (role == 3) { logf_("boss arena: %s began play with authority (the game's own setup and defeat check ran, symbol \"%s\")", an, sym); return; }
+    if (!sym[0]) { logf_("boss arena: %s began play on our PC (role %u), no defeat symbol -> left as it is", an, role); return; }
+    struct { void *data; int num, max; } tmp = { 0, 0, 0 };
+    ((void *(*)(void *, void *))0x141A7A240ULL)(&tmp, (void *)(a + 0x3C0));
+    uint8_t def = ((uint8_t (*)(void *, void *))ADDR_CHECK_PROGRESS_IMPL)(&tmp, arena);
+    if (!def) { logf_("boss arena: %s began play on our PC (role %u): \"%s\" not reached -> left as it is", an, role, sym); return; }
+    uintptr_t data = *(uintptr_t *)(a + 0x4E8);
+    int n = *(int *)(a + 0x4F0), hid = 0;
+    if (n > 0 && n < 64 && data && readable(data, (size_t)n * 8)) {
+        for (int i = 0; i < n; i++) {
+            uintptr_t m = ((uintptr_t *)data)[i];
+            if (!obj_alive(m) || !readable(*(uintptr_t *)m + 0x2C0, 8)) continue;
+            ((void (*)(void *, uint8_t))(*(void ***)m)[0x2C0 / 8])((void *)m, 1);
+            char mn[96];
+            mz_name(m, mn, sizeof mn);
+            logf_("boss arena: pre-fight model %s hidden", mn);
+            hid++;
+        }
+    }
+    logf_("boss arena: %s began play on our PC (role %u): \"%s\" already reached (the check the host's arena runs) -> %d pre-fight model(s) hidden at its start, as the host's game has them gone",
+          an, role, sym, hid);
+}
+
 // Game-thread pump (2026-10-30, after the Lies of P study, which drains its queue from a hooked engine tick): UGameEngine::Tick
 // 0x14EBE3C20 (UE4SS finds the same address; it hooks it too, later, on top of ours). (this, float DeltaSeconds, bool bIdleMode).
 #define ADDR_GAME_ENGINE_TICK 0x14EBE3C20ULL
@@ -6696,6 +6748,9 @@ static DWORD WINAPI worker(LPVOID unused) {
         CreateThread(NULL, 0, uk_thread, NULL, 0, NULL);   // (12-01) the unstuck key; idle while unstuck_key is off
         if (strstr(lini, "lobby_probe=1")) CreateThread(NULL, 0, lp_thread, NULL, 0, NULL);   // (12-01) research for a third player
         if (strstr(lini, "memory_zone_host=1")) { g_mz_on = 1; CreateThread(NULL, 0, mz_thread, NULL, 0, NULL); }   // (12-01) the host decides
+        if (strstr(lini, "boss_arena_guest=1"))   // (12-09) a beaten boss's arena on a guest's PC: his game runs the host's defeat check
+            install("BossAreaBase:BeginPlay", ADDR_ARENA_BEGINPLAY,
+                    "\xE9\x0B\xD5\x2A\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_arena_bp, (void **)&g_orig_arena_bp);
         if (strstr(lini, "lock_reset_tp=1")) { g_lock_reset_tp = 1; logf_("lock_reset_tp: stuck appear lock after a Mistle teleport is reset (v7)"); }
         if (strstr(lini, "rest_census=1"))
             install("EnemyCommonBase:Multicast_SpawnRPC thunk", 0x140ABD540ULL,
