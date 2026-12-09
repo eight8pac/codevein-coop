@@ -4113,6 +4113,12 @@ function sgFlagLines(txt)
         -- conversation's class so his PC asks once per conversation
         if sym and host and not sym:find("^IAF_") and not sym:find("^WAF_") then
             local talk = sgTalkSeen and now - sgTalkSeen.at < 2 and sgTalkSeen.cls or nil
+            -- (12-09 13:39, owner: "after the Home Base cutscene ... Louis actually says a line but the guest doesn't catch it") a
+            -- conversation's own main point is set by its starter right BEFORE the scene boots (AppSaveManager:SetGameProgress, then
+            -- ScenarioActor:BootUpScenario, both "louis_talk_after_e02100"), so no talk scene was seen yet: it went to him unheld, his
+            -- game found it set when it came to start Louis's line (1.8 s later) and skipped it. A main point named like a conversation
+            -- (<npc>_talk...) is that conversation's point.
+            if not talk and idx and sym:find("^%a+_talk") then talk = "BP_Scenario_" .. sym .. "_C" end
             if talk and not sgHostSent[sym] then
                 sgHostSent[sym] = true
                 local npc = talk:match("^BP_Scenario_(%a+)_talk") or "?"
