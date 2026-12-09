@@ -522,9 +522,17 @@ local function tick()
             end
         elseif s.ch[FIELD] == false and now - lastOpen >= OPEN_RETRY_S then
             lastOpen = now
-            log("host: session closed for Field -> OpenOnlineSession(Field)")
-            local ok, err = pcall(function() s.sm:OpenOnlineSession(s.gs, FIELD) end)
-            if not ok then log("OpenOnlineSession FAILED " .. tostring(err)) end
+            -- (12-09 22:19:34) a memory closes the session's Field channel; reopening it with a guest connected started the session over
+            -- (created 0, signal 0) and his co-op ended (SwitchToEndCoop). With anyone connected the channel stays as the game left it;
+            -- it is reopened once we are alone again.
+            if (s.others or 0) > 0 or s.multi then
+                if not fieldKeptLogged then fieldKeptLogged = true; log("host: session closed for Field while a guest is connected -> left as it is (reopening would end his co-op)") end
+            else
+                fieldKeptLogged = false
+                log("host: session closed for Field -> OpenOnlineSession(Field)")
+                local ok, err = pcall(function() s.sm:OpenOnlineSession(s.gs, FIELD) end)
+                if not ok then log("OpenOnlineSession FAILED " .. tostring(err)) end
+            end
         end
     elseif wantGuest and s.authority and not s.multi and not s.created and not s.searching then
         if now - lastSearch >= GUEST_RETRY_S then

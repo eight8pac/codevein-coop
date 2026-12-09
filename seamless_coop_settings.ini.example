@@ -6,9 +6,10 @@
 ;   - in a session the host's [Votes], [Rewards] and [Difficulty] count for the host's world.
 
 [Session]
-; Only players with the same password see each other's distress signals. The mod sets it as the
-; game's own matchmaking password at every start. Leave it empty to keep what you set in the
-; game's options.
+; Only players with the same password find each other's distress signals: your group's lobby carries
+; a number made from it, and your search looks only for that number, so strangers never see or join
+; your world. Pick your own text and share it with your friends only. Empty: the game's lobbies stay
+; open to everyone.
 cooperative_password =
 
 ; Host: open your world for co-op again by itself after a session closed (boss kill, death, area change).
@@ -53,3 +54,31 @@ enemy_health_per_player = 0
 enemy_damage_per_player = 0
 boss_health_per_player = 0
 boss_damage_per_player = 0
+
+[Story]
+; Whose story counts in a session.
+;   host = the host's story: a conversation the host has is kept for the guest until he has heard it himself (his
+;          characters keep their lines meanwhile), cutscenes are watched together whoever starts them, and blood codes
+;          from conversations are each player's own (default)
+;   off  = no conversation hold; the guest's story simply follows the host's
+story_mode = host
+
+; A cutscene that a conversation would start while the other player has not caught up yet:
+;   block = it waits: the host's waits until the guest has heard the conversations before it; the guest's is left to
+;           the host to start (default)
+;   warn  = it starts anyway; the host gets a short notice
+;   off   = no check
+story_scene_gate = block
+
+[World]
+; Resting at a Mistle brings the enemies back for everyone, as in single player (on).
+; off = the game's own co-op rule: enemies are not reset while a guest is there.
+rest_resets_enemies = on
+
+[Help]
+; The unstuck key. Either player presses it and the guest's character is put beside the host's (a guest's press asks the
+; host's game, which does the move). The guest keeps his health. It waits while a cutscene plays, works once every 20
+; seconds, and both players get a short notice in the top-left corner.
+; Key names: F1 to F12, A to Z, or gamepad buttons such as Gamepad_LeftThumbstick; several joined with + are pressed
+; together, for example Gamepad_LeftThumbstick+Gamepad_RightThumbstick (both sticks pressed in). off = no unstuck key.
+unstuck_key = F8

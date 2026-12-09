@@ -1,0 +1,139 @@
+; Code Vein seamless co-op - internal switches, release defaults (DRAFT, kit v0.360, 2026-12-01)
+;
+; Copied as <game>\CodeVein\Binaries\Win64\plugins\CoopNative.ini on every PC (host and guest).
+; Players change the main choices in seamless_coop_settings.ini (password, auto host and join, votes, rewards,
+; difficulty, story, rest reset); at every start those are written into the lines below. Everything else stays here.
+;
+; How to read it: a line with a switch name, an equals sign and 1 turns that part on; 0 or a missing line turns it off.
+; The mod finds switches by plain text search, so these notes never contain an equals sign on purpose.
+
+; ---- Session: one continuous co-op session through deaths, boss kills and area changes ----
+; private lobby: with a cooperative_password set, the distress signal carries a number made from it and the search looks only for
+; that number (strangers never find the lobby)
+private_lobby=1
+veto_endcoop=1
+keep_outro=1
+guest_outro=1
+coop_keep=1
+spectate_cam=1
+group_respawn=1
+quiet_arrival=1
+
+; ---- Rest at a Mistle with a guest: menu, level-up, enemy reset ----
+rest_in_coop=1
+guest_rest=1
+rest_try=1
+levelup_relay=1
+hp_refill=1
+rest_reload=1
+
+; ---- Teleports and travel together ----
+group_teleport=1
+teleport_vote=1
+vote_home_base=1
+tp_loading=1
+tp_hold=1
+tp_gate=1
+arrival_hold=1
+tp_notice_skip=1
+lock_reset_tp=1
+respawn_fade=1
+warp_coop=1
+guest_restore=1
+
+; ---- Walking between stages: fog walls, streaming, loading walls ----
+fog_open=1
+fog_free=1
+fog_stream=1
+fog_visual=1
+fog_fade=1
+airlock=1
+airlock_overlap=1
+airlock_resettle=1
+wall_settle=1
+gwall_mirror=1
+gwall_guard=1
+vis_settle=1
+
+; ---- The guest's world follows the host's: map, items, chests, quests, triggers ----
+subquest_mirror=1
+radar_guest=1
+map_mirror=1
+item_own=1
+guest_chest=1
+progress_mirror=1
+guest_releasers=1
+flavor_sync=1
+fall_voice=1
+weapon_reshow=1
+
+; ---- Home Base ----
+hb_base_mode=1
+hb_keep_layout=1
+hb_session=1
+guest_seats=1
+
+; ---- Cutscenes together ----
+scene_relay=1
+skip_only_in_cutscene=1
+scene_busy_wait=1
+cutscene_hide_guests=1
+arrival_sync=1
+story_scene_share=1
+story_scene_share_guest=1
+guest_flow_dedupe=1
+
+; ---- Story: the host's story, conversations held for the guest (see [Story] in the settings file) ----
+story_mode=host
+story_scene_gate=block
+story_talk_override=1
+guest_story_talk_host=1
+guest_story_partner_skip=1
+partner_vote=1
+
+; ---- Boss memories and vestiges together ----
+memory_solo_setup=1
+memory_intro_guest=1
+memory_intro_direct=1
+memory_intro_early=1
+memory_intro_together=1
+memory_intro_ik_off=1
+memory_arm_guard=1
+; memory zones react only to the host character (all memories; the arm guard above stays as a fallback)
+memory_zone_host=1
+; the skip prompt is hidden on a guest's screen (only the host's skip counts)
+guest_skip_prompt_hidden=1
+guest_memory_intro_skip=1
+guest_walk_release=1
+vestige_menu=1
+vestige_keep=1
+vestige_relay=1
+memory_vote=1
+host_vestige=1
+
+; ---- Doors and Mistles: the guest opens doors and lights Mistles in the host's world ----
+guest_doors=1
+guest_mistles=1
+
+; ---- Stability and protection ----
+lua_game_thread_loop=1
+lua_crash_lines=1
+crash_watch=1
+save_identity_guard=1
+; the guest saves whenever the host saves (a group rest, a quit), so his level, Haze, items and blood codes are kept; he loads where the group last rested
+guest_save=1
+net_rate_boost=1
+; the unstuck key (set from seamless_coop_settings.ini, F8 in the kit)
+unstuck_key=F8
+
+; ---- Not in the release yet (switched off here) ----
+; guest_vestige: the guest's own vestige restoration in co-op, does not play together yet
+; group_rest: heal every player at the host's rest, untested
+; chain_follow, sync_spawn, memory_intro_hostplace: earlier designs, replaced
+;
+; ---- Test copies only (never in a player kit) ----
+; test_commands, auto_continue, auto_boss_hp1, test_mark, test_mark_autotp
+;
+; ---- Diagnostics (logs only; switch on when asked for a log) ----
+; trig_census, trigger_trace, story_trace, scenario_trace, trace_death, scene_trace, hud_trace, phase_trace,
+; float_rec, memory_intro_trace, subtitle_study, diag_trace
