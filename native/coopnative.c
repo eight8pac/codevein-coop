@@ -124,6 +124,7 @@ static volatile uintptr_t g_bc_actor;              // the blood code scene's act
 static volatile ULONGLONG g_bc_fadein_at;          // its closing fade began (ScenarioActor:LocalFadeInEx on it)
 static volatile LONG g_iface_guard;                // iface_guard (both, default on; 11-27): interface lookups on freed objects answer "none"
 static volatile LONG g_guest_talk_prompt;
+static volatile LONG g_rsync_on;                   // (12-09) restore_sync=1 (both): a restoration memory starts on both PCs together (owner blueprint)
 static volatile LONG g_vest_vote_confirm;           // (12-09) vestige_vote_confirm=1: the restoration's vote at its confirm, not at the menu           // (12-09) guest_talk_prompt=1: NPC talk prompts on the guest
 static volatile LONG g_arrival_shown;               // (12-09) the join notice of this session was shown
 static volatile LONG g_quiet_arrival;              // quiet_arrival=1 (both, 11-27): "{guestname} has rushed over" / "You have come to the aid" only at the join
@@ -410,6 +411,7 @@ static volatile LONG g_fade_hold, g_fade_held_n, g_fade_release_pending;
 static volatile ULONGLONG g_fade_hold_at;
 static volatile uintptr_t g_fade_ctx, g_fade_release_ctx;
 static uint8_t g_fade_held[8], g_fade_held_flag[8];
+static uintptr_t g_fade_held_ctx[8], g_fade_held_caller[8];   // (12-09) per held unfade, for the restoration memory gate's replay
 static volatile uintptr_t g_memory_actor;
 static volatile ULONGLONG g_memory_at;   // PlayMemoryResidue seen (v4 keeps the appear lock open for 3 minutes after it)   // ctx of the last WaitForMemoryResidueFinished (the scenario actor), for memunfade
 static int readable(uintptr_t a, size_t len);
@@ -950,8 +952,68 @@ static void arr_tick(void) {
         }
     }
 }
+// (12-09 17:17 test, owner blueprint: "the host enters the loading screen, then the guest will enter the loading screen. only once the
+// [host] has seen that the guest is in the loading screen is he supposed to give the 'ready', then the guest can do the ready ...
+// only when everything is ready on both ends is it supposed to show and start so that the sync is in sync") restore_sync=1, both PCs.
+// A restoration memory (the restoration screen's JumpToMemory) has no ScenarioActor:WaitForMemoryResidueFinished for the arrival gate:
+// its level script asks MuseumUtilityActor:IsPlayerPlayable every tick and plays its intro (Memory_e02430_001) on the first yes - on
+// his PC 1 s before the host's, under his loading screen (he missed the opening and its subtitles). "memgate <pc> <fade>" from
+// CoopProbe (host: at the vote's yes, right before RestoreItem; guest: at the host's "CoopRestoreSync") arms the same arrival gate
+// (kind 2, "preparing") at once, so each PC reports from the moment its loading screen comes; <fade> 1 (guest) makes the host's call
+// on our controller: UIHelper RequestLoadingFade(pc, pc, usage 0) as JumpToMemory does (same loading screen). Every unfade on this
+// PC is held back meanwhile (the game lifts its loading screen when the new character appears, before the intro). The museum's first
+// yes = READY TO PLAY, held at "not yet" until the go (CoopProbe's host: both READY and his move done); at the go the intro starts
+// and the held unfades (each with its own context and caller, or our controller if that object is gone) plus our own usage-0 lift
+// are made: both screens lift and the memory starts together. 30 s held at most, 60 s overall, then everything lifts anyway.
+#define MEMGATE_CAP_MS 60000
+#define MEMGATE_READY_CAP_MS 30000
+static volatile ULONGLONG g_memgate_at;
+static volatile uintptr_t g_memgate_pc, g_memgate_req_pc;
+static volatile LONG g_memgate_own_fade, g_memgate_arm_pending, g_memgate_req_fade, g_memgate_end_pending;
+static const char *g_memgate_why = "";
+static void memgate_arm(void) {
+    ULONGLONG now = GetTickCount64();
+    uintptr_t pc = g_memgate_req_pc;
+    g_memgate_pc = pc; g_memgate_own_fade = g_memgate_req_fade;
+    g_fade_held_n = 0; g_fade_hold_at = now; InterlockedExchange(&g_fade_hold, 1);
+    g_memgate_at = now;
+    if (g_memgate_own_fade && obj_alive(pc)) ((uitpfade_fn)ADDR_UI_REQUEST_LOADING_FADE)((void *)pc, (void *)pc, 0, 0);
+    g_arr_cur = 1; g_arr_start_at = now; g_arr_ready_at = 0; g_arr_kind = 2; g_arr_go_due = 0; g_arr_last_upd = now; g_arr_state = 1;
+    arr_go_clear();
+    logf_("restoration memory: gate armed%s; unfades held until both PCs are ready (controller 0x%llX)",
+          g_memgate_own_fade ? (obj_alive(pc) ? ", our loading screen requested as the host's (RequestLoadingFade usage 0)" : ", NO loading screen (controller gone)") : "",
+          (unsigned long long)pc);
+    arr_publish();
+}
+static void memgate_end(const char *why) {
+    uintptr_t pc = g_memgate_pc;
+    InterlockedExchange(&g_fade_hold, 0);
+    LONG n = g_fade_held_n, made = 0;
+    g_fade_held_n = 0;
+    for (LONG i = 0; i < n && i < 8; i++) {
+        uintptr_t c = g_fade_held_ctx[i], b = g_fade_held_caller[i];
+        if (!obj_alive(c)) c = obj_alive(pc) ? pc : 0;
+        if (!c) continue;
+        if (!obj_alive(b)) b = c;
+        ((uiunfade_fn)ADDR_UI_REQUEST_UNFADE)((void *)c, (void *)b, g_fade_held[i], g_fade_held_flag[i], 0.5f);
+        made++;
+    }
+    if (g_memgate_own_fade && obj_alive(pc)) { ((uiunfade_fn)ADDR_UI_REQUEST_UNFADE)((void *)pc, (void *)pc, 0, 0, 0.5f); made++; }
+    g_memgate_at = 0; g_memgate_own_fade = 0;
+    if (g_arr_cur == 1) { g_arr_cur = 0; g_arr_state = 0; g_arr_go_due = 0; arr_publish(); }
+    logf_("restoration memory: gate over (%s) -> %ld unfade(s) made, the screen lifts", why, made);
+}
+static void memgate_tick(void) {
+    ULONGLONG now = GetTickCount64();
+    if (g_memgate_end_pending) { if (InterlockedExchange(&g_memgate_end_pending, 0)) memgate_end(g_memgate_why); return; }
+    if (g_arr_cur == 1 && g_arr_state) g_arr_last_upd = now;   // loading: no museum call yet, the gate stays
+    if (now - g_memgate_at > MEMGATE_CAP_MS) memgate_end("60 s without the memory start");
+    else if (g_arr_cur != 1) memgate_end("another scene took the arrival gate");
+}
 static void game_thread_work(void) {
     scene_flags_sample();
+    if (g_memgate_arm_pending && InterlockedExchange(&g_memgate_arm_pending, 0)) memgate_arm();
+    if (g_memgate_at) memgate_tick();
     if (g_arr_state) arr_tick();
     if (g_unfade_pending && InterlockedExchange(&g_unfade_pending, 0)) run_unfade();
     if (g_scenready_pending && InterlockedExchange(&g_scenready_pending, 0)) {
@@ -2961,6 +3023,13 @@ static void run_command(char *buf) {
         pn_read();
     } else if (strncmp(buf, "taken ", 6) == 0) {
         seats_taken(buf + 6);
+    } else if (strncmp(buf, "memgate ", 8) == 0) {
+        unsigned long long pc = 0; int fade = 0;
+        if (!g_rsync_on || !g_arr_on) logf_("restoration memory: gate asked, but restore_sync=1 and arrival_sync=1 are both needed -> not armed");
+        else if (sscanf(buf + 8, "%llx %d", &pc, &fade) >= 1) {
+            g_memgate_req_pc = (uintptr_t)pc; g_memgate_req_fade = fade ? 1 : 0;
+            InterlockedExchange(&g_memgate_arm_pending, 1);   // armed on the game thread
+        }
     } else if (strncmp(buf, "fadehold ", 9) == 0) {
         int on = 0; unsigned long long c = 0;
         if (sscanf(buf + 9, "%d %llx", &on, &c) == 2) {
@@ -3059,8 +3128,7 @@ static void run_command(char *buf) {
         if (strncmp(buf + 5, "start", 5) == 0) {
             int nofade = strstr(buf, "nofade") != NULL;
             relay_append("memstart");
-            write_teleport_marker(nofade ? "start quiet nofade" : "start quiet");
-            InterlockedExchange(&g_tp_pending, 1);
+            if (!(g_rsync_on && g_guest_restore)) { write_teleport_marker(nofade ? "start quiet nofade" : "start quiet"); InterlockedExchange(&g_tp_pending, 1); }
             logf_("vestige memory: the host enters the memory -> memory state on, guests follow like a group teleport%s", nofade ? " (no fade: a vote runs)" : "");
         } else if (strncmp(buf + 5, "tp", 2) == 0) {
             write_teleport_marker("start quiet");
@@ -3210,6 +3278,8 @@ static void read_settings(void) {
     if (InterlockedExchange(&g_guest_releasers, grel) != grel) logf_("setting guest_releasers = %ld", grel);
     LONG gmis = have_ini && as_guest && strstr(buf, "guest_mistles=1") != NULL;
     if (InterlockedExchange(&g_guest_mistles, gmis) != gmis) logf_("setting guest_mistles = %ld", gmis);
+    LONG rsy = have_ini && strstr(buf, "restore_sync=1") != NULL;
+    if (InterlockedExchange(&g_rsync_on, rsy) != rsy) logf_("setting restore_sync = %ld", rsy);
     LONG vvc = have_ini && strstr(buf, "vestige_vote_confirm=1") != NULL;
     if (InterlockedExchange(&g_vest_vote_confirm, vvc) != vvc) logf_("setting vestige_vote_confirm = %ld", vvc);
     LONG gtalk = have_ini && as_guest && strstr(buf, "guest_talk_prompt=1") != NULL;
@@ -4941,8 +5011,11 @@ static void vmem_arm(void) {
     if (!g_vest_relay || !coop_fresh() || !g_coop_host || now - last < 30000) return;
     last = now;
     relay_append("memstart");
-    write_teleport_marker("start quiet");
-    InterlockedExchange(&g_tp_pending, 1);
+    // (12-09 17:17 test) with guest_restore the guest restore moved him (as after a boss) AND this group teleport held him in the air
+    // and brought him again: two new characters in 4 s, the last one flying the whole memory. With restore_sync=1 only the guest
+    // restore moves him, as in the boss memories.
+    if (g_rsync_on && g_guest_restore) logf_("vestige memory: no group teleport (restore_sync: the guest restore moves him, as after a boss)");
+    else { write_teleport_marker("start quiet"); InterlockedExchange(&g_tp_pending, 1); }
     char p[MAX_PATH + 32];
     snprintf(p, sizeof p, "%sCoopNative.restseen", g_dir);
     FILE *f = fopen(p, "w");
@@ -5726,6 +5799,30 @@ static volatile ULONGLONG g_last_playable_log;
 static volatile LONG g_playable_held_log;
 static void detour_playable(void *c, void *st, void *r) {
     g_orig_playable(c, st, r);
+    // (12-09) restoration memory gate (see memgate_arm): the first yes = ready, "not yet" until the go
+    if (g_memgate_at && g_arr_cur == 1 && g_arr_kind == 2 && g_arr_state && r) {
+        static volatile LONG notyet;
+        ULONGLONG now = GetTickCount64();
+        if (!*(uint8_t *)r) {
+            if (InterlockedIncrement(&notyet) == 1) logf_("restoration memory: the memory asks whether we may play: not yet (our character is not there yet)");
+            return;
+        }
+        notyet = 0;
+        if (g_arr_state == 1) {
+            g_arr_state = 2; g_arr_ready_at = now;
+            logf_("restoration memory: our memory may start (%.1f s after the gate) -> READY TO PLAY, held for the go (%d s at most)",
+                  (now - g_arr_start_at) / 1000.0, MEMGATE_READY_CAP_MS / 1000);
+            arr_publish();
+        }
+        int go = g_arr_go_due && now >= g_arr_go_due;
+        if (!go && now - g_arr_ready_at < MEMGATE_READY_CAP_MS) { *(uint8_t *)r = 0; return; }
+        logf_("restoration memory: PLAY after %.1f s held (%s)", (now - g_arr_ready_at) / 1000.0, go ? "the go" : "30 s without a go");
+        g_memgate_why = go ? "the go" : "30 s without a go";
+        g_arr_cur = 0; g_arr_state = 0; g_arr_go_due = 0;   // the intro starts this tick; the screens lift with the next game-thread work
+        arr_publish();
+        InterlockedExchange(&g_memgate_end_pending, 1);
+        return;
+    }
     // (12-01, owner: "the start of the memory is still a bit off sync") the memory level script plays its intro sequence (Memory_e06800_001,
     // with the camera move) on the first tick this answers yes: the guest's at 23:59:24.600, 1.3 s before the go, behind his loading
     // screen; the host's 0.2 s before. While the arrival gate holds the memory start for the go, the script is told "not yet"; it asks
@@ -5870,19 +5967,20 @@ static void note_cover(int i, void *ctx, void *usage) {
     if (strcmp(g_fade_name[i], "RequestSolidFade") == 0 && ((uintptr_t)usage & 0xFF) == 104)
         g_cover_ctx[InterlockedIncrement(&g_cover_n) & 3] = (uintptr_t)ctx;
 }
-static int fade_hold_take(void *ctx, uintptr_t usage, uintptr_t flag) {
+static int fade_hold_take(void *ctx, void *caller, uintptr_t usage, uintptr_t flag) {
     if (!g_fade_hold) return 0;
     uint8_t u = (uint8_t)usage;   // 11-07 09:13: the teleport from Home Base lifts with usage 101, not 48
     LONG n = g_fade_held_n, i;
     for (i = 0; i < n && i < 8; i++) if (g_fade_held[i] == u) break;
     if (i == n && n < 8) { g_fade_held[n] = u; g_fade_held_flag[n] = (uint8_t)flag; g_fade_held_n = n + 1; }
+    if (i < 8) { g_fade_held_ctx[i] = (uintptr_t)ctx; g_fade_held_caller[i] = (uintptr_t)caller; }
     g_fade_ctx = (uintptr_t)ctx;
     logf_("fade hold: unfade with usage %u kept back", u);
     return 1;
 }
 #define FADE_DETOUR(i) static uint64_t fade_det_##i(void *a, void *b, void *c, void *d, void *e, void *f, void *g, void *h) { \
     uintptr_t ret = (uintptr_t)__builtin_return_address(0); \
-    if (i == 1 && fade_hold_take(a, (uintptr_t)c, (uintptr_t)d)) return 0; \
+    if (i == 1 && fade_hold_take(a, b, (uintptr_t)c, (uintptr_t)d)) return 0; \
     if (i == 1) mem_lift_note(); \
     note_cover(i, a, c); \
     uint64_t r = g_fade_orig[i](a, b, c, d, e, f, g, h); \
@@ -6084,6 +6182,10 @@ static void ac_name(uintptr_t p, char *out, size_t n) {
 // character. The host's character: a BP_Player_C that on the host (Role 3 at +0x118) is not a remote player's (RemoteRole at +0x8F is
 // not 2), and on a guest's PC is not his own (Role 1, simulated). Respawns need nothing: the roles come with every new character.
 #define MZ_PROCESS_INTERNAL 0x149F365F0ULL
+// (12-09) a script function's Func holds the original address of ProcessInternal, a 5-byte jmp stub (E9 -> 0x149F365F0); the gate
+// looked for the body only and so never attached in any run (Func at +0xB0 = 0x140E9EAF0 in the 12-09 17:17 dump)
+#define MZ_PROCESS_INTERNAL_STUB 0x140E9EAF0ULL
+#define MZ_IS_PI(v) ((v) == MZ_PROCESS_INTERNAL || (v) == MZ_PROCESS_INTERNAL_STUB)
 static volatile LONG g_mz_lines;
 static size_t g_mz_func_off;
 static int g_mz_on;
@@ -6155,7 +6257,7 @@ static int mz_patch(uintptr_t o, const char *nm) {
     if (!g_mz_func_off) {
         // the native pointer of a script function is ProcessInternal: its slot in this UFunction is Func
         for (size_t off = 0x80; off <= 0x180; off += 8)
-            if (readable(o + off, 8) && *(uintptr_t *)(o + off) == MZ_PROCESS_INTERNAL) { g_mz_func_off = off; break; }
+            if (readable(o + off, 8) && MZ_IS_PI(*(uintptr_t *)(o + off))) { g_mz_func_off = off; break; }
         if (g_mz_func_off) logf_("memory zones: UFunction::Func found at +0x%zX (%s)", g_mz_func_off, nm);
         else {
             logf_("memory zones: no ProcessInternal pointer in %s -> left alone", nm);
@@ -6177,7 +6279,7 @@ static int mz_patch(uintptr_t o, const char *nm) {
     if (!readable(slot, 8)) return -1;
     uintptr_t cur = *(volatile uintptr_t *)slot;
     if (cur == (uintptr_t)mz_exec) return 0;
-    if (cur != MZ_PROCESS_INTERNAL) return -1;
+    if (!MZ_IS_PI(cur)) return -1;
     InterlockedExchange64((volatile LONG64 *)slot, (LONG64)(uintptr_t)mz_exec);
     return 1;
 }

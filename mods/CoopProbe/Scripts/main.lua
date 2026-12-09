@@ -3585,10 +3585,33 @@ function rvFindDialog(addr)
     end
     return nil
 end
+-- (12-09 owner blueprint, restore_sync=1 on both PCs) the restoration memory starts together: at the vote's yes the host arms its
+-- arrival gate (CoopNative "memgate"), tells the guests ("CoopRestoreSync"; each arms his and shows the host's loading screen), then
+-- the game's RestoreItem runs. Both screens stay until both PCs are READY and his move is done (arrGateTick: rsync), then both lift
+-- and the memory's intro starts on both PCs with the go.
+rsync = nil
+function rsyncHostStart()
+    local pc = localPC()
+    local a = valid(pc) and try(function() return pc:GetAddress() end)
+    if not a then log("restoration sync: no controller of ours -> not armed") return end
+    rsync = { at = os.clock() }
+    fsToGuests("CoopRestoreSync")
+    vmCmd(string.format("memgate %X 0", a))
+    log("restoration sync: our gate armed, the guests are told to enter their loading screen -> the memory starts when both PCs are ready")
+end
+function rsyncGuestStart()
+    local pc = localPC()
+    local a = valid(pc) and try(function() return pc:GetAddress() end)
+    if not a then log("restoration sync: the host's memory starts, but no controller of ours -> not armed") return end
+    rsync = { at = os.clock() }
+    vmCmd(string.format("memgate %X 1", a))
+    log("restoration sync: the host's restoration memory starts -> our loading screen (as the host's) and our gate; ready is reported to the host")
+end
 function rvDecide(addr, yes, why)
     if rvConfirm then
         rvConfirm = false
         if yes then
+            if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncHostStart) end
             -- the restoration list is still open with the chosen vestige: the game's own restoration runs now (parts, vestige, flags, memory)
             local w = FindFirstOf("WDT_RestorationList_C")
             local ok, e = false, "no restoration list open"
@@ -6582,7 +6605,13 @@ function arrGateTick()
     local gk = g and g.k or 1
     if mine == 1 then return end
     local why, goOwn, goHis = nil, false, false
-    if mine == 2 and mkind == 2 then
+    if mine == 2 and mkind == 2 and rsync and now - rsync.at < 75 then
+        -- (12-09) a restoration memory (rsyncHostStart): both screens stay until his PC is READY too and his move is done
+        if gs == 2 then why = arrRestoreBusy()
+        elseif gs == 1 then why = "his PC is still in its loading screen (loading the memory)"
+        else why = "his PC has not reported its loading screen yet" end
+        goOwn, goHis = not why, not why
+    elseif mine == 2 and mkind == 2 then
         -- (11-28 21:58, owner: "going to memory" still off) his move next to us comes before the memory sequence starts, so both PCs
         -- start it with him already beside us (rec-1128-gate5: sequences 16 ms apart, but he was moved 1.1 s later, black, then beside us)
         if gs == 2 then
@@ -7742,6 +7771,10 @@ pcall(function()
             if uc then pcall(unstuckAnswer, tonumber(uc), tonumber(un)) end
         end
         if text == "CoopArriveGo" and iniHas("arrival_sync=1") then pcall(arrGo, 0); log("arrival gate: the host says GO -> our loading screen lifts") end
+        if text == "CoopRestoreSync" then
+            if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncGuestStart)
+            else log("restoration sync: the host's memory starts, but restore_sync=1 / arrival_sync=1 is not set here -> no gate") end
+        end
         local inm, inp, inb = nil, nil, nil
         if text then inm, inp, inb = text:match("^CoopIntro:([^:]+):([%d%.]+):?(.*)$") end
         if inm and iniHas("memory_intro_guest=1") then pcall(introGuestStart, inm, tonumber(inp), inb) end
