@@ -3705,13 +3705,11 @@ function rsModeTick()
                 if v ~= nil then parts[#parts + 1] = f .. "=" .. (v == true and "t" or v == false and "f" or tostring(v)) end
             end
             h.sent = true
-            fsToGuests("CoopMemMode:" .. table.concat(parts, ";"))
-            log("restoration sync: our memory mode (as the game set it) sent to the guests: " .. table.concat(parts, ";"):sub(1, 220))
+            log("restoration sync: our memory mode (as the game set it): " .. table.concat(parts, ";"):sub(1, 220))
         elseif h.sent and t.FieldType ~= 3 then
             rsModeHost = nil
             rsFollowAt = now
-            fsToGuests("CoopMemModeEnd")
-            log("restoration sync: our memory mode ended (field " .. tostring(t.FieldType) .. ") -> the guests clear theirs")
+            log("restoration sync: our memory mode ended (field " .. tostring(t.FieldType) .. ")")
         end
         return
     end
@@ -3917,6 +3915,28 @@ function gmGuestRestore()
     local n = fsStrSend(3, mem .. "|" .. (afterPath or ""))
     vmLog("guest memory: " .. mem .. " and its scene after it sent to the host (" .. tostring(n) .. " message(s)) -> the host's game makes the trip and plays that scene, we follow")
 end
+-- (12-09 23:1x owner: "the memory sequence is IDENTICAL regardless of who starts it, so why can't you just use the logic of the host
+-- for starting the sequence? as though the host is the one who wanted to start it") his game restores nothing itself any more (his
+-- own RestoreItem had made its own trip next to the host's in every round): it reads the chosen vestige's memory and follow-up
+-- scene, closes its list the way RestoreItem does (StartClosing) and sends both to the host, whose game runs its own restoration
+-- flow with them. His parts / vestige / flags come with D (whoever has the same parts and watched gets them).
+function gmGuestRequest()
+    local w = rvList()
+    if not valid(w) then vmLog("guest memory: no restoration list open -> no request"); votePopup("The memory could not start: no list open"); return end
+    local piece = try(function() return w.CurrentBloodCodePiece end)
+    local info = piece and try(function() return piece.BloodCodePieceInfo end)
+    local vest = info and try(function() return info.Vestige end)
+    local comp = try(function() return w.CallerComponent end)
+    local mem = (valid(comp) and vest) and try(function() return comp:GetMemoryResidueName(vest):ToString() end) or nil
+    local after = (valid(comp) and vest) and try(function() return comp:GetScenarioAfterMemoryResidue(vest) end) or nil
+    local afterPath = valid(after) and try(function() return after:GetFullName() end) or nil
+    if afterPath then afterPath = afterPath:match("^%S+%s+(.+)$") or afterPath end
+    if not mem or mem == "" or mem == "None" then vmLog("guest memory: this vestige has no memory -> no request"); return end
+    local okc, ec = pcall(function() w:StartClosing(false, false) end)
+    local n = fsStrSend(3, mem .. "|" .. (afterPath or ""))
+    vmLog("guest memory: " .. mem .. " (scene after it " .. tostring(afterPath and afterPath:match("%.([^%.]+)$")) .. ") sent to the host (" .. tostring(n) ..
+          " message(s)); our list closed (" .. (okc and "ok" or tostring(ec):sub(1, 60)) .. "); the host's game starts it as its own restoration, nothing restored here")
+end
 function gmHostTrip(str)
     local mem, afterPath = str:match("^([^|]*)|?(.*)$")
     mem = mem or str
@@ -3958,7 +3978,7 @@ function rvDecide(addr, yes, why)
     if rvConfirm then
         rvConfirm = false
         if yes and grRoleNow() ~= 3 and iniHas("guest_memory=1") then
-            local okg, eg = pcall(gmGuestRestore)
+            local okg, eg = pcall(gmGuestRequest)
             if not okg then vmLog("guest memory: ERROR " .. tostring(eg):sub(1, 160)) end
             return
         end
@@ -4188,7 +4208,6 @@ end
 -- guest_walk_release=1 the guest lifts it the same way when the host's memory starts (relay CoopMemoryStart).
 function guestWalkRelease()
     if not iniHas("guest_walk_release=1") then return end
-    if rsMemAt and os.clock() - rsMemAt < 60 then log("walk release (guest): a restoration memory -> limits kept, the host's memory mode comes instead") return end
     local mine = try(function() return localPC().Pawn end)
     local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     if not valid(mine) or not valid(hlp) then log("walk release (guest): no character / helper"); return end
@@ -6772,7 +6791,7 @@ function flowShareTick()
         if host and e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") then
             pcall(fsToGuests, "CoopFlow:" .. e.path)
             if #(fsGuests() or {}) > 0 then flowHoldSet(true) end
-            if rsFollowAt and now - rsFollowAt < 90 then rsFlowHost = { cls = e.cls, at = now } end
+            if rsModeHost or (rsFollowAt and now - rsFollowAt < 90) then rsFlowHost = { cls = e.cls, at = now } end
             log("story scene: our game started " .. e.cls .. " -> shared with the guests" .. (flowHoldAt and " (our preparation waits for their copy)" or ""))
         elseif not host then
             log("story scene: our game started " .. e.cls .. " itself (" .. (e.ok and "ok" or "refused") .. ")")
@@ -6995,7 +7014,7 @@ function arrGateTick()
         goOwn = not why
         -- (12-09) the scene after a restoration memory: his copy waits for our character's playing state (3.5 s after our start), so
         -- he gets the go too and both start together (CoopNative lets his wait pass at that go)
-        if goOwn and gs == 2 and rsFollowAt and now - rsFollowAt < 90 then goHis = true end
+
     elseif mine == 0 and gs == 2 and gk == 2 then
         if now - (g.readyAt or now) > 5 then goHis = true else why = "our memory wait has not started yet (5 s)" end
     else
