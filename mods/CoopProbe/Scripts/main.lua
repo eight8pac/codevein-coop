@@ -4118,11 +4118,13 @@ function sgFlagLines(txt)
             -- ScenarioActor:BootUpScenario, both "louis_talk_after_e02100"), so no talk scene was seen yet: it went to him unheld, his
             -- game found it set when it came to start Louis's line (1.8 s later) and skipped it. A main point named like a conversation
             -- (<npc>_talk...) is that conversation's point.
-            if not talk and idx and sym:find("^%a+_talk") then talk = "BP_Scenario_" .. sym .. "_C" end
+            local booted = false
+            if not talk and idx and sym:find("^%a+_talk") then talk = "BP_Scenario_" .. sym .. "_C"; booted = true end
             if talk and not sgHostSent[sym] then
                 sgHostSent[sym] = true
                 local npc = talk:match("^BP_Scenario_(%a+)_talk") or "?"
-                pcall(fsToGuests, "CoopTalkPt:" .. sym .. ":" .. npc .. ":" .. talk .. ":" .. tostring(sgTalkSeen and sgTalkSeen.path or ""))
+                pcall(fsToGuests, "CoopTalkPt:" .. sym .. ":" .. npc .. ":" .. talk .. ":" .. (booted and "*boot*" or tostring(sgTalkSeen and sgTalkSeen.path or "")))
+                if booted then sgBootPending = { sym = sym, cls = talk, at = now } end
                 log(string.format("story gate: our conversation %s set %s (%s) -> the guests may hear it first", talk, sym, idx and ("main story point " .. idx) or "story flag"))
             elseif not talk and idx then
                 log(string.format("story gate: main story point %d (%s) set by %s, no conversation of ours -> not held", idx, sym, tostring(who)))
@@ -4214,7 +4216,7 @@ function sgGuestHold(sym, npc, talk, path)
     local sameTalk = false
     for _, h in ipairs(sgHolds) do if talk and h.talk == talk then sameTalk = true end end
     sgWasInHb = sgWasInHb or sgInHomeBase()
-    sgHolds[#sgHolds + 1] = { sym = sym, npc = npc, idx = idx, talk = talk, at = os.clock() }
+    sgHolds[#sgHolds + 1] = { sym = sym, npc = npc, idx = idx, talk = talk, at = os.clock(), boot = (path == "*boot*") and os.clock() or nil }
     sgWriteHold()
     log(string.format("story gate: the host's conversation with %s (%s) set %s (%s) -> held", sgNpc(npc), tostring(talk), sym, idx and ("main story point " .. idx) or "story flag"))
     if sameTalk then return end   -- the same conversation's other flags: one line per conversation
@@ -4277,7 +4279,54 @@ function sgDrop(why)
     bcTalkWait = {}
     log("story gate: " .. why .. " -> held conversations dropped, not applied: " .. table.concat(list, ", ") .. (nb > 0 and (" (and " .. nb .. " blood code(s) from them)") or ""))
 end
+-- (12-09 14:25, owner: "you seem to have broken something. the guest cant talk to anyone anymore") the held Louis point (23) is
+-- started on the host by the Home Base cutscene's flow end (SetGameProgress + BootUpScenario, after the host's character is placed);
+-- on his PC that step waits for the game mode's "player spawned", which a guest never gets, so his Louis never spoke, the point stayed
+-- held, his NPCs had nothing to say (their talks need point 23) and the host's scenes waited. Now the host sends the scene's class
+-- (CoopTalkBoot) once it runs there, and his game starts the same scene itself (ScenarioActor:BootUpScenario, the game's own call)
+-- when he stands in the world (settled, no cutscene camera); the scene running and ending = heard. Safety net: a hold of such a
+-- booted scene lets go if the start does not come within 25 s or the scene did not end within 60 s (he then gets the point as before).
+sgBootQueue = nil
+function sgBootTick()
+    if grRoleNow() == 3 then sgBootQueue = nil; return end
+    local now = os.clock()
+    local q = sgBootQueue
+    if q then
+        local hold
+        for _, h in ipairs(sgHolds) do if h.sym == q.sym and not h.heard then hold = h end end
+        if not hold then sgBootQueue = nil
+        elseif now - q.at > 30 then sgBootQueue = nil; log("story gate: could not start " .. q.sym .. " here within 30 s")
+        else
+            local pc = localPC()
+            local pw = valid(pc) and try(function() return pc.Pawn end) or nil
+            local vt = valid(pc) and try(function() return pc:GetViewTarget() end) or nil
+            local camOk = valid(pw) and valid(vt) and try(function() return vt:GetAddress() end) == try(function() return pw:GetAddress() end)
+            if not coopLoading and streamSettled(now) and valid(pw) and name(pw):find("BP_Player_C", 1, true) and camOk then
+                local cls = StaticFindObject(q.path)
+                if not valid(cls) then pcall(function() cls = LoadAsset(q.path) end) end
+                local sa = StaticFindObject("/Script/Extensions.Default__ScenarioActor")
+                local ok = valid(cls) and valid(sa) and pcall(function() sa:BootUpScenario(pc, cls) end)
+                log("story gate: our game starts the host's scene " .. (q.path:match("%.([^%.]+)$") or q.path) .. " itself (ScenarioActor:BootUpScenario) -> " .. tostring(ok))
+                if ok then hold.bootRun, hold.bootCls = now, q.path:match("%.([^%.]+)$") end
+                sgBootQueue = nil
+            end
+        end
+    end
+    for _, h in ipairs(sgHolds) do
+        if h.boot and not h.heard then
+            if h.bootRun then
+                local live = h.bootCls and valid(FindFirstOf(h.bootCls))
+                if live then h.bootSeen = true
+                elseif h.bootSeen then h.heard = now; log("story gate: the scene " .. tostring(h.bootCls) .. " ran and ended here -> " .. h.sym .. " heard")
+                elseif now - h.bootRun > 60 then sgReleaseGroup(h.talk or h.sym, "the scene " .. tostring(h.bootCls) .. " did not run here within 60 s"); return end
+            elseif now - h.boot > 25 and not sgBootQueue then
+                sgReleaseGroup(h.talk or h.sym, "the host's scene for " .. h.sym .. " was not started here within 25 s"); return
+            end
+        end
+    end
+end
 function sgTick()
+    pcall(sgBootTick)
     if #sgHolds == 0 then return end
     if grRoleNow() == 3 then sgDrop("the session is over, this is our own world again"); return end
     local now = os.clock()
@@ -4358,6 +4407,11 @@ function partnerTalkScenes(now)
         if lc:find("_talk", 1, true) and try(function() return sa.Role end) == 3 then
             local fn = sgTalkSeen and sgTalkSeen.cls == cls and sgTalkSeen.path or (try(function() return sa:GetClass():GetFullName() end) or "")
             sgTalkSeen = { cls = cls, at = now, path = fn:match("^%S+ (.+)$") or sgTalkSeen and sgTalkSeen.path }
+            if sgBootPending and sgBootPending.cls == cls and sgTalkSeen.path and grRoleNow() == 3 then
+                pcall(fsToGuests, "CoopTalkBoot:" .. sgBootPending.sym .. ":" .. sgTalkSeen.path)
+                log("story gate: our game started " .. cls .. " on its own (not by a talk) -> the guests start theirs too")
+                sgBootPending = nil
+            end
         end
         -- (11-28, owner chose "option 2": story conversations stay with the host) on a guest, a talk scene that moves the story on
         -- (BP_Scenario_<npc>_talk_e<number>, e.g. io_talk_e02150, which sets the story flag e02150 on his PC only, so the host's Louis
@@ -7676,6 +7730,9 @@ pcall(function()
         if text then tps, tpn, tpt = text:match("^CoopTalkPt:([^:]+):([^:]*):?(.*)$") end
         if tpt then local a, b = tpt:match("^([^:]*):(.*)$"); if a then tpt, tpp = a, b end end
         if tps then pcall(sgGuestHold, tps, tpn, tpt, tpp) end
+        local bts, btp = nil, nil
+        if text then bts, btp = text:match("^CoopTalkBoot:([^:]+):(.+)$") end
+        if bts then sgBootQueue = { sym = bts, path = btp, at = os.clock() }; log("story gate: the host's game started the scene of " .. bts .. " on its own -> ours starts it once we have arrived") end
         local imv = text and text:match("^CoopIntroMesh:(.+)$")
         if imv and iniHas("memory_intro_guest=1") then pcall(introMeshFromHost, imv) end
         local flowPath = text and text:match("^CoopFlow:(.+)$")
