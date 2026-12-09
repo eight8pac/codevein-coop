@@ -8165,7 +8165,7 @@ end
 pcall(function()
     RegisterHook("/Script/Engine.PlayerController:ClientMessage", function(ctx, s)
         local text = try(function() return s:get():ToString() end)
-        if text and (text == "CoopSkip" or text:find("^CoopSkip:") or text == "CoopMemoryStart" or text == "CoopMemoryEnd" or text:find("^CoopEvent:")) then relayIn[#relayIn + 1] = text end
+        if text and (text == "CoopSkip" or text:find("^CoopSkip:") or text == "CoopSave" or text == "CoopMemoryStart" or text == "CoopMemoryEnd" or text:find("^CoopEvent:")) then relayIn[#relayIn + 1] = text end
     end)
 end)
 local function sceneRelay()
@@ -8187,6 +8187,7 @@ local function sceneRelay()
                 -- one plays); the guest's game skips its own copy of it
                 msg = sci and ("CoopSkip:" .. (fnameText(tonumber(sci), 0) or "?") .. "|" .. (fnameText(tonumber(sni), tonumber(snn)) or "?")) or "CoopSkip"
                 if isHost and memHostOn then memFollowAt = os.clock() end
+            elseif l == "save" then msg = "CoopSave"
             elseif l == "memstart" then msg = "CoopMemoryStart"; memHostOn = true; memBaseLogUntil = os.clock() + 60; memHostActive, memHostEntries = true, {}
                 -- a move line read just before this start (both come from the same moment) is the move into the memory
                 for epc, at in pairs(grLastEntry or {}) do if os.clock() - at < 1.0 then memHostEntries[epc] = 1 end end
@@ -8228,6 +8229,11 @@ local function sceneRelay()
             if text == "CoopMemoryEnd" then memEndHoldUntil = os.clock() + 180; memEndRelayAt = os.clock() end
             memRelayInside = text == "CoopMemoryStart" and os.clock() or nil
             if text == "CoopMemoryStart" then pcall(guestWalkRelease) end
+        elseif text == "CoopSave" then
+            if iniHas("guest_save=1") then
+                guestSaveAsk = guestSaveAsk or os.clock()
+                log("guest save: the host's game saved -> ours saves too once our world has settled")
+            else log("guest save: the host's game saved (guest_save off: ours does not)") end
         elseif text == "CoopSkip" or text:find("^CoopSkip:") then
             flowSkipAt = os.clock()
             local hostCls, hostLis = text:match("^CoopSkip:([^|]*)|(.*)$")
@@ -10437,6 +10443,46 @@ function unstuckTick(world)
     log("unstuck: asked the host's PC to bring us beside the host -> " .. tostring(ok))
     hudNotice("Asking the host's game to bring you over", 3)
 end
+-- Guest saving (12-09, owner priority 3 "check the saving of progress/items/character for the guest"; round 12:52: in a whole
+-- session his game asked for no save at all). The game saves at the end of a Mistle rest's fade (native, the rest-fade notice ->
+-- SaveASync, no guest check) and in the Mistle menu's quit (WDT_CheckpointMenu: SaveASync(self, -1), no guest check); a group rest
+-- gives his game no rest fade (the enemy reload replaces it), so it never got there. guest_save=1: whenever the host's game saves
+-- (CoopNative relays it as CoopSave), his game asks its own normal save the way the Mistle menu does (AppSaveManager.SaveASync,
+-- slot -1) once his world has settled: not loading or streaming, not inside a memory, no cutscene on his camera, his character
+-- alive and standing, no save still running; given up after 120 s. Owner's decision (A): he loads where the group last rested.
+-- The save guard (save_identity_guard) still refuses the save if his character's look or name changed after a session.
+guestSaveAsk, guestSaveWhy = nil, nil
+function guestSaveTick()
+    if not guestSaveAsk then return end
+    local now = os.clock()
+    if grRoleNow() ~= 1 then log("guest save: we play alone again -> dropped (our game saves on its own)"); guestSaveAsk, guestSaveWhy = nil, nil; return end
+    local why
+    local pc = localPC()
+    local pw = valid(pc) and try(function() return pc.Pawn end) or nil
+    if coopLoading then why = "our world is loading"
+    elseif not streamSettled(now) then why = "levels are still streaming"
+    elseif memRelayInside and now - memRelayInside < 900 then why = "we are inside the host's memory"
+    elseif not valid(pw) or not name(pw):find("BP_Player_C", 1, true) then why = "no character of ours"
+    else
+        local vt = try(function() return pc:GetViewTarget() end)
+        local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+        if valid(vt) and try(function() return vt:GetAddress() end) ~= try(function() return pw:GetAddress() end) then why = "a cutscene has our camera"
+        elseif valid(helper) and try(function() return helper:IsDeath(pw) end) == true then why = "our character is dead"
+        elseif try(function() return pw.CharacterMovement.MovementMode end) ~= 1 then why = "our character is not standing on the ground" end
+    end
+    local asm = StaticFindObject("/Script/Extensions.Default__AppSaveManager")
+    if not why and not valid(asm) then why = "no save manager" end
+    if not why and try(function() return asm:SaveASyncIsDone(pc) end) == false then why = "a save is still running" end
+    if why then
+        if now - guestSaveAsk > 120 then log("guest save: given up after 120 s (" .. why .. ")"); guestSaveAsk, guestSaveWhy = nil, nil
+        elseif guestSaveWhy ~= why then guestSaveWhy = why; log("guest save: waiting (" .. why .. ")") end
+        return
+    end
+    local ok, e = pcall(function() asm:SaveASync(pc, -1) end)
+    log(string.format("guest save: our game saves now (AppSaveManager.SaveASync slot -1, as the game's Mistle menu does), %.1f s after the host's save%s",
+        now - guestSaveAsk, ok and "" or (" -> ERROR " .. tostring(e):sub(1, 120))))
+    guestSaveAsk, guestSaveWhy = nil, nil
+end
 -- (12-09) the object a skip prompt hands its skip to (SkipEventUIComponent.SkipListener, a weak pointer) and an object's class name
 function skipListenerOf(comp)
     local w = try(function() return comp.SkipListener end)
@@ -12420,6 +12466,7 @@ local function probeCommands()
     if world then pcall(mzTick) end
     if world then pcall(skipHideGuestTick) end
     pcall(bossWatchTick)
+    pcall(guestSaveTick)
     if world then pcall(mistleRefreshTick) end
     if world then pcall(chestSyncHost) end
     pcall(bossKillRevive)   -- not "world": a dead host may have no character

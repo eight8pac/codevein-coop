@@ -4229,8 +4229,15 @@ static void save_note(const char *what, int slot) {
     rec_bt(bt, sizeof bt);
     logf_("save: the game asks %s(slot %d) (we are %s), backtrace:%s", what, slot, in_session_as_guest() ? "a guest" : "host or alone", bt);
 }
-static void detour_save(void *ctx, int slot) { save_note("Save", slot); if (save_blocked("Save")) return; g_orig_save(ctx, slot); }
-static void detour_save_async(void *ctx, int slot) { save_note("SaveASync", slot); if (save_blocked("SaveASync")) return; g_orig_save_async(ctx, slot); }
+// (12-09, guest_save) on the host every save also goes into the relay: CoopProbe tells the guests ("CoopSave"), whose game then saves too
+static void detour_save(void *ctx, int slot) {
+    save_note("Save", slot); if (save_blocked("Save")) return; g_orig_save(ctx, slot);
+    if (!in_session_as_guest()) relay_append("save");
+}
+static void detour_save_async(void *ctx, int slot) {
+    save_note("SaveASync", slot); if (save_blocked("SaveASync")) return; g_orig_save_async(ctx, slot);
+    if (!in_session_as_guest()) relay_append("save");
+}
 static uint8_t detour_flow_exec(void *ctx, void *cls) {
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
     uintptr_t c = (uintptr_t)cls;
@@ -6894,7 +6901,7 @@ static DWORD WINAPI worker(LPVOID unused) {
     { install("DitherHide", ADDR_DITHER_IMPL, "\x48\x85\xC9\x0F\x84\x61\x01\x00\x00\x48\x89\x74\x24\x10\x57\x48", detour_dither, (void **)&g_orig_dither);
       install("DitherApply", ADDR_DITHER_APPLY, "\xE9\xCB\x32\x96\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_dapply, (void **)&g_orig_dapply);
       install("DitherFrameCheck", ADDR_DITHER_CHECK, "\x40\x57\x48\x83\xEC\x20\x80\xB9\x14\x0A\x00\x00\x00\x48\x89\xCF", detour_dcheck, (void **)&g_orig_dcheck); } }
-    { char sini[8192]; if (read_small_file("CoopNative.ini", sini, sizeof sini) && strstr(sini, "save_identity_guard=1")) {
+    { char sini[8192]; if (read_small_file("CoopNative.ini", sini, sizeof sini) && (strstr(sini, "save_identity_guard=1") || strstr(sini, "guest_save=1"))) {
         install("AppSaveManager:Save", 0x1407C2D10ULL, "\xE9\xBB\x41\x58\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_save, (void **)&g_orig_save);
         install("AppSaveManager:SaveASync", 0x1407C3DA0ULL, "\xE9\x6B\x44\x58\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_save_async, (void **)&g_orig_save_async); } }
     { char tini[8192]; if (read_small_file("CoopNative.ini", tini, sizeof tini) && strstr(tini, "story_mode=host") && strstr(tini, "story_talk_override=1"))
