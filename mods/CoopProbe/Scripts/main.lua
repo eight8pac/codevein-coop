@@ -3648,6 +3648,10 @@ function rsHbTick()
         log("restoration sync: garbage collection after the unload -> " .. (ok and "requested" or ("ERROR " .. tostring(e):sub(1, 100))))
     end
     if now - h.at > 75 then rsHb = nil; return end
+    -- (12-09 23:36 his crash, a stack overflow while Base01_Hideout_GameBP was added: on the trip back the level was "loaded, not yet
+    -- visible" for a moment and was unloaded in the middle of coming back) the unload only runs while the memory runs: from the first
+    -- sign of its end (the host's scene after it, the memory end) nothing is unloaded any more
+    if h.stop then if not h.gcAt then rsHb = nil end; return end
     if now - (h.chk or 0) < 0.3 then return end
     h.chk = now
     -- (12-09 23:24 round: the host skipped 3 s after the go and its return came before the unload 6 s after the go) each level the
@@ -3655,6 +3659,12 @@ function rsHbTick()
     h.done = h.done or {}
     local n, names = 0, {}
     for _, e in ipairs(rsHbLevels()) do
+        -- a level we unloaded is wanted again: the host's return has begun, stop here
+        if h.done[e.p] and (try(function() return e.l.bShouldBeLoaded end) == true or try(function() return e.l:IsLevelLoaded() end) == true) then
+            h.stop = true
+            log("restoration sync: " .. (e.p:match("([^/]+)$") or e.p) .. " is wanted again (the host's return) -> our Home Base is left to the game's streaming from now on")
+            return
+        end
         if h.shown[e.p] and not h.done[e.p] and try(function() return e.l:IsLevelLoaded() end) == true and try(function() return e.l:IsLevelVisible() end) ~= true then
             h.done[e.p] = true
             if pcall(function() e.l.bShouldBeVisible = false; e.l.bShouldBeLoaded = false end) then
@@ -3758,6 +3768,7 @@ end
 -- the memory sets the Home Base mode itself).
 rsEndHold = nil
 function rsEndHoldStart(why)
+    if rsHb and not rsHb.stop then rsHb.stop = true; log("restoration sync: the memory is ending (" .. why .. ") -> our Home Base is left to the game's streaming from now on") end
     if rsEndHold then return end
     if rsModeGuest then rsModeGuest.ending = true end
     local me = try(function() return localPC().Pawn end)
