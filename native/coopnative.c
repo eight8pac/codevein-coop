@@ -123,6 +123,7 @@ static volatile LONG g_arr_on;                     // arrival_sync=1 (both, defa
 static volatile uintptr_t g_bc_actor;              // the blood code scene's actor (ScenarioActor:TakeArticle)
 static volatile ULONGLONG g_bc_fadein_at;          // its closing fade began (ScenarioActor:LocalFadeInEx on it)
 static volatile LONG g_iface_guard;                // iface_guard (both, default on; 11-27): interface lookups on freed objects answer "none"
+static volatile LONG g_guest_talk_prompt;           // (12-09) guest_talk_prompt=1: NPC talk prompts on the guest
 static volatile LONG g_arrival_shown;               // (12-09) the join notice of this session was shown
 static volatile LONG g_quiet_arrival;              // quiet_arrival=1 (both, 11-27): "{guestname} has rushed over" / "You have come to the aid" only at the join
 static volatile LONG g_in_spawn_impl;              // inside the Mistle / menu teleport (RequestPlayerSpawnToCheckPoint impl)
@@ -2230,10 +2231,21 @@ static uint8_t detour_multi_players(void *a) {
     return r;
 }
 
+// (12-09 14:33, owner: "he still cant talk to npcs afterwards") an NPC's talk prompt (0x14705BF60, reached through the function table)
+// first asks this check (0x140828AC0: "more than one player" && !session flag +0x1C1) and cancels the talk when it answers yes; in the
+// 13:36 run it said no and his talks worked, in the 14:22 / 14:29 runs (both with the held Louis point) yes at every press. Which
+// conversations he may have is the story gate's job, so with guest_talk_prompt=1 his NPC prompts get "no" here, as his Mistle does.
+#define TALK_PROMPT_BEGIN 0x14705BF60ULL
+#define TALK_PROMPT_END   0x14705BF92ULL
 static uint8_t detour_prompt_block1(void *a) {
     uint8_t r = g_orig_prompt_block1(a);
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     if (r && from_warp(caller)) return 0;
+    if (r && g_guest_talk_prompt && caller >= TALK_PROMPT_BEGIN && caller < TALK_PROMPT_END) {
+        static volatile LONG tn;
+        if (InterlockedIncrement(&tn) <= 20) logf_("talk prompt: an NPC's talk prompt asked \"more than one player?\" -> \"no\" for us (guest_talk_prompt)");
+        return 0;
+    }
     if (r && g_rest_in_coop) {
         if (from_mistle_prompt(caller)) { InterlockedIncrement(&g_rest_overrides); return 0; }
         note_caller(2, caller);
@@ -3177,6 +3189,8 @@ static void read_settings(void) {
     if (InterlockedExchange(&g_guest_releasers, grel) != grel) logf_("setting guest_releasers = %ld", grel);
     LONG gmis = have_ini && as_guest && strstr(buf, "guest_mistles=1") != NULL;
     if (InterlockedExchange(&g_guest_mistles, gmis) != gmis) logf_("setting guest_mistles = %ld", gmis);
+    LONG gtalk = have_ini && as_guest && strstr(buf, "guest_talk_prompt=1") != NULL;
+    if (InterlockedExchange(&g_guest_talk_prompt, gtalk) != gtalk) logf_("setting guest_talk_prompt = %ld", gtalk);
     LONG rest = have_ini && strstr(buf, "rest_in_coop=1") != NULL;
     if (InterlockedExchange(&g_rest_in_coop, rest) != rest) logf_("setting rest_in_coop = %ld", rest);
     LONG win = read_small_file("CoopNative.flags", buf, sizeof buf) && buf[0] == '1';
