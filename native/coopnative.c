@@ -859,6 +859,7 @@ static void scene_flags_sample(void) {
           last[0], last[1], last[2], last[3], last[4], last[5], last[6]);
 }
 static void pn_game_thread(void);
+static void guest_leave_save(const char *why);
 static volatile LONG g_skipnotify_pending;
 static uintptr_t g_skipnotify_obj;
 static void run_skipnotify(void);
@@ -1374,6 +1375,7 @@ static void detour_end_coop(void *sm) {
         return;
     }
     logf_("EndCooperativeMode from 0x%llX (allowed)", (unsigned long long)caller);
+    guest_leave_save("the session ends (EndCooperativeMode)");
     g_orig_end_coop(sm);
 }
 
@@ -1563,6 +1565,7 @@ static void detour_switch_end_coop(void *sm) {
     }
     rec_window(20, "session end");
     logf_("SwitchToEndCoop from 0x%llX (allowed)", (unsigned long long)caller);
+    guest_leave_save("the session ends (SwitchToEndCoop)");
     g_orig_switch_end_coop(sm);
 }
 
@@ -4230,6 +4233,59 @@ static void save_note(const char *what, int slot) {
     logf_("save: the game asks %s(slot %d) (we are %s), backtrace:%s", what, slot, in_session_as_guest() ? "a guest" : "host or alone", bt);
 }
 // (12-09, guest_save) on the host every save also goes into the relay: CoopProbe tells the guests ("CoopSave"), whose game then saves too
+// (12-09 owner: "him leaving the game should also force a save somehow so that his progress doesnt get lost") guest_save=1: when his
+// game ends the session (SwitchToEndCoop / EndCooperativeMode, game thread, before the original) or its window gets WM_CLOSE (window
+// procedure, game thread), the game's synchronous save runs at once (Save stub 0x1407C2D10 through its hook, so the save guard and the
+// save log apply) with our controller from plugins\CoopNative.savectx (CoopProbe, every second while a guest: "<controller> <safe>
+// <why>"). Only with a fresh file (< 5 s), safe 1 and a living controller; once per 5 s.
+static int g_guest_save_on;
+static ULONGLONG g_leave_save_at;
+static void guest_leave_save(const char *why) {
+    if (!g_guest_save_on) return;
+    ULONGLONG now = GetTickCount64();
+    if (g_leave_save_at && now - g_leave_save_at < 5000) return;
+    char p[MAX_PATH + 32], buf[200] = "";
+    snprintf(p, sizeof p, "%sCoopNative.savectx", g_dir);
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExA(p, GetFileExInfoStandard, &fa)) return;   // never a guest in this run
+    FILETIME ft; GetSystemTimeAsFileTime(&ft);
+    ULONGLONG t = ((ULONGLONG)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+    ULONGLONG n = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    if (n < t || n - t > 5ULL * 10000000ULL) { logf_("guest save: %s, but we are not a guest in a session now -> no save here", why); return; }
+    if (!read_small_file("CoopNative.savectx", buf, sizeof buf)) return;
+    unsigned long long ctx = 0; int safe = 0; char reason[120] = "";
+    if (sscanf(buf, "%llx %d %119[^\r\n]", &ctx, &safe, reason) < 2) return;
+    g_leave_save_at = now;
+    if (!safe) { logf_("guest save: %s, not saved now (%s) -> our last save stands", why, reason); return; }
+    if (!obj_alive((uintptr_t)ctx)) { logf_("guest save: %s, our controller 0x%llX is gone -> our last save stands", why, ctx); return; }
+    logf_("guest save: %s -> our game saves now (Save, synchronous, before it goes on)", why);
+    ((save_fn)0x1407C2D10ULL)((void *)(uintptr_t)ctx, -1);
+    logf_("guest save: done (%llu ms)", (unsigned long long)(GetTickCount64() - now));
+}
+static WNDPROC g_orig_wndproc;
+static HWND g_gs_hwnd;
+static LRESULT CALLBACK gs_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_CLOSE) guest_leave_save("our game window is being closed");
+    return CallWindowProcW(g_orig_wndproc, h, m, w, l);
+}
+static BOOL CALLBACK gs_find_window(HWND h, LPARAM lp) {
+    DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
+    char cls[64] = "";
+    if (pid == GetCurrentProcessId() && IsWindowVisible(h) && GetClassNameA(h, cls, sizeof cls) && strcmp(cls, "UnrealWindow") == 0) { *(HWND *)lp = h; return FALSE; }
+    return TRUE;
+}
+static DWORD WINAPI gs_window_thread(LPVOID unused) {
+    (void)unused;
+    for (int i = 0; i < 600 && !g_gs_hwnd; i++) {
+        HWND h = NULL; EnumWindows(gs_find_window, (LPARAM)&h);
+        if (h) {
+            g_orig_wndproc = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)gs_wndproc);
+            g_gs_hwnd = h;
+            logf_("guest save: our game window 0x%llX watched (closing it saves first while we are a guest)", (unsigned long long)(uintptr_t)h);
+        } else Sleep(1000);
+    }
+    return 0;
+}
 static void detour_save(void *ctx, int slot) {
     save_note("Save", slot); if (save_blocked("Save")) return; g_orig_save(ctx, slot);
     if (!in_session_as_guest()) relay_append("save");
@@ -6764,6 +6820,7 @@ static DWORD WINAPI worker(LPVOID unused) {
         CreateThread(NULL, 0, uk_thread, NULL, 0, NULL);   // (12-01) the unstuck key; idle while unstuck_key is off
         if (strstr(lini, "lobby_probe=1")) CreateThread(NULL, 0, lp_thread, NULL, 0, NULL);   // (12-01) research for a third player
         if (strstr(lini, "memory_zone_host=1")) { g_mz_on = 1; CreateThread(NULL, 0, mz_thread, NULL, 0, NULL); }   // (12-01) the host decides
+        if (strstr(lini, "guest_save=1")) { g_guest_save_on = 1; CreateThread(NULL, 0, gs_window_thread, NULL, 0, NULL); }   // (12-09) the guest's leave save
         if (strstr(lini, "boss_arena_guest=1"))   // (12-09) a beaten boss's arena on a guest's PC: his game runs the host's defeat check
             install("BossAreaBase:BeginPlay", ADDR_ARENA_BEGINPLAY,
                     "\xE9\x0B\xD5\x2A\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_arena_bp, (void **)&g_orig_arena_bp);

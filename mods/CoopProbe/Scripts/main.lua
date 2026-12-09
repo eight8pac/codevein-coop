@@ -8231,7 +8231,7 @@ local function sceneRelay()
             if text == "CoopMemoryStart" then pcall(guestWalkRelease) end
         elseif text == "CoopSave" then
             if iniHas("guest_save=1") then
-                guestSaveAsk = guestSaveAsk or os.clock()
+                if not guestSaveAsk then guestSaveAsk, guestSaveFrom = os.clock(), "the host's save" end
                 log("guest save: the host's game saved -> ours saves too once our world has settled")
             else log("guest save: the host's game saved (guest_save off: ours does not)") end
         elseif text == "CoopSkip" or text:find("^CoopSkip:") then
@@ -10451,11 +10451,13 @@ end
 -- slot -1) once his world has settled: not loading or streaming, not inside a memory, no cutscene on his camera, his character
 -- alive and standing, no save still running; given up after 120 s. Owner's decision (A): he loads where the group last rested.
 -- The save guard (save_identity_guard) still refuses the save if his character's look or name changed after a session.
-guestSaveAsk, guestSaveWhy = nil, nil
-function guestSaveTick()
-    if not guestSaveAsk then return end
-    local now = os.clock()
-    if grRoleNow() ~= 1 then log("guest save: we play alone again -> dropped (our game saves on its own)"); guestSaveAsk, guestSaveWhy = nil, nil; return end
+-- (12-09 owner: "make his mistle save his game too, it only makes sense. him leaving the game should also force a save somehow so
+-- that his progress doesnt get lost") his own press at a Mistle (FieldTriggerBase:ProcessInputButtonEvent on a BP_CheckPoint_*) asks
+-- the same save; for leaving, CoopNative saves at once (synchronous Save) when his game ends the session (SwitchToEndCoop /
+-- EndCooperativeMode) or its window is closed, using plugins\CoopNative.savectx: our controller and whether a save is safe now
+-- (the same conditions), rewritten every second while we are a guest. Not safe (memory, loading, dead ...) = his last save stands.
+guestSaveAsk, guestSaveWhy, guestSaveFrom, gsCtxAt, gsHooked, gsHookTry = nil, nil, nil, -10, false, -100
+function guestSaveBlocker(now)
     local why
     local pc = localPC()
     local pw = valid(pc) and try(function() return pc.Pawn end) or nil
@@ -10473,15 +10475,48 @@ function guestSaveTick()
     local asm = StaticFindObject("/Script/Extensions.Default__AppSaveManager")
     if not why and not valid(asm) then why = "no save manager" end
     if not why and try(function() return asm:SaveASyncIsDone(pc) end) == false then why = "a save is still running" end
+    return why, pc, asm
+end
+function guestSaveCtxTick()
+    if not iniHas("guest_save=1") or grRoleNow() ~= 1 then return end
+    if not gsHooked and os.clock() - gsHookTry > 10 then
+        gsHookTry = os.clock()
+        gsHooked = pcall(function()
+            RegisterHook("/Script/Extensions.FieldTriggerBase:ProcessInputButtonEvent", function(ctx)
+                local t = ctx:get()
+                local cn = valid(t) and clsNameOf(t) or ""
+                if grRole == 1 and cn:find("^BP_CheckPoint") and not guestSaveAsk then
+                    guestSaveAsk, guestSaveFrom = os.clock(), "our own Mistle (" .. name(t) .. ")"
+                    log("guest save: we used the Mistle " .. name(t) .. " -> our game saves once our world has settled")
+                end
+            end)
+        end)
+        if gsHooked then log("guest save: our own Mistle use saves our game too (hook on FieldTriggerBase:ProcessInputButtonEvent)") end
+    end
+    local now = os.clock()
+    if now - gsCtxAt < 1 then return end
+    gsCtxAt = now
+    local why, pc = guestSaveBlocker(now)
+    local a = valid(pc) and try(function() return pc:GetAddress() end) or nil
+    if not a then return end
+    local f = io.open(WIN64 .. "\\plugins\\CoopNative.savectx", "w")
+    if f then f:write(string.format("%X %d %s\n", a, why and 0 or 1, why or "ok")); f:close() end
+end
+function guestSaveTick()
+    pcall(guestSaveCtxTick)
+    if not guestSaveAsk then return end
+    local now = os.clock()
+    if grRoleNow() ~= 1 then log("guest save: we play alone again -> dropped (our game saves on its own)"); guestSaveAsk, guestSaveWhy = nil, nil; return end
+    local why, pc, asm = guestSaveBlocker(now)
     if why then
         if now - guestSaveAsk > 120 then log("guest save: given up after 120 s (" .. why .. ")"); guestSaveAsk, guestSaveWhy = nil, nil
         elseif guestSaveWhy ~= why then guestSaveWhy = why; log("guest save: waiting (" .. why .. ")") end
         return
     end
     local ok, e = pcall(function() asm:SaveASync(pc, -1) end)
-    log(string.format("guest save: our game saves now (AppSaveManager.SaveASync slot -1, as the game's Mistle menu does), %.1f s after the host's save%s",
-        now - guestSaveAsk, ok and "" or (" -> ERROR " .. tostring(e):sub(1, 120))))
-    guestSaveAsk, guestSaveWhy = nil, nil
+    log(string.format("guest save: our game saves now (AppSaveManager.SaveASync slot -1, as the game's Mistle menu does), %.1f s after %s%s",
+        now - guestSaveAsk, guestSaveFrom or "the host's save", ok and "" or (" -> ERROR " .. tostring(e):sub(1, 120))))
+    guestSaveAsk, guestSaveWhy, guestSaveFrom = nil, nil, nil
 end
 -- (12-09) the object a skip prompt hands its skip to (SkipEventUIComponent.SkipListener, a weak pointer) and an object's class name
 function skipListenerOf(comp)
