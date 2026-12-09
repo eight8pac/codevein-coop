@@ -4220,8 +4220,17 @@ static int save_blocked(const char *what) {
     if (InterlockedIncrement(&n) <= 50) logf_("save guard: %s refused (CoopNative.saveblock: our character's identity changed after a co-op session)", what);
     return 1;
 }
-static void detour_save(void *ctx, int slot) { if (save_blocked("Save")) return; g_orig_save(ctx, slot); }
-static void detour_save_async(void *ctx, int slot) { if (save_blocked("SaveASync")) return; g_orig_save_async(ctx, slot); }
+// (12-09, priority 3 "guest saving": his box save had no write in a whole session) every save the game asks for is logged on both
+// PCs with the code that asked (the first 300), to see which saves run on the host and which never run on a guest
+static volatile LONG g_save_logs;
+static void save_note(const char *what, int slot) {
+    if (InterlockedIncrement(&g_save_logs) > 300) return;
+    char bt[300];
+    rec_bt(bt, sizeof bt);
+    logf_("save: the game asks %s(slot %d) (we are %s), backtrace:%s", what, slot, in_session_as_guest() ? "a guest" : "host or alone", bt);
+}
+static void detour_save(void *ctx, int slot) { save_note("Save", slot); if (save_blocked("Save")) return; g_orig_save(ctx, slot); }
+static void detour_save_async(void *ctx, int slot) { save_note("SaveASync", slot); if (save_blocked("SaveASync")) return; g_orig_save_async(ctx, slot); }
 static uint8_t detour_flow_exec(void *ctx, void *cls) {
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
     uintptr_t c = (uintptr_t)cls;
