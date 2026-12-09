@@ -6255,6 +6255,46 @@ static void run_skipnotify(void) {
     ((void (*)(void *))0x140B55B80ULL)((void *)o);
     logf_("skipnotify: %s (%s) told to skip, as the host's skip prompt told its own", on, cn);
 }
+// (12-09 17:57:59 and 17:47:27, the guest crashed both times) when the host came back from its restoration memory, the 11 Home Base
+// levels streamed in again on his PC and the engine stopped at check(WorldSettings) (Level.cpp:442) in ULevel::SortActorList
+// 0x14EEEDE70 (this = the level: +0xA0/+0xA8 Actors, +0x310 WorldSettings), called while a streamed level is added to the world.
+// ws_repair=1 (both): every SortActorList is logged (level, its world, WorldSettings, first actor; 300 lines at most); a level
+// without WorldSettings whose actor list still holds a live WorldSettings actor gets it back (as the level had it when loaded).
+#define ADDR_SORT_ACTOR_LIST 0x14EEEDE70ULL
+typedef void (*sortal_fn)(void *level);
+static sortal_fn g_orig_sortal;
+static void detour_sortal(void *lv) {
+    uintptr_t l = (uintptr_t)lv;
+    static volatile LONG n;
+    if (l && readable(l + 0x310, 8) && readable(l + 0xA0, 0x10) && readable(l + 0x20, 8)) {
+        uintptr_t ws = *(uintptr_t *)(l + 0x310), arr = *(uintptr_t *)(l + 0xA0), outer = *(uintptr_t *)(l + 0x20);
+        int num = *(int *)(l + 0xA8);
+        char wn[128] = "?", a0[96] = "-", a0c[96] = "-";
+        if (ac_is_obj(outer)) mz_name(outer, wn, sizeof wn);
+        uintptr_t first = (num > 0 && arr && readable(arr, 8)) ? *(uintptr_t *)arr : 0;
+        if (first && obj_alive(first)) { mz_name(first, a0, sizeof a0); mz_name(*(uintptr_t *)(first + 0x10), a0c, sizeof a0c); }
+        else if (first) snprintf(a0, sizeof a0, "0x%llX (gone)", (unsigned long long)first);
+        LONG k = InterlockedIncrement(&n);
+        {
+            if (!ws || k <= 300) logf_("level add: SortActorList on %s: %d actors, WorldSettings 0x%llX%s, first actor %s (%s)", wn, num,
+                                       (unsigned long long)ws, ws ? (obj_alive(ws) ? "" : " (GONE)") : " (NONE: the engine stops here)", a0, a0c);
+        }
+        if (!ws && arr && num > 0) {
+            uintptr_t found = 0;
+            char cn[96];
+            for (int i = 0; i < num && i < 200000; i++) {
+                if (!readable(arr + (uintptr_t)i * 8, 8)) break;
+                uintptr_t a = *(uintptr_t *)(arr + (uintptr_t)i * 8);
+                if (!obj_alive(a)) continue;
+                mz_name(*(uintptr_t *)(a + 0x10), cn, sizeof cn);
+                if (strstr(cn, "WorldSettings")) { found = a; logf_("level add: %s: a live %s at actor index %d", wn, cn, i); break; }
+            }
+            if (found) { *(uintptr_t *)(l + 0x310) = found; logf_("level add: %s: WorldSettings set back to it -> the level is added as usual", wn); }
+            else logf_("level add: %s: no live WorldSettings actor in its list -> nothing to set back", wn);
+        }
+    }
+    g_orig_sortal(lv);
+}
 static int mz_host_char(uintptr_t o) {
     if (!ac_is_obj(o) || !readable(o + 0x118, 1) || !readable(o + 0x8F, 1)) return 0;
     char cn[64]; mz_name(*(uintptr_t *)(o + 0x10), cn, sizeof cn);
@@ -7311,6 +7351,9 @@ static DWORD WINAPI worker(LPVOID unused) {
     install("InterfaceLookup", ADDR_IFACE_LOOKUP, "\xE9\x1B\xD5\x45\x0C\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", detour_ifl, (void **)&g_orig_ifl);
     install("GameModePlayerSpawn", ADDR_GM_PLAYER_SPAWN,
             "\xE9\x6B\xFC\x57\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_gm_spawn, (void **)&g_orig_gm_spawn);
+    { char wini[8192]; if (read_small_file("CoopNative.ini", wini, sizeof wini) && strstr(wini, "ws_repair=1"))
+        install("SortActorList", ADDR_SORT_ACTOR_LIST, "\x48\x89\xE0\x55\x41\x55\x48\x8D\x68\xA1\x48\x81\xEC\xB8\x00\x00",
+                (void *)detour_sortal, (void **)&g_orig_sortal); }
     install("AssertFatal", 0x1494F9D20ULL,
             "\x4C\x89\x4C\x24\x20\x53\x55\x56\x41\x56\xB8\x68\x29\x00\x00\xE8", (void *)detour_assert_fatal, (void **)&g_orig_assert_fatal);
     install("AppearFinish", 0x1405B07B0ULL,
