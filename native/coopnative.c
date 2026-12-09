@@ -126,6 +126,7 @@ static volatile LONG g_iface_guard;                // iface_guard (both, default
 static volatile LONG g_guest_talk_prompt;
 static volatile LONG g_guest_mem;                  // (12-09) guest_memory=1 (both): a guest may restore a vestige; the host's game makes the trip
 static volatile ULONGLONG g_guestmem_block_at;     // guest: his own restoration's trip is not made (the next restoration loading screen, 20 s)
+static volatile LONG g_restdlg_name;              // (12-09) name index of 'VestigeRestoreConfirmDialog' (CoopProbe)
 static volatile LONG g_rsync_on;                   // (12-09) restore_sync=1 (both): a restoration memory starts on both PCs together (owner blueprint)
 static volatile LONG g_vest_vote_confirm;           // (12-09) vestige_vote_confirm=1: the restoration's vote at its confirm, not at the menu           // (12-09) guest_talk_prompt=1: NPC talk prompts on the guest
 static volatile LONG g_arrival_shown;               // (12-09) the join notice of this session was shown
@@ -3155,6 +3156,8 @@ static void run_command(char *buf) {
         LONG n = g_vest_menu_names_n, have = 0;
         for (LONG i = 0; i < n && i < VEST_MENU_N; i++) if (g_vest_menu_names[i] == (LONG)a) have = 1;
         if (!have && a > 0 && n < VEST_MENU_N) { g_vest_menu_names[n] = (LONG)a; InterlockedIncrement(&g_vest_menu_names_n); logf_("vestige: companion talk menu class name index %llu registered", a); }
+    } else if (sscanf(buf, "restdlgname %llu", &a) == 1) {
+        if (a > 0 && g_restdlg_name != (LONG)a) { g_restdlg_name = (LONG)a; logf_("vestige: the restoration confirm's dialog name index %llu", a); }
     } else if (sscanf(buf, "restname %llu", &a) == 1) {
         if (a > 0 && g_restore_name != (LONG)a) { g_restore_name = (LONG)a; logf_("vestige_keep: restoration screen class name index %llu", a); }
     } else if (strncmp(buf, "coop ", 5) == 0) {
@@ -5119,6 +5122,22 @@ static void detour_begin_dtp(void *ctx, void *stack, void *result) {
 static exec_fn g_orig_spawn_to_checkpoint;
 #define ADDR_EXEC_DECIDE_SIMPLE 0x140AA9D40ULL   // DialogBase::DecideSimpleOption exec thunk
 static exec_fn g_orig_decide_simple;
+// (12-09 18:13, guest restoration test) his confirm went through untouched: the catch below needed CoopProbe's "restoration list
+// open" signal, which never came on his PC (his own trip ran; he sat on its loading screen). The list opens its confirm with
+// UIHelper:OpenGeneralYesNoDialog(self, 'VestigeRestoreConfirmDialog', ...); CoopProbe sends that name's index ("restdlgname"), and
+// the dialog being answered is the restoration's confirm when it holds that name (FName: index, number 0) - our own vote dialogs
+// are 'GeneralYesNoDialog'.
+static int dlg_is_restore_confirm(uintptr_t d) {
+    LONG want = g_restdlg_name;
+    if (want <= 0 || !d || !readable(d + 0x30, 0x800 - 0x30)) return 0;
+    for (uintptr_t off = 0x30; off + 8 <= 0x800; off += 4)
+        if (*(int *)(d + off) == want && *(int *)(d + off + 4) == 0) {
+            static volatile LONG logged;
+            if (!InterlockedExchange(&logged, 1)) logf_("dialog: the restoration's confirm recognised by its name (at +0x%zX)", (size_t)off);
+            return 1;
+        }
+    return 0;
+}
 static void detour_decide_simple(void *ctx, void *stack, void *result) {
     int opt = -1;
     uintptr_t s = (uintptr_t)stack;
@@ -5138,7 +5157,7 @@ static void detour_decide_simple(void *ctx, void *stack, void *result) {
     // ("Restore this vestige?", Yes = 2) is turned into No (3) for this one call, so the game restores nothing yet and the list stays
     // open (no hold, the dialog closes as with No); CoopNative.memvotereq "confirm" makes CoopProbe ask everyone, and after everyone
     // agreed CoopProbe calls the list's own RestoreItem() (the game's restoration: parts, vestige, flags, memory). A no = nothing.
-    if (g_vest_vote_confirm && opt == 2 && coop_fresh() && restui_fresh() && s && readable(s + 0x20, 16)) {
+    if (g_vest_vote_confirm && opt == 2 && coop_fresh() && (restui_fresh() || dlg_is_restore_confirm((uintptr_t)ctx)) && s && readable(s + 0x20, 16)) {
         uintptr_t code = *(uintptr_t *)(s + 0x20), locals = *(uintptr_t *)(s + 0x28);
         uint8_t *at = NULL;
         if (code && readable(code, 2) && *(uint8_t *)code == 0x24) at = (uint8_t *)code + 1;

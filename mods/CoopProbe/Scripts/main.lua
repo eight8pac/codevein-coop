@@ -812,6 +812,8 @@ local function sendRestoreClass()
         local n, err = 0, nil
         local ri, re = nameIndex("BP_BCRestorationUIComponent_C")
         if ri and vkCmd("restname " .. ri) then n = n + 1 else err = re end
+        local di = nameIndex("VestigeRestoreConfirmDialog")
+        if di then vkCmd("restdlgname " .. di) end
         for _, cn in ipairs(VEST_MENU_NAMES) do
             local i, e = nameIndex(cn)
             if i and vkCmd("vestmenuname " .. i) then n = n + 1 else err = err or e end
@@ -3547,6 +3549,19 @@ end
 -- Yes (CoopNative.memvotepass lets it through), declined / no answer -> the restorer answers No (EN_Dialog_Option No = 3): nothing is
 -- restored. On the host the restoration's own session check then arms the memory start before its teleport (CoopNative).
 ruAt, ruOpen, rvMine, coopFlagAt, coopFlagLast = -1000, false, nil, -1000, nil
+-- (12-09 18:13) the restoration list that is shown (a menu can keep more than one list widget; the first one found may be a hidden one)
+ruNoteAt = nil
+function rvList()
+    local all = FindAllOf("WDT_RestorationList_C") or {}
+    local first
+    for _, x in ipairs(all) do
+        if valid(x) and not name(x):find("Default__", 1, true) then
+            first = first or x
+            if try(function() return x:IsInViewport() end) == true or try(function() return x:IsVisible() end) == true then return x, #all end
+        end
+    end
+    return first, #all
+end
 function restUiTick()
     if not iniHas("memory_vote=1") and not iniHas("vestige_relay=1") then return end
     local now = os.clock()
@@ -3565,11 +3580,13 @@ function restUiTick()
         -- the restoration screen's UI component exists while the screen is up (a destroyed one is left out by the load guard);
         -- its list widget must be shown too (a child widget is never "in the viewport" itself)
         local comp = FindFirstOf("BP_BCRestorationUIComponent_C")
-        local w = valid(comp) and FindFirstOf("WDT_RestorationList_C") or nil
+        local w, nl = nil, 0
+        if valid(comp) then w, nl = rvList() end
         local inVp = valid(w) and try(function() return w:IsInViewport() end) == true
         local vis = valid(w) and try(function() return w:IsVisible() end) == true
         open = valid(comp) and (inVp or vis)
-        info = string.format(" (screen component %s, list %s, in viewport %s, visible %s)", tostring(valid(comp)), tostring(valid(w)), tostring(inVp), tostring(vis))
+        info = string.format(" (screen component %s, list %s of %d, in viewport %s, visible %s)", tostring(valid(comp)), tostring(valid(w)), nl, tostring(inVp), tostring(vis))
+        if valid(comp) and not open and (not ruNoteAt or now - ruNoteAt > 10) then ruNoteAt = now; vmLog("restoration screen component here, no list shown" .. info) end
     end
     if open ~= ruOpen then vmLog("restoration list " .. (open and "open" or "closed") .. info) end
     if open then
@@ -3651,7 +3668,7 @@ end
 gmAfter, gmComp, gmTripWant = nil, nil, nil
 GM_COMP_CLASS = "/Game/UserInterface/HideoutMenu/BloodCodeRestoration/BP_BCRestorationUIComponent.BP_BCRestorationUIComponent_C"
 function gmGuestRestore()
-    local w = FindFirstOf("WDT_RestorationList_C")
+    local w = rvList()
     if not valid(w) then vmLog("guest memory: no restoration list open -> nothing restored"); votePopup("The restoration could not start: no list open"); return end
     local piece = try(function() return w.CurrentBloodCodePiece end)
     local info = piece and try(function() return piece.BloodCodePieceInfo end)
@@ -3725,7 +3742,7 @@ function rvDecide(addr, yes, why)
         if yes then
             if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncHostStart) end
             -- the restoration list is still open with the chosen vestige: the game's own restoration runs now (parts, vestige, flags, memory)
-            local w = FindFirstOf("WDT_RestorationList_C")
+            local w = rvList()
             local ok, e = false, "no restoration list open"
             if valid(w) then ok, e = pcall(function() w:RestoreItem() end) end
             vmLog("vote passed -> the list's own RestoreItem() runs: " .. (ok and "ok" or ("NOT run: " .. tostring(e):sub(1, 120))))
