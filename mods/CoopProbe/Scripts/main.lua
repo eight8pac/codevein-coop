@@ -3616,12 +3616,68 @@ function rsyncHostStart()
     vmCmd(string.format("memgate %X 0", a))
     log("restoration sync: our gate armed, the guests are told to enter their loading screen -> the memory starts when both PCs are ready")
 end
+-- (12-09 22:04 his crash, the same at 17:47 and 17:57) during the host's restoration memory his Home Base levels were only hidden
+-- (the same level objects afterwards: SM's WorldSettings 0x5CD49070 before and after) and lost actors meanwhile (SM 10, SM_Area1
+-- 98 with its WorldSettings - most likely his engine deleting the host's shared Home Base objects when the host's Home Base
+-- went out of its world); when the host came back that damaged copy was shown again and the engine stopped at check(WorldSettings).
+-- A level that is really unloaded is thrown away by the engine and read fresh from disk the next time. So on his PC: the levels
+-- shown when the memory started and only hidden 6 s after its go are unloaded (bShouldBeLoaded / bShouldBeVisible off, the
+-- game's own streaming does it), then one garbage collection; the host's return loads them fresh (CoopNative's "level add" lines
+-- show new WorldSettings addresses).
+rsHb = nil
+function rsHbLevels()
+    local out = {}
+    for _, l in ipairs(FindAllOf("LevelStreamingKismet") or {}) do
+        if valid(l) then
+            local pkg = try(function() return l:GetWorldAssetPackageFName():ToString() end)
+            if type(pkg) == "string" and pkg ~= "" then out[#out + 1] = { l = l, p = pkg } end
+        end
+    end
+    return out
+end
+function rsHbTick()
+    local h = rsHb
+    if not h then return end
+    local now = os.clock()
+    if h.gcAt then
+        if now < h.gcAt then return end
+        rsHb = nil
+        local ksl = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+        local ok, e = false, "no KismetSystemLibrary"
+        if valid(ksl) then ok, e = pcall(function() ksl:CollectGarbage() end) end
+        log("restoration sync: garbage collection after the unload -> " .. (ok and "requested" or ("ERROR " .. tostring(e):sub(1, 100))))
+        return
+    end
+    if now - h.at > 75 then rsHb = nil; log("restoration sync: our Home Base copy not checked (75 s without the memory's go)") return end
+    local mine = arrRead()
+    if mine == 1 or mine == 2 then h.gate = true; return end
+    if not h.gate then return end
+    h.goAt = h.goAt or now
+    if now - h.goAt < 6 then return end
+    local n, names = 0, {}
+    for _, e in ipairs(rsHbLevels()) do
+        if h.shown[e.p] and try(function() return e.l:IsLevelLoaded() end) == true and try(function() return e.l:IsLevelVisible() end) ~= true then
+            if pcall(function() e.l.bShouldBeVisible = false; e.l.bShouldBeLoaded = false end) then
+                n = n + 1
+                if #names < 14 then names[#names + 1] = e.p:match("([^/]+)$") or e.p end
+            end
+        end
+    end
+    log("restoration sync: " .. n .. " level(s) we showed before the memory are only hidden now -> unloaded (fresh from disk at the host's return): " .. table.concat(names, ", "))
+    if n > 0 then h.gcAt = now + 2 else rsHb = nil end
+end
 function rsyncGuestStart()
     local pc = localPC()
     local a = valid(pc) and try(function() return pc:GetAddress() end)
     if not a then log("restoration sync: the host's memory starts, but no controller of ours -> not armed") return end
     rsync = { at = os.clock() }
     rsMemAt = os.clock()
+    local shown, ns = {}, 0
+    for _, e in ipairs(rsHbLevels()) do
+        if try(function() return e.l:IsLevelVisible() end) == true then shown[e.p] = true; ns = ns + 1 end
+    end
+    rsHb = { at = os.clock(), shown = shown }
+    log("restoration sync: " .. ns .. " level(s) shown here as the memory starts (unloaded once the memory runs if they are only hidden then)")
     vmCmd(string.format("memgate %X 1", a))
     log("restoration sync: the host's restoration memory starts -> our loading screen (as the host's) and our gate; ready is reported to the host")
 end
@@ -3658,14 +3714,16 @@ function rsSeqTick(mine)
         end
     end
 end
--- (12-09, owner: "can we also make it so that the guest can request to start a memory? cause currently its greyed out for him";
--- the follow-up scene after it plays only for him: "fine, so long as they had the same prerequisites") guest_memory=1 on both PCs.
+-- (12-09, owner: "can we also make it so that the guest can request to start a memory? cause currently its greyed out for him")
+-- guest_memory=1 on both PCs. (22:0x owner correction: the follow-up cutscene plays for everyone as with the host's restoration;
+-- "same prerequisites" is only about the flags and rewards for another player with the same parts, D.)
 -- After everyone agreed, his list's own RestoreItem() runs (his parts, his vestige, his story flags) but not its trip (CoopNative
 -- "guestmem": a guest's own trip only ever ran on his PC); its memory goes to the host (string type 3), whose game makes the trip
 -- with the restoration screen's own JumpToMemory on a component made for it (as its own restoration does) and the start runs as
--- with the host's restoration (restore_sync). The scene after his memory (his list's GetScenarioAfterMemoryResidue) plays on his
--- PC once the host's memory end brought him back.
-gmAfter, gmComp, gmTripWant = nil, nil, nil
+-- with the host's restoration (restore_sync). The scene after his memory (his list's GetScenarioAfterMemoryResidue) goes along; the
+-- host's game sets it as its own restoration does (MuseumUtilityManager:SetRelatedFlowDiagram) and plays it after the memory, and
+-- his PC gets it as the host's story scene.
+gmComp, gmTripWant = nil, nil
 GM_COMP_CLASS = "/Game/UserInterface/HideoutMenu/BloodCodeRestoration/BP_BCRestorationUIComponent.BP_BCRestorationUIComponent_C"
 function gmGuestRestore()
     local w = rvList()
@@ -3686,20 +3744,27 @@ function gmGuestRestore()
     vmLog("guest memory: our list's own RestoreItem() (parts, vestige, our flags" .. (hasMem and "; its trip held back" or "") .. "): " .. (ok and "ok" or ("NOT run: " .. tostring(e):sub(1, 120))))
     if not ok then votePopup("The restoration could not start: " .. tostring(e):sub(1, 60)); return end
     if not hasMem then return end
-    local n = fsStrSend(3, mem)
-    vmLog("guest memory: " .. mem .. " sent to the host (" .. tostring(n) .. " message(s)) -> the host's game makes the trip, we follow")
-    gmAfter = afterPath and { path = afterPath, cls = afterPath:match("%.([^%.]+)$") or afterPath, at = os.clock() } or nil
+    local n = fsStrSend(3, mem .. "|" .. (afterPath or ""))
+    vmLog("guest memory: " .. mem .. " and its scene after it sent to the host (" .. tostring(n) .. " message(s)) -> the host's game makes the trip and plays that scene, we follow")
 end
-function gmHostTrip(mem)
+function gmHostTrip(str)
+    local mem, afterPath = str:match("^([^|]*)|?(.*)$")
+    mem = mem or str
     if not iniHas("guest_memory=1") then log("guest memory: the guest restored a vestige with memory " .. mem .. ", guest_memory=1 is not set here -> no trip") return end
     local pc = localPC()
     local cls = StaticFindObject(GM_COMP_CLASS)
     if not valid(cls) then pcall(function() LoadAsset(GM_COMP_CLASS:match("^(.-)%.")) end); cls = StaticFindObject(GM_COMP_CLASS) end
     if not (valid(pc) and valid(cls)) then log("guest memory: " .. mem .. " -> no controller or no restoration component class here, no trip"); return end
-    -- no follow-up scene of ours after his memory (a scene left from our own last restoration would play again)
+    -- the scene after his memory is set as the game's restoration sets its own (RestoreItem: only when it is a valid class)
     local mm = StaticFindObject("/Script/Extensions.Default__MuseumUtilityManager")
-    local okr, er = false, "no museum manager"
-    if valid(mm) then okr, er = pcall(function() mm:SetRelatedFlowDiagram(pc, nil) end) end
+    local okr, er = false, "none sent"
+    if afterPath and afterPath ~= "" then
+        local ac = StaticFindObject(afterPath)
+        if not valid(ac) then pcall(function() LoadAsset(afterPath:match("^(.-)%.[^%.]+$") or afterPath) end); ac = StaticFindObject(afterPath) end
+        if not valid(ac) then okr, er = false, "class not found: " .. afterPath
+        elseif not valid(mm) then okr, er = false, "no museum manager"
+        else okr, er = pcall(function() mm:SetRelatedFlowDiagram(pc, ac) end) end
+    end
     local ok, comp = pcall(StaticConstructObject, cls, pc)
     local ca = ok and valid(comp) and try(function() return comp:GetAddress() end) or nil
     if not ca then log("guest memory: " .. mem .. " -> the restoration component could not be made (" .. tostring(comp):sub(1, 120) .. "), no trip"); return end
@@ -3707,29 +3772,14 @@ function gmHostTrip(mem)
     gmComp = { c = comp, a = ca, at = os.clock() }
     if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncHostStart) end
     local okj, ej = pcall(function() comp:JumpToMemory(FName(mem, 1)) end)
-    log(string.format("guest memory: the guest's memory %s -> our trip with the restoration screen's own JumpToMemory on %s: %s (our follow-up scene cleared: %s)",
-        mem, name(comp), okj and "started" or ("ERROR " .. tostring(ej):sub(1, 120)), okr and "ok" or tostring(er):sub(1, 60)))
+    log(string.format("guest memory: the guest's memory %s -> our trip with the restoration screen's own JumpToMemory on %s: %s (the scene after it, %s: %s)",
+        mem, name(comp), okj and "started" or ("ERROR " .. tostring(ej):sub(1, 120)), tostring(afterPath ~= "" and afterPath:match("%.([^%.]+)$") or "-"),
+        okr and "set as ours" or tostring(er):sub(1, 80)))
 end
 function gmTick()
     if gmTripWant then local m = gmTripWant; gmTripWant = nil; pcall(gmHostTrip, m) end
     if gmComp and os.clock() - gmComp.at > 60 then vmCmd(string.format("unrootobj %X", gmComp.a)); gmComp = nil end
-    local g = gmAfter
-    if not g then return end
-    if os.clock() - g.at > 1800 then gmAfter = nil; return end
-    if not g.endAt or os.clock() - g.endAt < 6 then return end
-    -- back with the host: walking, no cutscene has our camera
-    local pc = localPC()
-    local pw = valid(pc) and try(function() return pc.Pawn end) or nil
-    local vt = valid(pc) and try(function() return pc:GetViewTarget() end) or nil
-    local walking = valid(pw) and try(function() return pw.CharacterMovement.MovementMode end) == 1
-    local camOurs = valid(vt) and valid(pw) and try(function() return vt:GetAddress() end) == try(function() return pw:GetAddress() end)
-    if not (walking and camOurs) then
-        if os.clock() - g.endAt > 90 then gmAfter = nil; log("guest memory: the scene after our memory not started (90 s without us standing free)") end
-        return
-    end
-    gmAfter = nil
-    log("guest memory: back from our memory -> the scene after it, " .. g.cls .. ", on our PC")
-    pcall(flowGuestStart, g.path, g.cls, "our own restoration's")
+    pcall(rsHbTick)
 end
 function rvDecide(addr, yes, why)
     if rvConfirm then
@@ -8482,7 +8532,6 @@ local function sceneRelay()
             -- (11-26 20:56) after the memory our character was let go in the air when our screen came back for the final scene (the
             -- host brings us only after it), fell and died: until we stand next to the host (3 minutes at most) the hold stays
             if text == "CoopMemoryEnd" then memEndHoldUntil = os.clock() + 180; memEndRelayAt = os.clock() end
-            if text == "CoopMemoryEnd" and gmAfter then gmAfter.endAt = os.clock() end
             if text == "CoopMemoryEnd" and rsMemAt then rsMemAt = nil; vmCmd("rsmem 0"); log("restoration sync: the host's restoration memory ended -> our museum's end is ours again") end
             memRelayInside = text == "CoopMemoryStart" and os.clock() or nil
             if text == "CoopMemoryStart" then pcall(guestWalkRelease) end
