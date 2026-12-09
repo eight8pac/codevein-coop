@@ -3612,6 +3612,7 @@ function rsyncHostStart()
     local a = valid(pc) and try(function() return pc:GetAddress() end)
     if not a then log("restoration sync: no controller of ours -> not armed") return end
     rsync = { at = os.clock() }
+    rsModeHost = { at = os.clock() }
     fsToGuests("CoopRestoreSync")
     vmCmd(string.format("memgate %X 0", a))
     log("restoration sync: our gate armed, the guests are told to enter their loading screen -> the memory starts when both PCs are ready")
@@ -3665,6 +3666,83 @@ function rsHbTick()
     end
     log("restoration sync: " .. n .. " level(s) we showed before the memory are only hidden now -> unloaded (fresh from disk at the host's return): " .. table.concat(names, ", "))
     if n > 0 then h.gcAt = now + 2 else rsHb = nil end
+end
+-- (12-09 SP study, rec-1209-sp-restore-study: right after the spawn into the memory the game sets the player's own special mode,
+-- CharacterHelper:SetRestrictedActionInBaseInfo: field 3, HUD 0, weapon hidden, no dash / attack / step / field menu, inner mask;
+-- ClearRestrictedActionInBaseInfo at the trip back. His PC runs no memory flow in a restoration memory: he kept the HP bar and his
+-- weapon.) The host sends its own character's values once the game has set them ("CoopMemMode:"); his PC sets the same on his
+-- character (and on each new one) until the host's mode ends ("CoopMemModeEnd"), then clears it as the game does.
+RS_MODE_FIELDS = { "FieldType", "HeadUpDisplayType", "LimitMoveType", "bCanDash", "bCanAttack", "bWeaponVisibility", "bCanStep", "UseItemType",
+    "bCanFieldMenu", "CameraType", "ClothType", "bToxicGuardMaskInnerVisibility", "bToxicGuardMaskOuterVisibility", "bJinkakuVisibility",
+    "CameraLightIntensity", "bNowAvatarCustomizing", "bSpecialGimmickActive" }
+rsModeHost, rsModeGuest = nil, nil
+function rsModeRead(p)
+    local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    if not (valid(p) and valid(hlp)) then return nil end
+    local out = {}
+    if not pcall(function() hlp:GetRestrictedActionInBaseInfo(p, out) end) then return nil end
+    local info = out.OutInfo or out.ReturnValue or out
+    local t = {}
+    for _, f in ipairs(RS_MODE_FIELDS) do
+        local v = try(function() return info[f] end)
+        if v ~= nil then t[f] = v end
+    end
+    return t.FieldType ~= nil and t or nil
+end
+function rsModeTick()
+    local now = os.clock()
+    if grRoleNow() == 3 then
+        local h = rsModeHost
+        if not h then return end
+        if now - h.at > 1800 then rsModeHost = nil; return end
+        local me = try(function() return localPC().Pawn end)
+        local t = valid(me) and name(me):find("BP_Player_C", 1, true) and rsModeRead(me) or nil
+        if not t then return end
+        if not h.sent and t.FieldType == 3 then
+            local parts = {}
+            for _, f in ipairs(RS_MODE_FIELDS) do
+                local v = t[f]
+                if v ~= nil then parts[#parts + 1] = f .. "=" .. (v == true and "t" or v == false and "f" or tostring(v)) end
+            end
+            h.sent = true
+            fsToGuests("CoopMemMode:" .. table.concat(parts, ";"))
+            log("restoration sync: our memory mode (as the game set it) sent to the guests: " .. table.concat(parts, ";"):sub(1, 220))
+        elseif h.sent and t.FieldType ~= 3 then
+            rsModeHost = nil
+            fsToGuests("CoopMemModeEnd")
+            log("restoration sync: our memory mode ended (field " .. tostring(t.FieldType) .. ") -> the guests clear theirs")
+        end
+        return
+    end
+    local g = rsModeGuest
+    if not g or now - g.chk < 1 then return end
+    g.chk = now
+    local me = try(function() return localPC().Pawn end)
+    if not (valid(me) and name(me):find("BP_Player_C", 1, true)) then return end
+    local ma = try(function() return me:GetAddress() end)
+    local cur = rsModeRead(me)
+    if cur and cur.FieldType == 3 then return end
+    local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local ok, e = pcall(function() hlp:SetRestrictedActionInBaseInfo(me, g.info) end)
+    if g.last ~= ma then g.last = ma; log("restoration sync: the host's memory mode set on our " .. name(me) .. " (was field " .. tostring(cur and cur.FieldType) .. "): " .. (ok and "ok" or tostring(e):sub(1, 100))) end
+end
+function rsModeIn(text)
+    if text == "CoopMemModeEnd" then
+        local g = rsModeGuest
+        rsModeGuest = nil
+        if not g then return end
+        local me = try(function() return localPC().Pawn end)
+        local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+        local cur = valid(me) and rsModeRead(me) or nil
+        local ok, e = "not needed", nil
+        if cur and cur.FieldType == 3 and valid(hlp) then ok, e = pcall(function() hlp:ClearRestrictedActionInBaseInfo(me) end) end
+        log("restoration sync: the host's memory mode ended -> ours cleared as the game does (" .. tostring(ok) .. (e and (" " .. tostring(e):sub(1, 80)) or "") .. ")")
+        return
+    end
+    local info = {}
+    for k, v in text:sub(13):gmatch("([%w_]+)=([^;]*)") do info[k] = (v == "t") and true or (v == "f") and false or tonumber(v) or v end
+    rsModeGuest = { info = info, chk = -100, at = os.clock() }
+    log("restoration sync: the host's memory mode came (field " .. tostring(info.FieldType) .. ", HUD " .. tostring(info.HeadUpDisplayType) .. ", weapon " .. tostring(info.bWeaponVisibility) .. ")")
 end
 function rsyncGuestStart()
     local pc = localPC()
@@ -3780,6 +3858,7 @@ function gmTick()
     if gmTripWant then local m = gmTripWant; gmTripWant = nil; pcall(gmHostTrip, m) end
     if gmComp and os.clock() - gmComp.at > 60 then vmCmd(string.format("unrootobj %X", gmComp.a)); gmComp = nil end
     pcall(rsHbTick)
+    pcall(rsModeTick)
 end
 function rvDecide(addr, yes, why)
     if rvConfirm then
@@ -4015,6 +4094,7 @@ end
 -- guest_walk_release=1 the guest lifts it the same way when the host's memory starts (relay CoopMemoryStart).
 function guestWalkRelease()
     if not iniHas("guest_walk_release=1") then return end
+    if rsMemAt and os.clock() - rsMemAt < 60 then log("walk release (guest): a restoration memory -> limits kept, the host's memory mode comes instead") return end
     local mine = try(function() return localPC().Pawn end)
     local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     if not valid(mine) or not valid(hlp) then log("walk release (guest): no character / helper"); return end
@@ -7960,6 +8040,7 @@ pcall(function()
             rsSeqWant = { names = t, at = os.clock() }
             log("restoration sync: the host's memory played " .. table.concat(t, ", ") .. " at its start -> checked here once our memory runs")
         end
+        if text == "CoopMemModeEnd" or (text and text:find("^CoopMemMode:")) then pcall(rsModeIn, text) end
         if text == "CoopRestoreSync" then
             if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncGuestStart)
             else log("restoration sync: the host's memory starts, but restore_sync=1 / arrival_sync=1 is not set here -> no gate") end
