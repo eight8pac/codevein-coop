@@ -4293,6 +4293,20 @@ static dtupd_fn g_orig_dt_update;
 // on both PCs (his memory wait does not depend on the host).
 typedef char (*arr_q_fn)(void *actor);
 typedef uintptr_t (*arr_host_fn)(uintptr_t actor);
+// (12-09 22:49 round, the scene after a restoration memory, PlaySpecialPoly "Louis_M1") the guest's wait also needs the host's
+// character in its playing state (0x140901280, stub of 0x14705C280); that came 3.5 s after the host's scene started (after its turn
+// and fade), so his copy ran ~4.6 s behind, one sync step behind the whole scene (WaitForOnlineMultiplaySynced), and at the end it
+// waited for the host's next step after the host's copy was gone. When the host's go reaches a guest for such a scene (CoopProbe
+// sends it only for the scene after a restoration memory), his wait is asked once more with that one check answering yes, on this
+// thread only: both scenes start together.
+#define ADDR_HOST_PLAYING 0x140901280ULL
+typedef char (*hostplay_fn)(void *ch);
+static hostplay_fn g_orig_hostplay;
+static volatile DWORD g_force_hostplay_tid;
+static char detour_hostplay(void *ch) {
+    if (g_force_hostplay_tid && g_force_hostplay_tid == GetCurrentThreadId()) return 1;
+    return g_orig_hostplay(ch);
+}
 static int arr_guest_ready(uintptr_t actor) {
     uintptr_t m = g_scen_mgr;
     if (!m || !readable(m + 0x20C, 2)) return 0;
@@ -4742,16 +4756,22 @@ static void arr_wait_update(int kind, void *self, void *resp, dtupd_fn orig) {
         if ((uintptr_t)self != g_arr_cur || now - g_arr_last_upd > 3000) {
             if ((uintptr_t)self != g_arr_cur && g_arr_cur && now - g_arr_last_upd < 500) { orig(self, resp); return; }
             g_arr_cur = (uintptr_t)self; g_arr_start_at = now; g_arr_state = 1; g_arr_kind = 1; g_arr_go_due = 0;
+            arr_go_clear();   // (12-09) a go left from an earlier scene must not start this one
             logf_("arrival gate: our cutscene wait 0x%llX starts (the host's start decides ours)", (unsigned long long)(uintptr_t)self);
             arr_publish();
         }
         g_arr_last_upd = now;
         if (g_orig_setready) arr_ready_restore((uintptr_t)self, now, 0);
         uint8_t rm0 = *(volatile uint8_t *)(r + 0x70);
+        int forced = 0;
+        if (g_orig_hostplay && g_arr_state == 2 && g_arr_go_due && now >= g_arr_go_due) { g_force_hostplay_tid = GetCurrentThreadId(); forced = 1; }
         orig(self, resp);
+        if (forced) g_force_hostplay_tid = 0;
         if (!rm0 && *(volatile uint8_t *)(r + 0x70)) {
             ready_seen_forget();
-            logf_("arrival gate: our cutscene plays (%.1f s after its wait started)", (now - g_arr_start_at) / 1000.0);
+            g_arr_go_due = 0;
+            logf_("arrival gate: our cutscene plays (%.1f s after its wait started%s)", (now - g_arr_start_at) / 1000.0,
+                  forced ? ", at the host's go: together with the host's" : "");
             g_arr_cur = 0; g_arr_state = 0;
             arr_publish();
             return;
@@ -7409,6 +7429,9 @@ static DWORD WINAPI worker(LPVOID unused) {
     { char wini[8192]; if (read_small_file("CoopNative.ini", wini, sizeof wini) && strstr(wini, "ws_repair=1"))
         install("SortActorList", ADDR_SORT_ACTOR_LIST, "\x48\x89\xE0\x55\x41\x55\x48\x8D\x68\xA1\x48\x81\xEC\xB8\x00\x00",
                 (void *)detour_sortal, (void **)&g_orig_sortal); }
+    { char hini[8192]; if (read_small_file("CoopNative.ini", hini, sizeof hini) && strstr(hini, "restore_sync=1"))
+        install("HostPlayingCheck", ADDR_HOST_PLAYING, "\xE9\xFB\xAF\x75\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC",
+                (void *)detour_hostplay, (void **)&g_orig_hostplay); }
     install("AssertFatal", 0x1494F9D20ULL,
             "\x4C\x89\x4C\x24\x20\x53\x55\x56\x41\x56\xB8\x68\x29\x00\x00\xE8", (void *)detour_assert_fatal, (void **)&g_orig_assert_fatal);
     install("AppearFinish", 0x1405B07B0ULL,

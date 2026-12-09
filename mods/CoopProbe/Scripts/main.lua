@@ -3709,6 +3709,7 @@ function rsModeTick()
             log("restoration sync: our memory mode (as the game set it) sent to the guests: " .. table.concat(parts, ";"):sub(1, 220))
         elseif h.sent and t.FieldType ~= 3 then
             rsModeHost = nil
+            rsFollowAt = now
             fsToGuests("CoopMemModeEnd")
             log("restoration sync: our memory mode ended (field " .. tostring(t.FieldType) .. ") -> the guests clear theirs")
         end
@@ -3720,11 +3721,30 @@ function rsModeTick()
     local me = try(function() return localPC().Pawn end)
     if not (valid(me) and name(me):find("BP_Player_C", 1, true)) then return end
     local ma = try(function() return me:GetAddress() end)
-    local cur = rsModeRead(me)
-    if cur and cur.FieldType == 3 then return end
     local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
-    local ok, e = pcall(function() hlp:SetRestrictedActionInBaseInfo(me, g.info) end)
-    if g.last ~= ma then g.last = ma; log("restoration sync: the host's memory mode set on our " .. name(me) .. " (was field " .. tostring(cur and cur.FieldType) .. "): " .. (ok and "ok" or tostring(e):sub(1, 100))) end
+    if not valid(hlp) then return end
+    -- (12-09 22:49 round: with the host's field type 3 his character had no animations and both weapons stayed visible) the memory
+    -- field type itself is not copied: the Home Base mode (field 1, his animations work with it) with the host's HUD, menu and item
+    -- values, then the game's own visibility calls (hbApplyLook: weapon, veil, mask) - on the other players' characters too
+    if g.last ~= ma then
+        local info = hbBaseInfo()
+        for _, f in ipairs({ "HeadUpDisplayType", "bCanFieldMenu", "UseItemType", "bCanDash", "bCanAttack", "bCanStep", "bWeaponVisibility" }) do
+            if g.info[f] ~= nil then info[f] = g.info[f] end
+        end
+        local ok, e = pcall(function() hlp:SetRestrictedActionInBaseInfo(me, info) end)
+        g.last = ma
+        log("restoration sync: memory look on our " .. name(me) .. " (Home Base mode with the host's HUD " .. tostring(info.HeadUpDisplayType) .. "): " .. (ok and "ok" or tostring(e):sub(1, 100)))
+        pcall(hbApplyLook, hlp, me)
+    end
+    g.others = g.others or {}
+    for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
+        local pa = valid(p) and try(function() return p:GetAddress() end)
+        if pa and pa ~= ma and not g.others[pa] then
+            g.others[pa] = true
+            local okw = pcall(function() hlp:OnAnimNotifyStateChangeVisibilityOfWeapon(p, false, 0.0) end)
+            log("restoration sync: the weapon of " .. name(p) .. " hidden here as in the memory (" .. tostring(okw) .. ")")
+        end
+    end
 end
 -- (12-09 owner: "when i skipped in the memory, he saw nothingness for a bit and then died") the host's memory ends and its level goes
 -- away under his old character before the host's move brings him back (old BP_Player_C_4 dead 22:18:49.27, new one 0.24 s
@@ -3757,6 +3777,41 @@ function rsEndHoldTick()
     end
     if valid(cm) and try(function() return cm.MovementMode end) ~= 5 then pcall(function() cm:StopMovementImmediately(); cm:SetMovementMode(5, 0) end) end
 end
+-- (12-09 22:50:59) the host's copy of the scene after the memory ended while his was still waiting for its last sync step with the
+-- host (deadlock: Louis silent, the camera held). The host says when its copy has ended ("CoopFlowEnd:"); if his copy still runs
+-- 3 s later, it gets the game's own skip (his prompt when its listener is that scene, else that scene told directly)
+rsFlowHost, rsFlowEnd, rsFollowAt = nil, nil, nil
+function rsFlowTick()
+    local now = os.clock()
+    local h = rsFlowHost
+    if h then
+        if flowRunning(h.cls, true) then h.seen = true
+        elseif h.seen or now - h.at > 20 then
+            rsFlowHost = nil
+            fsToGuests("CoopFlowEnd:" .. h.cls)
+            log("restoration sync: our scene after the memory (" .. h.cls .. ") has ended -> the guests are told")
+        end
+        if h and now - h.at > 600 then rsFlowHost = nil end
+    end
+    local g = rsFlowEnd
+    if not g or now - g.at < 3 then return end
+    rsFlowEnd = nil
+    if not flowRunning(g.cls, true) then log("restoration sync: the host's scene ended, ours (" .. g.cls .. ") has ended too") return end
+    local id = g.cls:match("^BP_ScenarioFlowDiagram_(.-)_C$")
+    local sceneCls = id and ("BP_Scenario_" .. id .. "_C") or nil
+    local comp = FindFirstOf("SkipEventUIComponent")
+    local lis = valid(comp) and skipListenerOf(comp) or nil
+    local how, ok = "nothing to skip", false
+    if valid(lis) and sceneCls and clsNameOf(lis) == sceneCls then
+        ok = pcall(function() comp:RequestSkipEvent() end); how = "our prompt (" .. name(lis) .. ")"
+    elseif sceneCls then
+        local target
+        for _, a in ipairs(FindAllOf(sceneCls) or {}) do if valid(a) and try(function() return a.Role end) ~= 1 then target = a; break end end
+        local ta = valid(target) and try(function() return target:GetAddress() end) or nil
+        if ta then vmCmd(string.format("skipnotify %X", ta)); ok = true; how = "our " .. name(target) .. " told to skip" end
+    end
+    log("restoration sync: the host's " .. g.cls .. " ended 3 s ago, ours still runs -> the game's skip on ours: " .. how .. " " .. tostring(ok))
+end
 function rsModeIn(text)
     if text == "CoopMemModeEnd" then
         local g = rsModeGuest
@@ -3764,9 +3819,9 @@ function rsModeIn(text)
         if not g then return end
         local me = try(function() return localPC().Pawn end)
         local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
-        local cur = valid(me) and rsModeRead(me) or nil
-        local ok, e = "not needed", nil
-        if cur and cur.FieldType == 3 and valid(hlp) then ok, e = pcall(function() hlp:ClearRestrictedActionInBaseInfo(me) end) end
+        local ma = valid(me) and try(function() return me:GetAddress() end)
+        local ok, e = "not needed (a new character)", nil
+        if ma and ma == g.last and valid(hlp) then ok, e = pcall(function() hlp:ClearRestrictedActionInBaseInfo(me) end) end
         log("restoration sync: the host's memory mode ended -> ours cleared as the game does (" .. tostring(ok) .. (e and (" " .. tostring(e):sub(1, 80)) or "") .. ")")
         return
     end
@@ -3891,6 +3946,7 @@ function gmTick()
     pcall(rsHbTick)
     pcall(rsModeTick)
     pcall(rsEndHoldTick)
+    pcall(rsFlowTick)
 end
 function rvDecide(addr, yes, why)
     if rvConfirm then
@@ -6710,6 +6766,7 @@ function flowShareTick()
         if host and e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") then
             pcall(fsToGuests, "CoopFlow:" .. e.path)
             if #(fsGuests() or {}) > 0 then flowHoldSet(true) end
+            if rsFollowAt and now - rsFollowAt < 90 then rsFlowHost = { cls = e.cls, at = now } end
             log("story scene: our game started " .. e.cls .. " -> shared with the guests" .. (flowHoldAt and " (our preparation waits for their copy)" or ""))
         elseif not host then
             log("story scene: our game started " .. e.cls .. " itself (" .. (e.ok and "ok" or "refused") .. ")")
@@ -6930,6 +6987,9 @@ function arrGateTick()
     elseif mine == 2 then
         why = (gs == 1 and "his PC is not ready yet (loading or his move)") or arrRestoreBusy()
         goOwn = not why
+        -- (12-09) the scene after a restoration memory: his copy waits for our character's playing state (3.5 s after our start), so
+        -- he gets the go too and both start together (CoopNative lets his wait pass at that go)
+        if goOwn and gs == 2 and rsFollowAt and now - rsFollowAt < 90 then goHis = true end
     elseif mine == 0 and gs == 2 and gk == 2 then
         if now - (g.readyAt or now) > 5 then goHis = true else why = "our memory wait has not started yet (5 s)" end
     else
@@ -8079,6 +8139,7 @@ pcall(function()
             log("restoration sync: the host's memory played " .. table.concat(t, ", ") .. " at its start -> checked here once our memory runs")
         end
         if text == "CoopMemModeEnd" or (text and text:find("^CoopMemMode:")) then pcall(rsModeIn, text) end
+        if text and text:find("^CoopFlowEnd:") then rsFlowEnd = { cls = text:sub(13), at = os.clock() }; log("restoration sync: the host's " .. text:sub(13) .. " has ended") end
         if text == "CoopRestoreSync" then
             if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncGuestStart)
             else log("restoration sync: the host's memory starts, but restore_sync=1 / arrival_sync=1 is not set here -> no gate") end
