@@ -10485,7 +10485,7 @@ function guestSaveCtxTick()
             RegisterHook("/Script/Extensions.FieldTriggerBase:ProcessInputButtonEvent", function(ctx)
                 local t = ctx:get()
                 local cn = valid(t) and clsNameOf(t) or ""
-                if grRole == 1 and cn:find("^BP_CheckPoint") and not guestSaveAsk then
+                if grRole == 1 and cn:find("^BP_CheckPoint") and not guestSaveAsk and os.clock() - (guestSaveDoneAt or -100) > 5 then
                     guestSaveAsk, guestSaveFrom = os.clock(), "our own Mistle (" .. name(t) .. ")"
                     log("guest save: we used the Mistle " .. name(t) .. " -> our game saves once our world has settled")
                 end
@@ -10516,7 +10516,88 @@ function guestSaveTick()
     local ok, e = pcall(function() asm:SaveASync(pc, -1) end)
     log(string.format("guest save: our game saves now (AppSaveManager.SaveASync slot -1, as the game's Mistle menu does), %.1f s after %s%s",
         now - guestSaveAsk, guestSaveFrom or "the host's save", ok and "" or (" -> ERROR " .. tostring(e):sub(1, 120))))
-    guestSaveAsk, guestSaveWhy, guestSaveFrom = nil, nil, nil
+    guestSaveAsk, guestSaveWhy, guestSaveFrom, guestSaveDoneAt = nil, nil, nil, now
+end
+-- Boss wall watch (12-09, owner: "let's go ahead with the boss fog wall"; log only, boss_wall_watch=1, both PCs). What the game does
+-- (study 12-09): the arena starts its fight only for the host's own character (BossAreaBase:OnActorBeginOverlap 0x146A0E770: authority,
+-- not active yet, OtherActor = the host's pawn, the AreaActivate volume); the fog's BossWallBase:OnActorHit (0x1406B2BE0) pushes a
+-- player who walks into it through to the arena only while the host's pawn is inside the arena's AreaActivate volume (plus one more
+-- check, 0x1404234C0, not read yet); MulticastStartBossBattle(Phase2) on a guest's PC moves him to GuestActorLocationOffset only if
+-- he is inside AreaActivate. Logged here: every OnActorHit (wall, who, role, where, and where he is 0.5 s later) and, while our
+-- character is within 25 m of a boss wall, the wall's state (block collision + profile, mist), its arena (active, phase) and for
+-- every player whether he is inside the arena's AreaActivate volume and how far from the wall - on each change.
+bwwHooked, bwwHookTry, bwwHits, bwwState, bwwAt, bwwCheck = false, -100, {}, {}, 0, nil
+function bwwDist(a, b) local dx, dy, dz = a.X - b.X, a.Y - b.Y, a.Z - b.Z; return math.sqrt(dx * dx + dy * dy + dz * dz) / 100 end
+function bwwFmt(l) return l and string.format("%.0f,%.0f,%.0f", l.X, l.Y, l.Z) or "?" end
+function bossWallWatchTick()
+    if not iniHas("boss_wall_watch=1") then return end
+    local now = os.clock()
+    if not bwwHooked and now - bwwHookTry > 10 then
+        bwwHookTry = now
+        bwwHooked = pcall(function()
+            RegisterHook("/Script/Extensions.BossWallBase:OnActorHit", function(ctx, selfA, other)
+                local w = ctx:get()
+                local o = other and try(function() return other:get() end) or nil
+                local key = (valid(w) and name(w) or "?") .. "|" .. (valid(o) and name(o) or "?")
+                local t = os.clock()
+                if (bwwHits[key] or -10) + 1 < t then
+                    bwwHits[key] = t
+                    local l = valid(o) and try(function() return o:K2_GetActorLocation() end) or nil
+                    log(string.format("boss wall: %s hit by %s (role %s) at %s", valid(w) and name(w) or "?", valid(o) and name(o) or "?",
+                        tostring(valid(o) and try(function() return o.Role end)), bwwFmt(l)))
+                    if valid(o) and l then bwwCheck = { o = o, at = t, l = l, n = name(o) } end
+                end
+            end)
+        end)
+        if bwwHooked then log("boss wall watch: on (hook on BossWallBase:OnActorHit)") end
+    end
+    if bwwCheck and now - bwwCheck.at > 0.5 then
+        local l = valid(bwwCheck.o) and try(function() return bwwCheck.o:K2_GetActorLocation() end) or nil
+        log(string.format("boss wall: 0.5 s after the hit %s is at %s (%.1f m from the hit)", bwwCheck.n, bwwFmt(l), l and bwwDist(l, bwwCheck.l) or -1))
+        bwwCheck = nil
+    end
+    if now - bwwAt < 0.25 then return end
+    bwwAt = now
+    local pc = localPC()
+    local me = valid(pc) and try(function() return pc.Pawn end) or nil
+    local ml = valid(me) and try(function() return me:K2_GetActorLocation() end) or nil
+    if not ml then return end
+    local players = {}
+    for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
+        local pl = valid(p) and try(function() return p:K2_GetActorLocation() end) or nil
+        if pl then players[#players + 1] = { p = p, l = pl, n = name(p), r = try(function() return p.Role end) } end
+    end
+    local areas = FindAllOf("BossAreaBase") or {}
+    for _, w in ipairs(FindAllOf("BossWallBase") or {}) do
+        local wl = valid(w) and try(function() return w:K2_GetActorLocation() end) or nil
+        if wl and bwwDist(ml, wl) < 25 then
+            local block = try(function() return w.BlockWall end)
+            local mist = try(function() return w.MistWall end)
+            local bc = valid(block) and try(function() return block.BrushComponent end) or nil
+            local prof = valid(bc) and try(function() return bc:GetCollisionProfileName():ToString() end) or "?"
+            local st = string.format("block collision %s profile %s, mist hidden %s enable %s", tostring(valid(block) and try(function() return block:GetActorEnableCollision() end)),
+                tostring(prof), tostring(valid(mist) and try(function() return mist.bHidden end)), tostring(valid(mist) and try(function() return mist.bProcessEnable end)))
+            local area, ad
+            for _, a in ipairs(areas) do
+                local al = valid(a) and try(function() return a:K2_GetActorLocation() end) or nil
+                if al and (not ad or bwwDist(al, wl) < ad) then area, ad = a, bwwDist(al, wl) end
+            end
+            if valid(area) then
+                local act = try(function() return area.AreaActivate end)
+                st = st .. string.format(" | arena %s active %s phase %s", name(area), tostring(try(function() return area.bIsActiveBossArea end)), tostring(try(function() return area.CurrentPhase end)))
+                for _, e in ipairs(players) do
+                    local inside = valid(act) and try(function() return act:IsOverlappingActor(e.p) end)
+                    st = st .. string.format(" | %s(role %s) inside %s, %.0f m from the wall", e.n, tostring(e.r), tostring(inside), bwwDist(e.l, wl))
+                end
+            end
+            local k = valid(w) and name(w) or "?"
+            local onlyDist = st:gsub("%d+ m from the wall", "")
+            if not bwwState[k] or bwwState[k].key ~= onlyDist or now - bwwState[k].at > 5 then
+                if not bwwState[k] or bwwState[k].key ~= onlyDist then log("boss wall: " .. k .. " | " .. st) end
+                bwwState[k] = { key = onlyDist, at = (bwwState[k] and bwwState[k].key == onlyDist) and bwwState[k].at or now }
+            end
+        end
+    end
 end
 -- (12-09) the object a skip prompt hands its skip to (SkipEventUIComponent.SkipListener, a weak pointer) and an object's class name
 function skipListenerOf(comp)
@@ -12502,6 +12583,7 @@ local function probeCommands()
     if world then pcall(skipHideGuestTick) end
     pcall(bossWatchTick)
     pcall(guestSaveTick)
+    pcall(bossWallWatchTick)
     if world then pcall(mistleRefreshTick) end
     if world then pcall(chestSyncHost) end
     pcall(bossKillRevive)   -- not "world": a dead host may have no character

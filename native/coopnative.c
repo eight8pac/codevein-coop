@@ -859,7 +859,7 @@ static void scene_flags_sample(void) {
           last[0], last[1], last[2], last[3], last[4], last[5], last[6]);
 }
 static void pn_game_thread(void);
-static void guest_leave_save(const char *why);
+static int guest_leave_save(const char *why);
 static volatile LONG g_skipnotify_pending;
 static uintptr_t g_skipnotify_obj;
 static void run_skipnotify(void);
@@ -4240,32 +4240,81 @@ static void save_note(const char *what, int slot) {
 // <why>"). Only with a fresh file (< 5 s), safe 1 and a living controller; once per 5 s.
 static int g_guest_save_on;
 static ULONGLONG g_leave_save_at;
-static void guest_leave_save(const char *why) {
-    if (!g_guest_save_on) return;
+// (12-09 13:55 test: the synchronous Save at SwitchToEndCoop logged "done (0 ms)" and wrote nothing; the background save the
+// game's menus use (SaveASync, stub 0x1407C3DA0) wrote within 0.5 s every time) -> the leave save is SaveASync too; a window close
+// is held until the save file has been written (or 4 s), then the close goes on.
+static int guest_leave_save(const char *why) {
+    if (!g_guest_save_on) return 0;
     ULONGLONG now = GetTickCount64();
-    if (g_leave_save_at && now - g_leave_save_at < 5000) return;
+    if (g_leave_save_at && now - g_leave_save_at < 5000) return 0;
     char p[MAX_PATH + 32], buf[200] = "";
     snprintf(p, sizeof p, "%sCoopNative.savectx", g_dir);
     WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (!GetFileAttributesExA(p, GetFileExInfoStandard, &fa)) return;   // never a guest in this run
+    if (!GetFileAttributesExA(p, GetFileExInfoStandard, &fa)) return 0;   // never a guest in this run
     FILETIME ft; GetSystemTimeAsFileTime(&ft);
     ULONGLONG t = ((ULONGLONG)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
     ULONGLONG n = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
-    if (n < t || n - t > 5ULL * 10000000ULL) { logf_("guest save: %s, but we are not a guest in a session now -> no save here", why); return; }
-    if (!read_small_file("CoopNative.savectx", buf, sizeof buf)) return;
+    if (n < t || n - t > 5ULL * 10000000ULL) { logf_("guest save: %s, but we are not a guest in a session now -> no save here", why); return 0; }
+    if (!read_small_file("CoopNative.savectx", buf, sizeof buf)) return 0;
     unsigned long long ctx = 0; int safe = 0; char reason[120] = "";
-    if (sscanf(buf, "%llx %d %119[^\r\n]", &ctx, &safe, reason) < 2) return;
+    if (sscanf(buf, "%llx %d %119[^\r\n]", &ctx, &safe, reason) < 2) return 0;
     g_leave_save_at = now;
-    if (!safe) { logf_("guest save: %s, not saved now (%s) -> our last save stands", why, reason); return; }
-    if (!obj_alive((uintptr_t)ctx)) { logf_("guest save: %s, our controller 0x%llX is gone -> our last save stands", why, ctx); return; }
-    logf_("guest save: %s -> our game saves now (Save, synchronous, before it goes on)", why);
-    ((save_fn)0x1407C2D10ULL)((void *)(uintptr_t)ctx, -1);
-    logf_("guest save: done (%llu ms)", (unsigned long long)(GetTickCount64() - now));
+    if (!safe) { logf_("guest save: %s, not saved now (%s) -> our last save stands", why, reason); return 0; }
+    if (!obj_alive((uintptr_t)ctx)) { logf_("guest save: %s, our controller 0x%llX is gone -> our last save stands", why, ctx); return 0; }
+    logf_("guest save: %s -> our game saves now (SaveASync, as the game's menus do)", why);
+    ((save_fn)0x1407C3DA0ULL)((void *)(uintptr_t)ctx, -1);
+    return 1;
 }
+// newest write time of any save file (the game's own folder; inside the guest's sandbox the box copy, as the game sees it)
+static ULONGLONG gs_newest_save(void) {
+    char base[MAX_PATH], pat[MAX_PATH + 32];
+    if (SHGetFolderPathA(NULL, 0x001C, NULL, 0, base) != S_OK) return 0;   // the per-user local folder, as the backup code below uses
+    ULONGLONG best = 0;
+    snprintf(pat, sizeof pat, "%s\\CodeVein\\Saved\\SaveGames\\*", base);
+    WIN32_FIND_DATAA d;
+    HANDLE h = FindFirstFileA(pat, &d);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || d.cFileName[0] == '.') continue;
+        char sub[MAX_PATH + 64];
+        snprintf(sub, sizeof sub, "%s\\CodeVein\\Saved\\SaveGames\\%s\\*.sav", base, d.cFileName);
+        WIN32_FIND_DATAA e;
+        HANDLE g = FindFirstFileA(sub, &e);
+        if (g == INVALID_HANDLE_VALUE) continue;
+        do {
+            ULONGLONG t = ((ULONGLONG)e.ftLastWriteTime.dwHighDateTime << 32) | e.ftLastWriteTime.dwLowDateTime;
+            if (t > best) best = t;
+        } while (FindNextFileA(g, &e));
+        FindClose(g);
+    } while (FindNextFileA(h, &d));
+    FindClose(h);
+    return best;
+}
+static volatile LONG g_close_pass;
+static ULONGLONG g_close_before;
 static WNDPROC g_orig_wndproc;
 static HWND g_gs_hwnd;
+static DWORD WINAPI gs_close_later(LPVOID unused) {
+    (void)unused;
+    ULONGLONG t0 = GetTickCount64(), done = 0;
+    while (GetTickCount64() - t0 < 4000) {
+        Sleep(100);
+        if (gs_newest_save() > g_close_before) { Sleep(300); done = GetTickCount64() - t0; break; }
+    }
+    logf_("guest save: %s -> the window closes now", done ? "our save is written" : "no save file change within 4 s");
+    InterlockedExchange(&g_close_pass, 1);
+    PostMessageW(g_gs_hwnd, WM_CLOSE, 0, 0);
+    return 0;
+}
 static LRESULT CALLBACK gs_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    if (m == WM_CLOSE) guest_leave_save("our game window is being closed");
+    if (m == WM_CLOSE && !g_close_pass) {
+        ULONGLONG before = gs_newest_save();
+        if (guest_leave_save("our game window is being closed")) {
+            g_close_before = before;
+            CreateThread(NULL, 0, gs_close_later, NULL, 0, NULL);
+            return 0;   // the close comes again once the save is on disk
+        }
+    }
     return CallWindowProcW(g_orig_wndproc, h, m, w, l);
 }
 static BOOL CALLBACK gs_find_window(HWND h, LPARAM lp) {
