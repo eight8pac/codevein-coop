@@ -3641,9 +3641,87 @@ function rsSeqTick(mine)
         end
     end
 end
+-- (12-09, owner: "can we also make it so that the guest can request to start a memory? cause currently its greyed out for him";
+-- the follow-up scene after it plays only for him: "fine, so long as they had the same prerequisites") guest_memory=1 on both PCs.
+-- After everyone agreed, his list's own RestoreItem() runs (his parts, his vestige, his story flags) but not its trip (CoopNative
+-- "guestmem": a guest's own trip only ever ran on his PC); its memory goes to the host (string type 3), whose game makes the trip
+-- with the restoration screen's own JumpToMemory on a component made for it (as its own restoration does) and the start runs as
+-- with the host's restoration (restore_sync). The scene after his memory (his list's GetScenarioAfterMemoryResidue) plays on his
+-- PC once the host's memory end brought him back.
+gmAfter, gmComp, gmTripWant = nil, nil, nil
+GM_COMP_CLASS = "/Game/UserInterface/HideoutMenu/BloodCodeRestoration/BP_BCRestorationUIComponent.BP_BCRestorationUIComponent_C"
+function gmGuestRestore()
+    local w = FindFirstOf("WDT_RestorationList_C")
+    if not valid(w) then vmLog("guest memory: no restoration list open -> nothing restored"); votePopup("The restoration could not start: no list open"); return end
+    local piece = try(function() return w.CurrentBloodCodePiece end)
+    local info = piece and try(function() return piece.BloodCodePieceInfo end)
+    local vest = info and try(function() return info.Vestige end)
+    local comp = try(function() return w.CallerComponent end)
+    local mem = (valid(comp) and vest) and try(function() return comp:GetMemoryResidueName(vest):ToString() end) or nil
+    local after = (valid(comp) and vest) and try(function() return comp:GetScenarioAfterMemoryResidue(vest) end) or nil
+    local afterPath = valid(after) and try(function() return after:GetFullName() end) or nil
+    if afterPath then afterPath = afterPath:match("^%S+%s+(.+)$") or afterPath end
+    vmLog("guest memory: our vestige " .. tostring(vest and valid(vest) and name(vest) or vest) .. " -> its memory " .. tostring(mem) ..
+          ", the scene after it " .. tostring(afterPath))
+    local hasMem = mem and mem ~= "" and mem ~= "None"
+    if hasMem then vmCmd("guestmem 1") end
+    local ok, e = pcall(function() w:RestoreItem() end)
+    vmLog("guest memory: our list's own RestoreItem() (parts, vestige, our flags" .. (hasMem and "; its trip held back" or "") .. "): " .. (ok and "ok" or ("NOT run: " .. tostring(e):sub(1, 120))))
+    if not ok then votePopup("The restoration could not start: " .. tostring(e):sub(1, 60)); return end
+    if not hasMem then return end
+    local n = fsStrSend(3, mem)
+    vmLog("guest memory: " .. mem .. " sent to the host (" .. tostring(n) .. " message(s)) -> the host's game makes the trip, we follow")
+    gmAfter = afterPath and { path = afterPath, cls = afterPath:match("%.([^%.]+)$") or afterPath, at = os.clock() } or nil
+end
+function gmHostTrip(mem)
+    if not iniHas("guest_memory=1") then log("guest memory: the guest restored a vestige with memory " .. mem .. ", guest_memory=1 is not set here -> no trip") return end
+    local pc = localPC()
+    local cls = StaticFindObject(GM_COMP_CLASS)
+    if not valid(cls) then pcall(function() LoadAsset(GM_COMP_CLASS:match("^(.-)%.")) end); cls = StaticFindObject(GM_COMP_CLASS) end
+    if not (valid(pc) and valid(cls)) then log("guest memory: " .. mem .. " -> no controller or no restoration component class here, no trip"); return end
+    -- no follow-up scene of ours after his memory (a scene left from our own last restoration would play again)
+    local mm = StaticFindObject("/Script/Extensions.Default__MuseumUtilityManager")
+    local okr, er = false, "no museum manager"
+    if valid(mm) then okr, er = pcall(function() mm:SetRelatedFlowDiagram(pc, nil) end) end
+    local ok, comp = pcall(StaticConstructObject, cls, pc)
+    local ca = ok and valid(comp) and try(function() return comp:GetAddress() end) or nil
+    if not ca then log("guest memory: " .. mem .. " -> the restoration component could not be made (" .. tostring(comp):sub(1, 120) .. "), no trip"); return end
+    vmCmd(string.format("rootobj %X", ca))
+    gmComp = { c = comp, a = ca, at = os.clock() }
+    if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncHostStart) end
+    local okj, ej = pcall(function() comp:JumpToMemory(FName(mem, 1)) end)
+    log(string.format("guest memory: the guest's memory %s -> our trip with the restoration screen's own JumpToMemory on %s: %s (our follow-up scene cleared: %s)",
+        mem, name(comp), okj and "started" or ("ERROR " .. tostring(ej):sub(1, 120)), okr and "ok" or tostring(er):sub(1, 60)))
+end
+function gmTick()
+    if gmTripWant then local m = gmTripWant; gmTripWant = nil; pcall(gmHostTrip, m) end
+    if gmComp and os.clock() - gmComp.at > 60 then vmCmd(string.format("unrootobj %X", gmComp.a)); gmComp = nil end
+    local g = gmAfter
+    if not g then return end
+    if os.clock() - g.at > 1800 then gmAfter = nil; return end
+    if not g.endAt or os.clock() - g.endAt < 6 then return end
+    -- back with the host: walking, no cutscene has our camera
+    local pc = localPC()
+    local pw = valid(pc) and try(function() return pc.Pawn end) or nil
+    local vt = valid(pc) and try(function() return pc:GetViewTarget() end) or nil
+    local walking = valid(pw) and try(function() return pw.CharacterMovement.MovementMode end) == 1
+    local camOurs = valid(vt) and valid(pw) and try(function() return vt:GetAddress() end) == try(function() return pw:GetAddress() end)
+    if not (walking and camOurs) then
+        if os.clock() - g.endAt > 90 then gmAfter = nil; log("guest memory: the scene after our memory not started (90 s without us standing free)") end
+        return
+    end
+    gmAfter = nil
+    log("guest memory: back from our memory -> the scene after it, " .. g.cls .. ", on our PC")
+    pcall(flowGuestStart, g.path, g.cls, "our own restoration's")
+end
 function rvDecide(addr, yes, why)
     if rvConfirm then
         rvConfirm = false
+        if yes and grRoleNow() ~= 3 and iniHas("guest_memory=1") then
+            local okg, eg = pcall(gmGuestRestore)
+            if not okg then vmLog("guest memory: ERROR " .. tostring(eg):sub(1, 160)) end
+            return
+        end
         if yes then
             if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncHostStart) end
             -- the restoration list is still open with the chosen vestige: the game's own restoration runs now (parts, vestige, flags, memory)
@@ -3671,11 +3749,11 @@ function rvDecide(addr, yes, why)
         votePopup("Restoring a vestige is not possible now" .. (why and (": " .. why) or ""))
     end
 end
-function rvStart(addr, fromGuest)
+function rvStart(addr, fromGuest, confirm)
     local guests = voteGuests()
     voteState = { rvote = true, fromGuest = fromGuest, dlg = addr, at = os.clock(), yes = 0, need = #guests }
     local who = fromGuest and votePlayerName(guests[1]) or votePlayerName(localPC())
-    local text = (who or "Your partner") .. (rvConfirm and " wants to start a memory." or " wants to restore a vestige and watch its memory together.")
+    local text = (who or "Your partner") .. ((rvConfirm or confirm) and " wants to start a memory." or " wants to restore a vestige and watch its memory together.")
     -- (the restorer's own menu shows the game's "unavailable in multiplayer" notice once while the others are asked)
     log("memory vote: " .. (fromGuest and "the guest wants" or "we want") .. " to restore a vestige; " .. #guests .. " answer(s) needed")
     if #guests == 0 then votePass(); return end
@@ -3701,7 +3779,7 @@ function rvTick()
     else
         rvMine = { at = os.clock() }
         voteMineAt = os.clock()
-        vmLog("Restore vestiges chosen -> the host asks everyone first (" .. tostring(fsToHost(23, 1)) .. ")")
+        vmLog("Restore vestiges chosen -> the host asks everyone first (" .. tostring(fsToHost(23, rvConfirm and 2 or 1)) .. ")")
         votePopup("Waiting for the others to agree to watch the memory")
     end
 end
@@ -6414,6 +6492,7 @@ function fsStrReceived(typ, str)
         local last = str:match("([^/]+)$") or str
         path = FS_STR_SCEN .. str .. "." .. last .. "_C"
     end
+    if typ == 3 then gmTripWant = str; log("guest memory: the guest restored a vestige, its memory " .. str .. " -> our trip next"); return end
     if typ == 1 or typ == 2 then
         if not iniHas("story_scene_share_guest=1") then log("story scene: the guest sent " .. path .. " (story_scene_share_guest off here)"); return end
         flowHostQueue[#flowHostQueue + 1] = { path = path, at = os.clock() }
@@ -7205,6 +7284,7 @@ local function groupTeleport()
     pcall(chainFollowTick)
     pcall(guestRestoreTick)
     pcall(arrGateTick)
+    pcall(gmTick)
     pcall(hbPhaseTick)
     pcall(memIntroTick)
     pcall(introHostTick)
@@ -8385,6 +8465,7 @@ local function sceneRelay()
             -- (11-26 20:56) after the memory our character was let go in the air when our screen came back for the final scene (the
             -- host brings us only after it), fell and died: until we stand next to the host (3 minutes at most) the hold stays
             if text == "CoopMemoryEnd" then memEndHoldUntil = os.clock() + 180; memEndRelayAt = os.clock() end
+            if text == "CoopMemoryEnd" and gmAfter then gmAfter.endAt = os.clock() end
             if text == "CoopMemoryEnd" and rsMemAt then rsMemAt = nil; vmCmd("rsmem 0"); log("restoration sync: the host's restoration memory ended -> our museum's end is ours again") end
             memRelayInside = text == "CoopMemoryStart" and os.clock() or nil
             if text == "CoopMemoryStart" then pcall(guestWalkRelease) end
@@ -9541,7 +9622,7 @@ function fsHostIn()
                 log("level-up: the guest's Mistle menu is " .. (data == 1 and "open (his character goes first on our protect list for the level-up relay)" or "closed"))
             elseif kind == 23 then
                 if voteState then voteSendAll("CoopVoteEnd:0,another vote is running")
-                else pcall(rvStart, nil, true) end
+                else pcall(rvStart, nil, true, data == 2) end
             elseif kind == 21 or kind == 22 then
                 pcall(vestigeRelayHostIn, kind, data)
             elseif kind == 28 then

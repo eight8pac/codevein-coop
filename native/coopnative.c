@@ -124,6 +124,8 @@ static volatile uintptr_t g_bc_actor;              // the blood code scene's act
 static volatile ULONGLONG g_bc_fadein_at;          // its closing fade began (ScenarioActor:LocalFadeInEx on it)
 static volatile LONG g_iface_guard;                // iface_guard (both, default on; 11-27): interface lookups on freed objects answer "none"
 static volatile LONG g_guest_talk_prompt;
+static volatile LONG g_guest_mem;                  // (12-09) guest_memory=1 (both): a guest may restore a vestige; the host's game makes the trip
+static volatile ULONGLONG g_guestmem_block_at;     // guest: his own restoration's trip is not made (the next restoration loading screen, 20 s)
 static volatile LONG g_rsync_on;                   // (12-09) restore_sync=1 (both): a restoration memory starts on both PCs together (owner blueprint)
 static volatile LONG g_vest_vote_confirm;           // (12-09) vestige_vote_confirm=1: the restoration's vote at its confirm, not at the menu           // (12-09) guest_talk_prompt=1: NPC talk prompts on the guest
 static volatile LONG g_arrival_shown;               // (12-09) the join notice of this session was shown
@@ -869,6 +871,7 @@ static volatile LONG g_skipnotify_pending;
 static uintptr_t g_skipnotify_obj;
 static void run_skipnotify(void);
 static int obj_alive(uintptr_t o);
+static int obj_root(uintptr_t o, int on);
 static void mz_name(uintptr_t p, char *out, size_t n);
 static void pn_read(void);
 static void pn_in_append(int data);
@@ -1915,7 +1918,7 @@ static void detour_exec_multiplay(void *ctx, void *stack, void *result) {
         int hit = 0;
         for (LONG i = 0; cls && i < n && !hit; i++) if (g_vest_menu_cls[i] == cls) hit = 1;
         for (LONG i = 0; cls && i < nn && !hit; i++) if (class_name_is(cls, g_vest_menu_names[i])) hit = 1;
-        if (hit && coop_fresh() && !g_coop_host && !g_guest_vestige) {
+        if (hit && coop_fresh() && !g_coop_host && !g_guest_vestige && !g_guest_mem) {
             // Prototype (2026-11-25): a guest's own restoration memory runs only on his PC (stuck on its loading screen), so in a
             // session his "Restore vestiges" keeps the game's own answer (its "unavailable in multiplayer" notice) unless guest_vestige=1
             static ULONGLONG lastlog;
@@ -2268,7 +2271,7 @@ static uint8_t detour_multiplay(void *ctx) {
     // the host gets "not multiplayer" here, so the option is offered and the memory vote starts on choosing it. Louis's follower offer
     // (his own talk scene, the 11-25 reason) and every other menu keep the game's answer; a guest only with guest_vestige=1.
     if (r && g_vestige_keep && caller >= 0x14713D000ULL && caller < 0x147145000ULL && ctx && readable((uintptr_t)ctx + 0x10, 8) &&
-        (g_coop_host || g_guest_vestige)) {
+        (g_coop_host || g_guest_vestige || g_guest_mem)) {
         uintptr_t mcls = *(uintptr_t *)((uintptr_t)ctx + 0x10);
         LONG nn = g_vest_menu_names_n; if (nn > VEST_MENU_N) nn = VEST_MENU_N;
         int menu = 0;
@@ -3059,6 +3062,12 @@ static void run_command(char *buf) {
         pn_read();
     } else if (strncmp(buf, "taken ", 6) == 0) {
         seats_taken(buf + 6);
+    } else if (strncmp(buf, "guestmem 1", 10) == 0) {
+        if (g_guest_mem && !g_coop_host) { g_guestmem_block_at = GetTickCount64(); logf_("guest memory: our restoration runs next; its own trip is held back (20 s)"); }
+    } else if (sscanf(buf, "rootobj %llx", &a) == 1) {
+        logf_("guest memory: component 0x%llX %s", a, obj_root((uintptr_t)a, 1) ? "kept (root) for the trip" : "not found");
+    } else if (sscanf(buf, "unrootobj %llx", &a) == 1) {
+        logf_("guest memory: component 0x%llX %s", a, obj_root((uintptr_t)a, 0) ? "released (root cleared)" : "already gone");
     } else if (strncmp(buf, "rsmem 0", 7) == 0) {
         if (g_rsmem_at) logf_("restoration memory: over for us (the host's memory ended) -> our museum's end runs normally again");
         g_rsmem_at = 0;
@@ -3317,6 +3326,8 @@ static void read_settings(void) {
     if (InterlockedExchange(&g_guest_releasers, grel) != grel) logf_("setting guest_releasers = %ld", grel);
     LONG gmis = have_ini && as_guest && strstr(buf, "guest_mistles=1") != NULL;
     if (InterlockedExchange(&g_guest_mistles, gmis) != gmis) logf_("setting guest_mistles = %ld", gmis);
+    LONG gme = have_ini && strstr(buf, "guest_memory=1") != NULL;
+    if (InterlockedExchange(&g_guest_mem, gme) != gme) logf_("setting guest_memory = %ld", gme);
     LONG rsy = have_ini && strstr(buf, "restore_sync=1") != NULL;
     if (InterlockedExchange(&g_rsync_on, rsy) != rsy) logf_("setting restore_sync = %ld", rsy);
     LONG vvc = have_ini && strstr(buf, "vestige_vote_confirm=1") != NULL;
@@ -6004,6 +6015,30 @@ static void note_cover(int i, void *ctx, void *usage) {
     if (strcmp(g_fade_name[i], "RequestSolidFade") == 0 && ((uintptr_t)usage & 0xFF) == 104)
         g_cover_ctx[InterlockedIncrement(&g_cover_n) & 3] = (uintptr_t)ctx;
 }
+// (12-09, guest_memory=1) a guest's restoration: his list's RestoreItem runs on his PC (parts, vestige, his story flags), then its
+// JumpToMemory: RequestLoadingFade(self, self, 0) and, at that fade's end (OnNotifyEndLoadingFade), the trip (SetPlaceToGoBack,
+// LoadStreamLevel, RequestPlayerSpawn) - a guest's own trip ran only on his PC (11-25: stuck on its loading screen). CoopProbe sends
+// "guestmem 1" right before RestoreItem; that component's loading screen is then not made, so its trip never starts; the host's
+// game makes the trip with his memory and his screen follows the host's (restore_sync).
+static int guestmem_block(void *ctx) {
+    ULONGLONG at = g_guestmem_block_at;
+    if (!at || GetTickCount64() - at > 20000 || g_coop_host || !ctx || !readable((uintptr_t)ctx + 0x10, 8)) return 0;
+    uintptr_t cls = *(uintptr_t *)((uintptr_t)ctx + 0x10);
+    if (!((g_restore_class && cls == g_restore_class) || class_name_is(cls, g_restore_name))) return 0;
+    g_guestmem_block_at = 0;
+    logf_("guest memory: our restoration's own trip into its memory is not made (its loading screen held back); the host's game makes it");
+    return 1;
+}
+// (12-09) a component CoopProbe made for the host's trip (StaticConstructObject has no owner keeping it): RootSet (1 << 30 of the
+// object's FUObjectItem flags, as UObject::AddToRoot) while its latent trip runs, cleared afterwards
+static int obj_root(uintptr_t o, int on) {
+    if (!obj_alive(o)) return 0;
+    int idx = *(int *)(o + 0xC);
+    uintptr_t it = *(volatile uintptr_t *)0x14429EC50ULL + (uintptr_t)idx * 0x18;
+    if (!readable(it + 8, 4)) return 0;
+    if (on) InterlockedOr((volatile LONG *)(it + 8), 0x40000000); else InterlockedAnd((volatile LONG *)(it + 8), ~0x40000000);
+    return 1;
+}
 static int fade_hold_take(void *ctx, void *caller, uintptr_t usage, uintptr_t flag) {
     if (!g_fade_hold) return 0;
     uint8_t u = (uint8_t)usage;   // 11-07 09:13: the teleport from Home Base lifts with usage 101, not 48
@@ -6018,6 +6053,7 @@ static int fade_hold_take(void *ctx, void *caller, uintptr_t usage, uintptr_t fl
 #define FADE_DETOUR(i) static uint64_t fade_det_##i(void *a, void *b, void *c, void *d, void *e, void *f, void *g, void *h) { \
     uintptr_t ret = (uintptr_t)__builtin_return_address(0); \
     if (i == 1 && fade_hold_take(a, b, (uintptr_t)c, (uintptr_t)d)) return 0; \
+    if (i == 0 && g_guestmem_block_at && guestmem_block(a)) return 0; \
     if (i == 1) mem_lift_note(); \
     note_cover(i, a, c); \
     uint64_t r = g_fade_orig[i](a, b, c, d, e, f, g, h); \
