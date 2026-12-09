@@ -967,16 +967,38 @@ static void arr_tick(void) {
 // are made: both screens lift and the memory starts together. 30 s held at most, 60 s overall, then everything lifts anyway.
 #define MEMGATE_CAP_MS 60000
 #define MEMGATE_READY_CAP_MS 30000
-static volatile ULONGLONG g_memgate_at;
+// (12-09 17:44 test: the memory started only after the 60 s cap) IsPlayerPlayable says yes only once the screen's fade is gone (after
+// the gate's end: 0, then 1 when the 0.5 s unfade was over, on both PCs), so it cannot be the ready point while the unfades are held.
+// READY now = the memory's level script runs here (it asked IsPlayerPlayable at least once: BeginPlay done, ticking) and our
+// character has appeared (its AppearPC unfade, 101, is held) - only the lift is left. At the go the held unfades are made on both
+// PCs at once; the memory's own check then passes on both after the same 0.5 s and its intro starts together.
+// The sequences played on this PC during the gate are listed in plugins\CoopNative.memseq (the host sends its list to the guests:
+// on his PC Memory_e02430_005, played by the level script's BeginPlay, did not play at 17:44).
+// g_rsmem_at (guest): a restoration memory runs; its museum's own end (FinishMuseum: his own trip back) is not run (crashed 17:47:27).
+static volatile ULONGLONG g_memgate_at, g_rsmem_at;
 static volatile uintptr_t g_memgate_pc, g_memgate_req_pc;
-static volatile LONG g_memgate_own_fade, g_memgate_arm_pending, g_memgate_req_fade, g_memgate_end_pending;
-static const char *g_memgate_why = "";
+static volatile LONG g_memgate_own_fade, g_memgate_arm_pending, g_memgate_req_fade, g_memgate_asked, g_memgate_yes;
+#define MEMSEQ_N 16
+static char g_memseq[MEMSEQ_N][96];
+static int g_memseq_n;
+static void memseq_note(const char *nm) {   // game thread
+    for (int i = 0; i < g_memseq_n; i++) if (strcmp(g_memseq[i], nm) == 0) return;
+    if (g_memseq_n >= MEMSEQ_N) return;
+    snprintf(g_memseq[g_memseq_n++], sizeof g_memseq[0], "%s", nm);
+    char p[MAX_PATH + 32]; snprintf(p, sizeof p, "%sCoopNative.memseq", g_dir);
+    FILE *f = fopen(p, "w");
+    if (f) { for (int i = 0; i < g_memseq_n; i++) fprintf(f, "%s\n", g_memseq[i]); fclose(f); }
+    logf_("restoration memory: our memory played %s (during the gate)", nm);
+}
 static void memgate_arm(void) {
     ULONGLONG now = GetTickCount64();
     uintptr_t pc = g_memgate_req_pc;
     g_memgate_pc = pc; g_memgate_own_fade = g_memgate_req_fade;
     g_fade_held_n = 0; g_fade_hold_at = now; InterlockedExchange(&g_fade_hold, 1);
-    g_memgate_at = now;
+    g_memgate_at = now; g_memgate_asked = 0; g_memgate_yes = 0;
+    g_memseq_n = 0;
+    { char p[MAX_PATH + 32]; snprintf(p, sizeof p, "%sCoopNative.memseq", g_dir); DeleteFileA(p); }
+    if (!g_coop_host) g_rsmem_at = now;
     if (g_memgate_own_fade && obj_alive(pc)) ((uitpfade_fn)ADDR_UI_REQUEST_LOADING_FADE)((void *)pc, (void *)pc, 0, 0);
     g_arr_cur = 1; g_arr_start_at = now; g_arr_ready_at = 0; g_arr_kind = 2; g_arr_go_due = 0; g_arr_last_upd = now; g_arr_state = 1;
     arr_go_clear();
@@ -1005,10 +1027,24 @@ static void memgate_end(const char *why) {
 }
 static void memgate_tick(void) {
     ULONGLONG now = GetTickCount64();
-    if (g_memgate_end_pending) { if (InterlockedExchange(&g_memgate_end_pending, 0)) memgate_end(g_memgate_why); return; }
-    if (g_arr_cur == 1 && g_arr_state) g_arr_last_upd = now;   // loading: no museum call yet, the gate stays
+    if (g_arr_cur != 1 || !g_arr_state) { memgate_end("another scene took the arrival gate"); return; }
+    g_arr_last_upd = now;   // loading: no museum call yet, the gate stays
+    if (g_arr_state == 1 && g_memgate_asked) {
+        int appeared = 0;
+        for (LONG i = 0; i < g_fade_held_n && i < 8; i++) if (g_fade_held[i] == 101) appeared = 1;
+        if (appeared || g_memgate_yes) {
+            g_arr_state = 2; g_arr_ready_at = now;
+            logf_("restoration memory: READY TO PLAY %.1f s after the gate (the memory runs here and %s) -> held for the go (%d s at most)",
+                  (now - g_arr_start_at) / 1000.0, appeared ? "our character has appeared: only its screen lift is left" : "it says we may start",
+                  MEMGATE_READY_CAP_MS / 1000);
+            arr_publish();
+        }
+    }
+    if (g_arr_state == 2) {
+        if (g_arr_go_due && now >= g_arr_go_due) { memgate_end("the go"); return; }
+        if (now - g_arr_ready_at > MEMGATE_READY_CAP_MS) { memgate_end("30 s without a go"); return; }
+    }
     if (now - g_memgate_at > MEMGATE_CAP_MS) memgate_end("60 s without the memory start");
-    else if (g_arr_cur != 1) memgate_end("another scene took the arrival gate");
 }
 static void game_thread_work(void) {
     scene_flags_sample();
@@ -3023,6 +3059,9 @@ static void run_command(char *buf) {
         pn_read();
     } else if (strncmp(buf, "taken ", 6) == 0) {
         seats_taken(buf + 6);
+    } else if (strncmp(buf, "rsmem 0", 7) == 0) {
+        if (g_rsmem_at) logf_("restoration memory: over for us (the host's memory ended) -> our museum's end runs normally again");
+        g_rsmem_at = 0;
     } else if (strncmp(buf, "memgate ", 8) == 0) {
         unsigned long long pc = 0; int fade = 0;
         if (!g_rsync_on || !g_arr_on) logf_("restoration memory: gate asked, but restore_sync=1 and arrival_sync=1 are both needed -> not armed");
@@ -3112,7 +3151,7 @@ static void run_command(char *buf) {
     } else if (strncmp(buf, "coop ", 5) == 0) {
         LONG on = buf[5] == '1', host = strstr(buf, "host") != NULL;
         if (on != g_coop_on || host != g_coop_host) logf_("co-op flag: %s", on ? (host ? "we host, guests here" : "we are a guest") : "alone");
-        if (!on) { g_coop_since = 0; InterlockedExchange(&g_arrival_shown, 0); } else if (!g_coop_on || !g_coop_since) g_coop_since = GetTickCount64();
+        if (!on) { g_coop_since = 0; InterlockedExchange(&g_arrival_shown, 0); g_rsmem_at = 0; } else if (!g_coop_on || !g_coop_since) g_coop_since = GetTickCount64();
         g_coop_on = on; g_coop_host = host; g_coop_at = GetTickCount64();
     } else if (strncmp(buf, "restui ", 7) == 0) {
         LONG on = buf[7] == '1', host = strstr(buf, "host") != NULL;
@@ -5729,6 +5768,7 @@ static void late_note(int i, void *c, void *st) {
         }
         if (caller && ac_is_obj(caller)) { ac_name(caller, on, sizeof on); ac_name(*(uintptr_t *)(caller + 0x10), ccl, sizeof ccl); }
         if (InterlockedIncrement(&seqn) <= 600) logf_("SEQ %s on %s (in %s) from %s (%s)", g_late_name[i], cn, own, on, ccl);
+        if (g_memgate_at && i == LATE_SEQ_FIRST && own[0] != '-') memseq_note(own);
         return;
     }
     uintptr_t p0 = 0;
@@ -5789,7 +5829,18 @@ static void late_note(int i, void *c, void *st) {
         }
     }
 }
-#define LATE_DETOUR(i) static void late_det_##i(void *c, void *st, void *r) { late_note(i, c, st); g_late_orig[i](c, st, r); }
+// (12-09 17:47:27, the guest crashed) a guest's restoration memory: its museum's own end (MuseumUtilityActor:FinishMuseum, from the
+// host's relayed skip or from its last zone's End event) is his own trip back to where the restoration was (loading screen,
+// RequestPlayerSpawn, the Home Base levels loaded on his PC) -> engine check "WorldSettings". The host's memory end brings him back
+// (its guest restore move). Not run on a guest while g_rsmem_at; the thunk's P_FINISH (Code += Code != 0) is done here.
+static int late_block(int i, void *st) {
+    if (strcmp(g_late_name[i], "MuseumUtilityActor:FinishMuseum") != 0) return 0;
+    if (!g_rsync_on || g_coop_host || !g_coop_on || GetTickCount64() - g_rsmem_at > 1800000) return 0;
+    if (st && readable((uintptr_t)st + 0x20, 8)) { uintptr_t *code = (uintptr_t *)((uintptr_t)st + 0x20); if (*code) *code += 1; }
+    logf_("restoration memory: our museum's own end NOT run (a guest's restoration memory ends with the host's: its move brings us back)");
+    return 1;
+}
+#define LATE_DETOUR(i) static void late_det_##i(void *c, void *st, void *r) { late_note(i, c, st); if (g_rsmem_at && late_block(i, st)) return; g_late_orig[i](c, st, r); }
 // MuseumUtilityActor::IsPlayerPlayable (thunk 0x140B09BD0): GetPlayerController(ctx, 0) -> its +0x388 -> a component interface
 // check. Both museums (host and guest) sat ready but never started a scene; log each answer change and once every 10 s.
 #define ADDR_EXEC_PLAYER_PLAYABLE 0x140B09BD0ULL
@@ -5799,28 +5850,14 @@ static volatile ULONGLONG g_last_playable_log;
 static volatile LONG g_playable_held_log;
 static void detour_playable(void *c, void *st, void *r) {
     g_orig_playable(c, st, r);
-    // (12-09) restoration memory gate (see memgate_arm): the first yes = ready, "not yet" until the go
+    // (12-09) restoration memory gate (see memgate_arm): the memory asking = its script runs here; "not yet" while the gate lasts
     if (g_memgate_at && g_arr_cur == 1 && g_arr_kind == 2 && g_arr_state && r) {
-        static volatile LONG notyet;
-        ULONGLONG now = GetTickCount64();
-        if (!*(uint8_t *)r) {
-            if (InterlockedIncrement(&notyet) == 1) logf_("restoration memory: the memory asks whether we may play: not yet (our character is not there yet)");
-            return;
+        uint8_t yes = *(uint8_t *)r;
+        if (!g_memgate_asked) {
+            g_memgate_asked = 1;
+            logf_("restoration memory: the memory runs here (its first 'may we start?': %s)", yes ? "yes, held at not yet" : "not yet");
         }
-        notyet = 0;
-        if (g_arr_state == 1) {
-            g_arr_state = 2; g_arr_ready_at = now;
-            logf_("restoration memory: our memory may start (%.1f s after the gate) -> READY TO PLAY, held for the go (%d s at most)",
-                  (now - g_arr_start_at) / 1000.0, MEMGATE_READY_CAP_MS / 1000);
-            arr_publish();
-        }
-        int go = g_arr_go_due && now >= g_arr_go_due;
-        if (!go && now - g_arr_ready_at < MEMGATE_READY_CAP_MS) { *(uint8_t *)r = 0; return; }
-        logf_("restoration memory: PLAY after %.1f s held (%s)", (now - g_arr_ready_at) / 1000.0, go ? "the go" : "30 s without a go");
-        g_memgate_why = go ? "the go" : "30 s without a go";
-        g_arr_cur = 0; g_arr_state = 0; g_arr_go_due = 0;   // the intro starts this tick; the screens lift with the next game-thread work
-        arr_publish();
-        InterlockedExchange(&g_memgate_end_pending, 1);
+        if (yes) { g_memgate_yes = 1; *(uint8_t *)r = 0; }
         return;
     }
     // (12-01, owner: "the start of the memory is still a bit off sync") the memory level script plays its intro sequence (Memory_e06800_001,

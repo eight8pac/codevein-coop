@@ -3604,8 +3604,42 @@ function rsyncGuestStart()
     local a = valid(pc) and try(function() return pc:GetAddress() end)
     if not a then log("restoration sync: the host's memory starts, but no controller of ours -> not armed") return end
     rsync = { at = os.clock() }
+    rsMemAt = os.clock()
     vmCmd(string.format("memgate %X 1", a))
     log("restoration sync: the host's restoration memory starts -> our loading screen (as the host's) and our gate; ready is reported to the host")
+end
+-- (12-09 17:44 test: on his PC the level script's BeginPlay scene Memory_e02430_005 did not play; he saw the memory's segments that
+-- only appear when someone comes close) the host sends the scenes its memory played during the gate; a guest plays the ones his
+-- memory did not play, once his memory runs (READY) or the gate is over, still behind the loading screen
+rsSeqWant, rsMemAt = nil, nil
+function rsSeqSend()
+    local names = {}
+    local f = io.open(WIN64 .. "\\plugins\\CoopNative.memseq", "r")
+    if f then for l in f:lines() do if l ~= "" then names[#names + 1] = l end end; f:close() end
+    if #names == 0 then log("restoration sync: our memory played no scene before its start") return end
+    fsToGuests("CoopMemSeq:" .. table.concat(names, ","))
+    log("restoration sync: the scenes our memory played before its start sent to the guests: " .. table.concat(names, ", "))
+end
+function rsSeqTick(mine)
+    local w = rsSeqWant
+    if not w then return end
+    if os.clock() - w.at > 30 then rsSeqWant = nil; log("restoration sync: the host's start scenes not checked here (30 s without our memory ready)") return end
+    if mine == 1 then return end
+    rsSeqWant = nil
+    local own = {}
+    local f = io.open(WIN64 .. "\\plugins\\CoopNative.memseq", "r")
+    if f then for l in f:lines() do own[l] = true end; f:close() end
+    for _, nm in ipairs(w.names) do
+        if own[nm] then log("restoration sync: " .. nm .. " played here too")
+        else
+            local act
+            for _, x in ipairs(FindAllOf("LevelSequenceActor") or {}) do if valid(x) and name(x) == nm then act = x; break end end
+            local p = valid(act) and try(function() return act.SequencePlayer end) or nil
+            local ok, e = false, "not found here"
+            if valid(p) then ok, e = pcall(function() p:Play() end) end
+            log("restoration sync: " .. nm .. " (the host's memory played it at its start) did not play here -> played now: " .. (ok and "ok" or ("NOT played: " .. tostring(e):sub(1, 100))))
+        end
+    end
 end
 function rvDecide(addr, yes, why)
     if rvConfirm then
@@ -6587,6 +6621,7 @@ function arrGateTick()
     local now = os.clock()
     pcall(subStudyTick, arrMine, mine, mkind, now)
     if role ~= 3 then
+        pcall(rsSeqTick, mine)
         if mine ~= arrMine or (mine ~= 0 and now - arrSentAt > 3) then
             if mine ~= arrMine then log("arrival gate: our PC is " .. arrStateText(mine) .. (mkind == 2 and " (memory)" or "") .. " -> telling the host") end
             arrMine, arrSentAt = mine, now
@@ -6607,6 +6642,7 @@ function arrGateTick()
     local why, goOwn, goHis = nil, false, false
     if mine == 2 and mkind == 2 and rsync and now - rsync.at < 75 then
         -- (12-09) a restoration memory (rsyncHostStart): both screens stay until his PC is READY too and his move is done
+        if not rsync.seqSent then rsync.seqSent = true; pcall(rsSeqSend) end
         if gs == 2 then why = arrRestoreBusy()
         elseif gs == 1 then why = "his PC is still in its loading screen (loading the memory)"
         else why = "his PC has not reported its loading screen yet" end
@@ -7771,6 +7807,12 @@ pcall(function()
             if uc then pcall(unstuckAnswer, tonumber(uc), tonumber(un)) end
         end
         if text == "CoopArriveGo" and iniHas("arrival_sync=1") then pcall(arrGo, 0); log("arrival gate: the host says GO -> our loading screen lifts") end
+        if text and text:find("^CoopMemSeq:") then
+            local t = {}
+            for n in text:sub(12):gmatch("[^,]+") do t[#t + 1] = n end
+            rsSeqWant = { names = t, at = os.clock() }
+            log("restoration sync: the host's memory played " .. table.concat(t, ", ") .. " at its start -> checked here once our memory runs")
+        end
         if text == "CoopRestoreSync" then
             if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncGuestStart)
             else log("restoration sync: the host's memory starts, but restore_sync=1 / arrival_sync=1 is not set here -> no gate") end
@@ -8343,6 +8385,7 @@ local function sceneRelay()
             -- (11-26 20:56) after the memory our character was let go in the air when our screen came back for the final scene (the
             -- host brings us only after it), fell and died: until we stand next to the host (3 minutes at most) the hold stays
             if text == "CoopMemoryEnd" then memEndHoldUntil = os.clock() + 180; memEndRelayAt = os.clock() end
+            if text == "CoopMemoryEnd" and rsMemAt then rsMemAt = nil; vmCmd("rsmem 0"); log("restoration sync: the host's restoration memory ended -> our museum's end is ours again") end
             memRelayInside = text == "CoopMemoryStart" and os.clock() or nil
             if text == "CoopMemoryStart" then pcall(guestWalkRelease) end
         elseif text == "CoopSave" then
@@ -8370,6 +8413,11 @@ local function sceneRelay()
                 local inMem = memRelayInside and os.clock() - memRelayInside < 900
                 if busySent == true and not memEnd and not inMem then why = "our blood code scene runs"
                 elseif not camTaken and not memEnd and not inMem then why = "no cutscene has our camera now" end
+            end
+            -- (12-09 17:47 his crash) in a restoration memory the host's skip of the memory itself (its museum) ends the memory for both
+            -- (the host's end brings us back); his museum's own end is his own trip back and crashed
+            if not why and rsMemAt and os.clock() - rsMemAt < 1800 and hostCls and hostCls:find("MuseumUtility", 1, true) then
+                why = "the host skipped its restoration memory: its end brings us back, ours is not run"
             end
             if on and not why then local af = io.open(WIN64 .. "\\plugins\\CoopNative.allowskip", "w"); if af then af:write("1"); af:close() end end
             -- (12-05 18:48 round, owner: "he doesnt hear nicola say 'thanks'") inside the memory the skip prompt was not up on his screen
