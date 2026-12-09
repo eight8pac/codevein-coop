@@ -6755,9 +6755,14 @@ function guestRestoreTick()
                 -- character in the middle of the cutscene, which on his PC never finished its setup: invisible, no control, and the joint
                 -- move afterwards moved only that empty shell) inside a running memory only the move INTO it (the first after our memory
                 -- start) makes him a new character; every later move puts his existing character beside ours (joint move)
-                local inMem = memHostActive and museum
-                if inMem then memHostEntries = (memHostEntries or 0) + 1 end
-                local memplace = (check and museum) or (inMem and memHostEntries >= 2)
+                -- (12-09 11:32 round: the museum actor shows up a moment AFTER the move into the memory, so that move was not counted and
+                -- the Mia cutscene's move counted as the first: he got a new character mid-cutscene again) counted from our memory start,
+                -- without waiting for the museum, per guest controller (each guest has his own move line)
+                grLastEntry = grLastEntry or {}
+                grLastEntry[npc] = os.clock()
+                local inMem = memHostActive
+                if inMem then memHostEntries = memHostEntries or {}; memHostEntries[npc] = (memHostEntries[npc] or 0) + 1 end
+                local memplace = (check and museum) or (inMem and (memHostEntries[npc] or 0) >= 2)
                 if memplace then check = false; staged = false end
                 local sx, sy, sz, syaw = rest:match("[SN]%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)")
                 grList[#grList + 1] = { pc = tonumber(pc, 16), old = tonumber(old, 16), at = os.clock(), staged = staged, check = check, memplace = memplace,
@@ -8160,7 +8165,7 @@ end
 pcall(function()
     RegisterHook("/Script/Engine.PlayerController:ClientMessage", function(ctx, s)
         local text = try(function() return s:get():ToString() end)
-        if text and (text == "CoopSkip" or text == "CoopMemoryStart" or text == "CoopMemoryEnd" or text:find("^CoopEvent:")) then relayIn[#relayIn + 1] = text end
+        if text and (text == "CoopSkip" or text:find("^CoopSkip:") or text == "CoopMemoryStart" or text == "CoopMemoryEnd" or text:find("^CoopEvent:")) then relayIn[#relayIn + 1] = text end
     end)
 end)
 local function sceneRelay()
@@ -8176,8 +8181,15 @@ local function sceneRelay()
         os.remove(work)
         for _, l in ipairs(lines) do
             local msg
-            if l == "skip" then msg = "CoopSkip"; if isHost and memHostOn then memFollowAt = os.clock() end
-            elseif l == "memstart" then msg = "CoopMemoryStart"; memHostOn = true; memBaseLogUntil = os.clock() + 60; memHostActive, memHostEntries = true, 0
+            local sci, sni, snn = l:match("^skip (%-?%d+) (%-?%d+) (%-?%d+)$")
+            if l == "skip" or sci then
+                -- (12-09) "skip <class> <name> <number>": the object the prompt handed the skip to (museum while walking, the cutscene while
+                -- one plays); the guest's game skips its own copy of it
+                msg = sci and ("CoopSkip:" .. (fnameText(tonumber(sci), 0) or "?") .. "|" .. (fnameText(tonumber(sni), tonumber(snn)) or "?")) or "CoopSkip"
+                if isHost and memHostOn then memFollowAt = os.clock() end
+            elseif l == "memstart" then msg = "CoopMemoryStart"; memHostOn = true; memBaseLogUntil = os.clock() + 60; memHostActive, memHostEntries = true, {}
+                -- a move line read just before this start (both come from the same moment) is the move into the memory
+                for epc, at in pairs(grLastEntry or {}) do if os.clock() - at < 1.0 then memHostEntries[epc] = 1 end end
             elseif l == "memend" then msg = "CoopMemoryEnd"; memHostOn = false; memFollowAt = nil; memHostActive = false
             else
                 local ni, nn, ci, ev = l:match("^event (%-?%d+) (%-?%d+) (%-?%d+) (.+)$")
@@ -8216,8 +8228,9 @@ local function sceneRelay()
             if text == "CoopMemoryEnd" then memEndHoldUntil = os.clock() + 180; memEndRelayAt = os.clock() end
             memRelayInside = text == "CoopMemoryStart" and os.clock() or nil
             if text == "CoopMemoryStart" then pcall(guestWalkRelease) end
-        elseif text == "CoopSkip" then
+        elseif text == "CoopSkip" or text:find("^CoopSkip:") then
             flowSkipAt = os.clock()
+            local hostCls, hostLis = text:match("^CoopSkip:([^|]*)|(.*)$")
             local comp = FindFirstOf("SkipEventUIComponent")
             -- (11-29, the 11-28 08:28 round: the host's skip came 0.9 s late, after his cutscene had ended, and skipped his blood code
             -- screen; he went straight into the Home Base cutscene) skip_only_in_cutscene=1: the host's skip counts only while a cutscene
@@ -8241,15 +8254,33 @@ local function sceneRelay()
             -- (RequestSkipEvent -> 0), so his memory never ran its own leaving scene (e06900_Suc: Nicola's line, then the end). Inside a
             -- memory his game now skips the way the game's own skip does: MuseumUtilityManager:SkipCurrentMuseum (his museum runs the
             -- scene it holds next, as the host's did)
+            -- (12-09 11:32 round: that memory skip also came for the host's SECOND skip, which only skipped the Mia cutscene; his memory
+            -- skip ended his whole memory 12 s before the host's: no walk to Nicola, no "thanks", no closing scene) the host's prompt
+            -- handed its skip to one object (its listener): the museum while walking (its skip = the memory skip), the cutscene while one
+            -- plays. His game now skips the same thing: his own prompt when its listener is of the same kind, otherwise his copy of the
+            -- host's listener gets the prompt's call directly (CoopNative "skipnotify", game thread)
             local ok, how = false, "prompt"
-            local inMemNow = memRelayInside and os.clock() - memRelayInside < 900
-            if on and not why and inMemNow and valid(FindFirstOf("MuseumUtilityActor")) then
-                local mm = StaticFindObject("/Script/Extensions.Default__MuseumUtilityManager")
-                local gsk = appGS()
-                ok = valid(mm) and valid(gsk) and pcall(function() mm:SkipCurrentMuseum(gsk) end)
-                how = "the game's own memory skip"
+            if on and not why then
+                local lis = valid(comp) and skipListenerOf(comp) or nil
+                local lisCls = valid(lis) and clsNameOf(lis) or nil
+                if valid(lis) and (not hostCls or hostCls == "?" or lisCls == hostCls) then
+                    ok = pcall(function() comp:RequestSkipEvent() end)
+                    how = "prompt, our listener " .. name(lis) .. (hostCls and (" like the host's " .. tostring(hostLis)) or "")
+                elseif hostCls and hostCls ~= "?" then
+                    local target
+                    for _, a in ipairs(FindAllOf(hostCls) or {}) do
+                        if valid(a) then if name(a) == hostLis then target = a; break end; target = target or a end
+                    end
+                    local ta = valid(target) and try(function() return target:GetAddress() end) or nil
+                    if ta then
+                        local c = io.open(WIN64 .. "\\plugins\\CoopNative.cmd", "a")
+                        if c then c:write(string.format("skipnotify %X\n", ta)); c:close(); ok = true end
+                        how = "our " .. name(target) .. " told to skip, as the host's prompt told its " .. tostring(hostLis) .. " (our prompt's listener: " .. tostring(lisCls) .. ")"
+                    else how = "no " .. hostCls .. " here to skip (our prompt's listener: " .. tostring(lisCls) .. ")" end
+                elseif valid(comp) then
+                    ok = pcall(function() comp:RequestSkipEvent() end); how = "prompt (the host named no listener)"
+                end
             end
-            if not ok and on and valid(comp) and not why then ok = pcall(function() comp:RequestSkipEvent() end); how = "prompt" end
             log("scene relay: host skipped -> " .. (why and ("dropped here: " .. why) or on and ("skip " .. tostring(ok) .. " (" .. how .. ")") or "logged only (scene_relay off)"))
         else
             local cls, actorName, ev = text:match("^CoopEvent:([^|]*)|([^|]*)|(.+)$")
@@ -10406,6 +10437,16 @@ function unstuckTick(world)
     log("unstuck: asked the host's PC to bring us beside the host -> " .. tostring(ok))
     hudNotice("Asking the host's game to bring you over", 3)
 end
+-- (12-09) the object a skip prompt hands its skip to (SkipEventUIComponent.SkipListener, a weak pointer) and an object's class name
+function skipListenerOf(comp)
+    local w = try(function() return comp.SkipListener end)
+    if w == nil then return nil end
+    local o = try(function() return w:Get() end)
+    if o ~= nil and valid(o) then return o end
+    if valid(w) then return w end
+    return nil
+end
+function clsNameOf(o) return try(function() return o:GetClass():GetFName():ToString() end) end
 -- Boss watch (12-05, owner: single player never shows the defeated boss at a rest, co-op does: "my suspicion lies in our logic behind
 -- resting ... the rest first respawns all the enemies, and then checks which ones are not supposed to be there") boss_watch=1: for 12 s
 -- from a rest start (the host's or a single player's own rest; on a guest's PC from the moment the host's reset reloads his enemy levels)
@@ -10416,7 +10457,8 @@ bwUntil, bwStart, bwNext, bwSeen, bwIsBoss, bwAreas = nil, 0, 0, {}, {}, {}
 function bossWatchStart(why)
     if not iniHas("boss_watch=1") then return end
     if bwUntil and os.clock() - bwStart < 2 then return end   -- both start signals of one rest
-    bwUntil, bwStart, bwNext, bwSeen, bwAreas, bwBusy = os.clock() + 12, os.clock(), 0, {}, {}, {}
+    bwUntil, bwStart, bwNext, bwSeen, bwAreas, bwBusy, bwSk = os.clock() + 12, os.clock(), 0, {}, {}, {}, {}
+    bwArenaLevels = bwArenaLevels or {}
     log("boss watch: on for 12 s (" .. why .. ")")
 end
 function bwLevel(a)
@@ -10502,13 +10544,51 @@ function bossWatchTick()
         local a = valid(b) and try(function() return b:GetAddress() end) or nil
         if a then
             areas[a] = true
-            local st = "hidden " .. tostring(try(function() return b.bHidden end))
+            -- (12-09) ABossAreaBase::BeginPlay (vtable 0x142D06FD0 slot 94, 0x14694D400) runs the arena's setup (walls, the defeat check
+            -- 0x1469771E0 on BossDefeatSymbol, burying) only with authority; on a guest it only sets bIsActiveBossArea. Logged: what
+            -- the arena and its pre-fight models (PreStartSKActorList) look like on each PC while it lives
+            local st = string.format("hidden %s, role %s, active %s, defeated %s, phase %s", tostring(try(function() return b.bHidden end)),
+                tostring(try(function() return b.Role end)), tostring(try(function() return b.bIsActiveBossArea end)),
+                tostring(try(function() return b.bIsBossDefeated end)), tostring(try(function() return b.CurrentPhase end)))
+            local parts = {}
+            pcall(function()
+                b.PreStartSKActorList:ForEach(function(_, e)
+                    local sk = e:get()
+                    if valid(sk) then
+                        local mc = try(function() return sk.SkeletalMeshComponent end)
+                        parts[#parts + 1] = string.format("%s hidden %s visible %s", name(sk), tostring(try(function() return sk.bHidden end)),
+                            tostring(valid(mc) and try(function() return mc:IsVisible() end)))
+                        bwArenaLevels[bwLevel(sk)] = true
+                    else parts[#parts + 1] = "(none)" end
+                end)
+            end)
+            st = st .. ", pre-fight models [" .. table.concat(parts, "; ") .. "]"
+            bwArenaLevels[bwLevel(b)] = true
             if not bwAreas[a] then bwAreas[a] = { st = st, n = name(b) }; log(string.format("boss watch: +%.2f s boss area %s (level %s) | %s", t, name(b), bwLevel(b), st))
             elseif bwAreas[a].st ~= st then bwAreas[a].st = st; log(string.format("boss watch: +%.2f s boss area %s | %s", t, bwAreas[a].n, st)) end
         end
     end
     for a, o in pairs(bwAreas) do
         if not areas[a] and not o.gone then o.gone = true; log(string.format("boss watch: +%.2f s boss area GONE %s", t, o.n)) end
+    end
+    -- every finished skeletal mesh actor in an arena's level (the pre-fight boss model is one): appears / changes / goes
+    local sks = {}
+    for _, k in ipairs(FindAllOf("SkeletalMeshActor") or {}) do
+        local a = valid(k) and try(function() return k:GetAddress() end) or nil
+        local lv = a and bwLevel(k)
+        if a and lv and (bwArenaLevels[lv] or lv:find("_Enemy$")) then
+            sks[a] = true
+            local mc = try(function() return k.SkeletalMeshComponent end)
+            local l = try(function() return k:K2_GetActorLocation() end)
+            local st = string.format("hidden %s, visible %s, at %s", tostring(try(function() return k.bHidden end)),
+                tostring(valid(mc) and try(function() return mc:IsVisible() end)), l and string.format("%.0f,%.0f,%.0f", l.X, l.Y, l.Z) or "?")
+            local o = bwSk[a]
+            if not o then bwSk[a] = { st = st, n = name(k) }; log(string.format("boss watch: +%.2f s model %s (level %s) | %s", t, name(k), lv, st))
+            elseif o.st ~= st then o.st = st; log(string.format("boss watch: +%.2f s model %s | %s", t, o.n, st)) end
+        end
+    end
+    for a, o in pairs(bwSk) do
+        if not sks[a] and not o.gone then o.gone = true; log(string.format("boss watch: +%.2f s model GONE %s", t, o.n)) end
     end
 end
 -- Skip prompt on the guest's screen (12-05, owner: "hide the skip prompt"): only the host's skip counts (relayed to us), our own press

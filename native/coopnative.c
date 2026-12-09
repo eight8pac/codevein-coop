@@ -859,6 +859,11 @@ static void scene_flags_sample(void) {
           last[0], last[1], last[2], last[3], last[4], last[5], last[6]);
 }
 static void pn_game_thread(void);
+static volatile LONG g_skipnotify_pending;
+static uintptr_t g_skipnotify_obj;
+static void run_skipnotify(void);
+static int obj_alive(uintptr_t o);
+static void mz_name(uintptr_t p, char *out, size_t n);
 static void pn_read(void);
 static void pn_in_append(int data);
 // Arrival gate (11-28, owner: "have the loading principles be the same so that it syncs up" and "use game internal/native 'wait'
@@ -1027,6 +1032,7 @@ static void game_thread_work(void) {
     if (g_vols_pending && InterlockedExchange(&g_vols_pending, 0)) run_volcheck();
     if (g_lsvon_n) run_lsvon();
     if (g_lvlinfo_pending && InterlockedExchange(&g_lvlinfo_pending, 0)) run_lvlinfo();
+    if (g_skipnotify_pending && InterlockedExchange(&g_skipnotify_pending, 0)) run_skipnotify();
     pn_game_thread();
 }
 // Scene relay (2026-10-30, after the Lies of P study, which plays cutscenes on every PC and relays only start/skip by name).
@@ -1093,9 +1099,27 @@ static uint64_t detour_skip_event(void *comp) {
         if (!fresh) { logf_("scene: our own skip (0x%llX) ignored: only the host skips in co-op", (unsigned long long)(uintptr_t)comp); return 0; }
         DeleteFileA(path);
     }
+    // (12-09 round) the prompt hands the skip to its listener (impl 0x14736ED20: weak pointer +0x128, Execute_OnNotifySkipEvent): in a
+    // memory that is the museum (its skip = SkipCurrentMuseum) while one walks, the cutscene while one plays. The relay line names
+    // the listener ("skip <class name index> <name index> <number>") so the guest's game skips the same thing, not always the memory
+    uintptr_t lis = 0, c = (uintptr_t)comp;
+    char lline[96] = "skip", ln[96] = "?", lc[96] = "?";
+    if (c && readable(c + 0x128, 8)) {
+        int idx = *(int *)(c + 0x128), ser = *(int *)(c + 0x12C), num = *(volatile int *)0x14429EC5CULL;
+        uintptr_t items = *(volatile uintptr_t *)0x14429EC50ULL;
+        if (idx >= 0 && idx < num && items && ser != 0 && readable(items + (uintptr_t)idx * 0x18, 0x18)) {
+            uintptr_t it = items + (uintptr_t)idx * 0x18;
+            if (*(int *)(it + 0x10) == ser) lis = *(uintptr_t *)it;
+        }
+    }
+    if (lis && obj_alive(lis) && readable(lis + 0x10, 0x10) && readable(*(uintptr_t *)(lis + 0x10) + 0x18, 4)) {
+        snprintf(lline, sizeof lline, "skip %d %d %d", *(int *)(*(uintptr_t *)(lis + 0x10) + 0x18), *(int *)(lis + 0x18), *(int *)(lis + 0x1C));
+        mz_name(lis, ln, sizeof ln); mz_name(*(uintptr_t *)(lis + 0x10), lc, sizeof lc);
+    } else lis = 0;
     uint64_t r = g_orig_skip_event(comp);
-    logf_("scene: RequestSkipEvent(0x%llX) -> %llu", (unsigned long long)(uintptr_t)comp, (unsigned long long)(r & 0xFF));
-    relay_append("skip");
+    logf_("scene: RequestSkipEvent(0x%llX) -> %llu (listener %s of %s)", (unsigned long long)(uintptr_t)comp, (unsigned long long)(r & 0xFF),
+          lis ? ln : "none", lis ? lc : "-");
+    relay_append(lline);
     return r;
 }
 
@@ -2769,6 +2793,9 @@ static void run_command(char *buf) {
         for (int k = 0; k < 4 && k < n; k++) g_lvlinfo_comp[k] = (uintptr_t)c[k];
         InterlockedExchange(&g_lvlinfo_pending, 1);
         logf_("lvlinfo requested for %d component(s)", n);
+    } else if (sscanf(buf, "skipnotify %llx", &a) == 1) {
+        g_skipnotify_obj = (uintptr_t)a; InterlockedExchange(&g_skipnotify_pending, 1);
+        logf_("skipnotify requested for 0x%llX", a);
     } else if (sscanf(buf, "syncall %llx", &a) == 1) {
         g_syncall_pawn = (uintptr_t)a; InterlockedExchange(&g_syncall_pending, 1);
         logf_("syncall requested for 0x%llX", a);
@@ -5768,6 +5795,23 @@ static void mz_name(uintptr_t p, char *out, size_t n) {
         out[k] = 0;
     }
     if (s.data) ((void (*)(void *))0x140BDF9B0ULL)(s.data);
+}
+// (12-09 round) the guest follows the host's skip on HIS copy of what the host's prompt skipped: on his PC the in-memory cutscene
+// registered no listener with his prompt (RequestSkipEvent -> 0 on 12-05), and the memory skip he got instead (SkipCurrentMuseum)
+// ended his whole memory early. CoopProbe names his object of the host listener's class ("skipnotify <address>"); here (game
+// thread) it gets what the prompt gives its listener: the interface check of the prompt (0x140D60BA0 with the interface class from
+// 0x140B56620) and ISkipEventNotifyIF::Execute_OnNotifySkipEvent 0x140B55B80
+static void run_skipnotify(void) {
+    uintptr_t o = g_skipnotify_obj;
+    char cn[96] = "?", on[96] = "?";
+    if (!obj_alive(o) || !readable(o + 0x10, 8)) { logf_("skipnotify: object 0x%llX is gone, nothing told", (unsigned long long)o); return; }
+    uintptr_t cls = *(uintptr_t *)(o + 0x10);
+    mz_name(o, on, sizeof on); mz_name(cls, cn, sizeof cn);
+    void *ifc = ((void *(*)(void))0x140B56620ULL)();
+    char impl = ((char (*)(void *, void *))0x140D60BA0ULL)((void *)cls, ifc);
+    if (!impl) { logf_("skipnotify: %s (%s) does not take skips (no skip interface), nothing told", on, cn); return; }
+    ((void (*)(void *))0x140B55B80ULL)((void *)o);
+    logf_("skipnotify: %s (%s) told to skip, as the host's skip prompt told its own", on, cn);
 }
 static int mz_host_char(uintptr_t o) {
     if (!ac_is_obj(o) || !readable(o + 0x118, 1) || !readable(o + 0x8F, 1)) return 0;
