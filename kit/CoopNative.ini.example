@@ -8,6 +8,9 @@
 ; The mod finds switches by plain text search, so these notes never contain an equals sign on purpose.
 
 ; ---- Session: one continuous co-op session through deaths, boss kills and area changes ----
+; private lobby: with a cooperative_password set, the distress signal carries a number made from it and the search looks only for
+; that number (strangers never find the lobby)
+private_lobby=1
 veto_endcoop=1
 keep_outro=1
 guest_outro=1

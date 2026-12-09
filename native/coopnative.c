@@ -3645,8 +3645,69 @@ static void lp_key(const char *s, char *out, size_t n) {
     while (len < 48 && readable((uintptr_t)s + len, 1) && s[len] >= 32 && s[len] < 127) len++;
     snprintf(out, n, "%.*s", (int)len, s);
 }
+// ---- Private lobby (12-09, owner: strangers joined although a password was set; "we run the game on different matchmaking ...
+// so you don't interfere with others"). The game's distress signal is a public Steam lobby; a searching game filters on four lobby
+// values, one of them CUSTOMSEARCHINT3_i = the game's matchmaking password as a number (99999999 = none, the default of the online
+// object +0x54C set by its constructor 0x1462DB770). The password text CoopSeamless writes into ConfigurationManager never reaches
+// that number (12-09 test: a numbers-only password set 12 s before CreateLobby, the lobby still said 99999999), so every lobby was
+// open to everyone. private_lobby=1: the lobby value and the search filter for CUSTOMSEARCHINT3_i both become a number derived from
+// cooperative_password (seamless_coop_settings.ini; FNV-1a, 10000000..99999998, never 99999999): ordinary players and other groups
+// never match, the game's own menus, automatic join and connection stay as they are. No password = no change. The number is never
+// logged.
+static volatile LONG g_private_lobby, g_lp_log_on;
+static char g_pl_num[16];
+static volatile LONG g_pl_numv;
+static void pl_refresh(void) {
+    char path[MAX_PATH + 64], buf[4096] = "";
+    snprintf(path, sizeof path, "%s..\\seamless_coop_settings.ini", g_dir);
+    FILE *f = _fsopen(path, "rb", _SH_DENYNO);
+    if (f) { size_t n = fread(buf, 1, sizeof buf - 1, f); buf[n] = 0; fclose(f); }
+    const char *p = buf, *pw = NULL; size_t pl = 0;
+    while (p && *p) {
+        const char *e = strpbrk(p, "\r\n"); size_t len = e ? (size_t)(e - p) : strlen(p);
+        const char *q = p; while (q < p + len && (*q == ' ' || *q == '\t')) q++;
+        if ((size_t)(p + len - q) > 21 && _strnicmp(q, "cooperative_password", 20) == 0) {
+            const char *v = q + 20; while (v < p + len && (*v == ' ' || *v == '\t')) v++;
+            if (v < p + len && *v == '=') { v++; while (v < p + len && (*v == ' ' || *v == '\t')) v++;
+                const char *ve = p + len; while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+                pw = v; pl = (size_t)(ve - v); }
+        }
+        p = e ? e + 1 : NULL;
+    }
+    if (!pw || !pl) { if (g_pl_num[0]) logf_("private lobby: no cooperative_password any more -> lobbies as the game makes them"); g_pl_num[0] = 0; g_pl_numv = 0; return; }
+    uint32_t h = 2166136261u;
+    const char *salt = "codevein-coop|";
+    for (const char *c = salt; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
+    for (size_t i = 0; i < pl; i++) h = (h ^ (uint8_t)pw[i]) * 16777619u;
+    LONG v = (LONG)(10000000u + h % 89999999u);
+    if (v != g_pl_numv) {
+        snprintf(g_pl_num, sizeof g_pl_num, "%ld", (long)v);
+        InterlockedExchange(&g_pl_numv, v);
+        logf_("private lobby: group number derived from cooperative_password (%u characters); lobbies and searches use it", (unsigned)pl);
+    }
+}
+static void lp_adjust(int i, unsigned long long *a, unsigned long long *b, unsigned long long *c) {
+    if (!g_private_lobby || !g_pl_numv) return;
+    char k[64];
+    if (i == 8) {
+        lp_key((const char *)(uintptr_t)*b, k, sizeof k);
+        const char *val = (const char *)(uintptr_t)*c;
+        if (strcmp(k, "CUSTOMSEARCHINT3_i") == 0 && val && readable((uintptr_t)val, 1) && val[0]) {
+            *c = (unsigned long long)(uintptr_t)g_pl_num;
+            static volatile LONG n1; if (InterlockedIncrement(&n1) <= 10) logf_("private lobby: our lobby advertises the group number instead of the game's password value");
+        }
+    } else if (i == 2) {
+        lp_key((const char *)(uintptr_t)*a, k, sizeof k);
+        if (strcmp(k, "CUSTOMSEARCHINT3_i") == 0) {
+            *b = (unsigned long long)(unsigned)g_pl_numv;
+            static volatile LONG n2; if (InterlockedIncrement(&n2) <= 10) logf_("private lobby: our search looks for the group number only");
+        }
+    }
+}
 static void lp_log(int i, unsigned long long a, unsigned long long b, unsigned long long c, unsigned long long r) {
     char k[64], v[64];
+    if (i == 7 || i == 8 || i == 9 || i == 10 || i == 11) g_lp_lobby = (i == 7 || i >= 8) ? a : g_lp_lobby;
+    if (!g_lp_log_on) return;
     switch (i) {
     case 0: logf_("lobby probe: RequestLobbyList -> call %llu", r); break;
     case 1: lp_key((const char *)a, k, sizeof k); lp_text((const char *)b, v, sizeof v); logf_("lobby probe: search filter string '%s' %s cmp %d", k, v, (int)c); break;
@@ -3674,7 +3735,7 @@ static void lp_log(int i, unsigned long long a, unsigned long long b, unsigned l
     }
 }
 #define LP_DET(i) static unsigned long long lp_det_##i(void *s, unsigned long long a, unsigned long long b, unsigned long long c) { \
-        unsigned long long r = g_lp_orig[i](s, a, b, c); lp_log(i, a, b, c, r); return r; }
+        lp_adjust(i, &a, &b, &c); unsigned long long r = g_lp_orig[i](s, a, b, c); lp_log(i, a, b, c, r); return r; }
 LP_DET(0) LP_DET(1) LP_DET(2) LP_DET(3) LP_DET(4) LP_DET(5) LP_DET(6) LP_DET(7) LP_DET(8) LP_DET(9) LP_DET(10) LP_DET(11)
 static void *g_lp_det[LP_N] = { (void *)lp_det_0, (void *)lp_det_1, (void *)lp_det_2, (void *)lp_det_3, (void *)lp_det_4, (void *)lp_det_5,
     (void *)lp_det_6, (void *)lp_det_7, (void *)lp_det_8, (void *)lp_det_9, (void *)lp_det_10, (void *)lp_det_11 };
@@ -3714,6 +3775,7 @@ static DWORD WINAPI lp_thread(LPVOID unused) {
     }
     if (!mm) { logf_("lobby probe: Steam not ready within 180 s -> off"); return 0; }
     g_lp_mm = mm;
+    if (g_private_lobby) pl_refresh();
     void **vt = *(void ***)mm;
     int ok = 0;
     for (int i = 0; i < LP_N; i++) {
@@ -3729,6 +3791,8 @@ static DWORD WINAPI lp_thread(LPVOID unused) {
     int last_n = -2, last_l = -2; unsigned long long last_lobby = 0;
     for (;;) {
         Sleep(5000);
+        if (g_private_lobby) pl_refresh();
+        if (!g_lp_log_on) continue;
         unsigned long long lob = g_lp_lobby;
         if (!lob || s_num < 0 || s_lim < 0) continue;
         int n = ((int (*)(void *, unsigned long long))vt[s_num])(mm, lob);
@@ -6887,7 +6951,9 @@ static DWORD WINAPI worker(LPVOID unused) {
         char lini[4096] = "";
         if (read_small_file("CoopNative.ini", lini, sizeof lini) && strstr(lini, "live_logs=1")) CreateThread(NULL, 0, live_thread, NULL, 0, NULL);
         CreateThread(NULL, 0, uk_thread, NULL, 0, NULL);   // (12-01) the unstuck key; idle while unstuck_key is off
-        if (strstr(lini, "lobby_probe=1")) CreateThread(NULL, 0, lp_thread, NULL, 0, NULL);   // (12-01) research for a third player
+        g_lp_log_on = strstr(lini, "lobby_probe=1") != NULL;
+        g_private_lobby = strstr(lini, "private_lobby=1") != NULL;   // (12-09) our group's lobbies only
+        if (g_lp_log_on || g_private_lobby) CreateThread(NULL, 0, lp_thread, NULL, 0, NULL);   // (12-01) research for a third player
         if (strstr(lini, "memory_zone_host=1")) { g_mz_on = 1; CreateThread(NULL, 0, mz_thread, NULL, 0, NULL); }   // (12-01) the host decides
         if (strstr(lini, "guest_save=1")) { g_guest_save_on = 1; CreateThread(NULL, 0, gs_window_thread, NULL, 0, NULL); }   // (12-09) the guest's leave save
         if (strstr(lini, "boss_arena_guest=1"))   // (12-09) a beaten boss's arena on a guest's PC: his game runs the host's defeat check

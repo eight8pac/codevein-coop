@@ -6,9 +6,10 @@
 ;   - in a session the host's [Votes], [Rewards] and [Difficulty] count for the host's world.
 
 [Session]
-; Only players with the same password see each other's distress signals. The mod sets it as the
-; game's own matchmaking password at every start. Leave it empty to keep what you set in the
-; game's options.
+; Only players with the same password find each other's distress signals: your group's lobby carries
+; a number made from it, and your search looks only for that number, so strangers never see or join
+; your world. Pick your own text and share it with your friends only. Empty: the game's lobbies stay
+; open to everyone.
 cooperative_password =
 
 ; Host: open your world for co-op again by itself after a session closed (boss kill, death, area change).
