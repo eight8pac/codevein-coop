@@ -46,6 +46,7 @@ do
         local RF_BUSY = 0x200 | 0x400 | 0x1000 | 0x2000 | 0x8000 | 0x10000
         local IF_BUSY = (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29)
         local rawAll, rawFirst = FindAllOf, FindFirstOf
+        FindAllOfRaw = rawAll   -- boss watch only: names of objects the engine still builds or removes (nothing else is called on them)
         local on, apiOk, firstSeen = true, false, false
         local skipped, example, since = 0, "?", os.clock()
         local function busy(o)
@@ -10415,7 +10416,7 @@ bwUntil, bwStart, bwNext, bwSeen, bwIsBoss, bwAreas = nil, 0, 0, {}, {}, {}
 function bossWatchStart(why)
     if not iniHas("boss_watch=1") then return end
     if bwUntil and os.clock() - bwStart < 2 then return end   -- both start signals of one rest
-    bwUntil, bwStart, bwNext, bwSeen, bwAreas = os.clock() + 12, os.clock(), 0, {}, {}
+    bwUntil, bwStart, bwNext, bwSeen, bwAreas, bwBusy = os.clock() + 12, os.clock(), 0, {}, {}, {}
     log("boss watch: on for 12 s (" .. why .. ")")
 end
 function bwLevel(a)
@@ -10473,6 +10474,28 @@ function bossWatchTick()
     end
     for a, o in pairs(bwSeen) do
         if not present[a] and not o.gone then o.gone = true; log(string.format("boss watch: +%.2f s GONE %s", t, o.n)) end
+    end
+    -- (12-09, single-player reference: no boss object at all, and the boss area was left out by the load guard) objects the engine still
+    -- builds or removes: only the name is read (as the load guard itself does), boss-named enemies and every boss area
+    if FindAllOfRaw then
+        bwBusy = bwBusy or {}
+        local busyNow = {}
+        for _, cls in ipairs({ "EnemyCommonBase", "BossAreaBase" }) do
+            local shown = {}
+            for _, o in ipairs(FindAllOf(cls) or {}) do local a = try(function() return o:GetAddress() end); if a then shown[a] = true end end
+            for _, o in ipairs(FindAllOfRaw(cls) or {}) do
+                local a = try(function() return o:GetAddress() end)
+                if a and not shown[a] then
+                    local n = try(function() return o:GetFName():ToString() end) or "?"
+                    if cls == "BossAreaBase" or n:lower():find("boss", 1, true) then
+                        busyNow[a] = n
+                        if not bwBusy[a] then log(string.format("boss watch: +%.2f s BUSY (being built or removed) %s 0x%X", t, n, a)) end
+                    end
+                end
+            end
+        end
+        for a, n in pairs(bwBusy) do if not busyNow[a] then log(string.format("boss watch: +%.2f s no longer busy %s 0x%X", t, n, a)) end end
+        bwBusy = busyNow
     end
     local areas = {}
     for _, b in ipairs(FindAllOf("BossAreaBase") or {}) do
