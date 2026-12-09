@@ -59,6 +59,8 @@ Each line is explained in the file. The main ones:
 ## Your saves
 
 - At every start the mod copies your saves to `ue4ss\Mods\CoopProgress\backups\<date-time>\` before anything is written.
+- As a guest, your game saves whenever the host's game saves (when the host rests at a Mistle or quits). Your level,
+  Haze, items and blood codes are kept, and when you load alone you start at the Mistle where the group last rested.
 - If your character's name or look ever changes after a co-op session (a known bug we are hunting), the mod stops the
   game's saving and shows a message: restart the game, and your own character loads from your save again.
 - Keep your own backups too while the mod is in testing.
