@@ -4308,9 +4308,25 @@ typedef uintptr_t (*arr_host_fn)(uintptr_t actor);
 typedef char (*hostplay_fn)(void *ch);
 static hostplay_fn g_orig_hostplay;
 static volatile DWORD g_force_hostplay_tid;
+// (12-09 23:01 round: with only the prepare wait answered, his scene itself still started 4.2 s later - OnSpecialPolyMovieScenePlay
+// came right after the host's fade-in, so the check is asked at more points) after the host's go for that scene the host's
+// character counts as playing for 8 s wherever his game asks; each asking code address is logged once
+static volatile ULONGLONG g_hostplay_until;
+static uintptr_t g_hostplay_seen[16];
+static volatile LONG g_hostplay_seen_n;
 static char detour_hostplay(void *ch) {
+    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
     if (g_force_hostplay_tid && g_force_hostplay_tid == GetCurrentThreadId()) return 1;
-    return g_orig_hostplay(ch);
+    char r = g_orig_hostplay(ch);
+    ULONGLONG until = g_hostplay_until;
+    if (until && GetTickCount64() < until) {
+        LONG n = g_hostplay_seen_n, i;
+        for (i = 0; i < n && i < 16; i++) if (g_hostplay_seen[i] == ret) break;
+        if (i == n && n < 16) { g_hostplay_seen[n] = ret; g_hostplay_seen_n = n + 1;
+            logf_("follow-up scene: our game asks whether the host's character plays, from 0x%llX: the game says %d -> answered yes (the host's go)", (unsigned long long)ret, r); }
+        return 1;
+    }
+    return r;
 }
 static int arr_guest_ready(uintptr_t actor) {
     uintptr_t m = g_scen_mgr;
@@ -4769,7 +4785,10 @@ static void arr_wait_update(int kind, void *self, void *resp, dtupd_fn orig) {
         if (g_orig_setready) arr_ready_restore((uintptr_t)self, now, 0);
         uint8_t rm0 = *(volatile uint8_t *)(r + 0x70);
         int forced = 0;
-        if (g_orig_hostplay && g_arr_state == 2 && g_arr_go_due && now >= g_arr_go_due) { g_force_hostplay_tid = GetCurrentThreadId(); forced = 1; }
+        if (g_orig_hostplay && g_arr_state == 2 && g_arr_go_due && now >= g_arr_go_due) {
+            g_force_hostplay_tid = GetCurrentThreadId(); forced = 1;
+            if (!g_hostplay_until || now > g_hostplay_until) { g_hostplay_seen_n = 0; g_hostplay_until = now + 8000; }
+        }
         orig(self, resp);
         if (forced) g_force_hostplay_tid = 0;
         if (!rm0 && *(volatile uint8_t *)(r + 0x70)) {

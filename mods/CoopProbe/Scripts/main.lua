@@ -3640,32 +3640,33 @@ function rsHbTick()
     local h = rsHb
     if not h then return end
     local now = os.clock()
-    if h.gcAt then
-        if now < h.gcAt then return end
-        rsHb = nil
+    if h.gcAt and now >= h.gcAt then
+        h.gcAt = nil
         local ksl = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
         local ok, e = false, "no KismetSystemLibrary"
         if valid(ksl) then ok, e = pcall(function() ksl:CollectGarbage() end) end
         log("restoration sync: garbage collection after the unload -> " .. (ok and "requested" or ("ERROR " .. tostring(e):sub(1, 100))))
-        return
     end
-    if now - h.at > 75 then rsHb = nil; log("restoration sync: our Home Base copy not checked (75 s without the memory's go)") return end
-    local mine = arrRead()
-    if mine == 1 or mine == 2 then h.gate = true; return end
-    if not h.gate then return end
-    h.goAt = h.goAt or now
-    if now - h.goAt < 6 then return end
+    if now - h.at > 75 then rsHb = nil; return end
+    if now - (h.chk or 0) < 0.3 then return end
+    h.chk = now
+    -- (12-09 23:24 round: the host skipped 3 s after the go and its return came before the unload 6 s after the go) each level the
+    -- moment it is only hidden
+    h.done = h.done or {}
     local n, names = 0, {}
     for _, e in ipairs(rsHbLevels()) do
-        if h.shown[e.p] and try(function() return e.l:IsLevelLoaded() end) == true and try(function() return e.l:IsLevelVisible() end) ~= true then
+        if h.shown[e.p] and not h.done[e.p] and try(function() return e.l:IsLevelLoaded() end) == true and try(function() return e.l:IsLevelVisible() end) ~= true then
+            h.done[e.p] = true
             if pcall(function() e.l.bShouldBeVisible = false; e.l.bShouldBeLoaded = false end) then
                 n = n + 1
                 if #names < 14 then names[#names + 1] = e.p:match("([^/]+)$") or e.p end
             end
         end
     end
-    log("restoration sync: " .. n .. " level(s) we showed before the memory are only hidden now -> unloaded (fresh from disk at the host's return): " .. table.concat(names, ", "))
-    if n > 0 then h.gcAt = now + 2 else rsHb = nil end
+    if n > 0 then
+        log("restoration sync: " .. n .. " level(s) we showed before the memory are only hidden now -> unloaded (fresh from disk at the host's return): " .. table.concat(names, ", "))
+        h.gcAt = now + 1.5
+    end
 end
 -- (12-09 SP study, rec-1209-sp-restore-study: right after the spawn into the memory the game sets the player's own special mode,
 -- CharacterHelper:SetRestrictedActionInBaseInfo: field 3, HUD 0, weapon hidden, no dash / attack / step / field menu, inner mask;
@@ -3785,8 +3786,34 @@ end
 -- host (deadlock: Louis silent, the camera held). The host says when its copy has ended ("CoopFlowEnd:"); if his copy still runs
 -- 3 s later, it gets the game's own skip (his prompt when its listener is that scene, else that scene told directly)
 rsFlowHost, rsFlowEnd, rsFollowAt = nil, nil, nil
+-- (12-09 owner: "louis is still facing the wrong way") position and rotation of the scene's people on each PC
+rsPose = nil
+function rsPoseStart(why) rsPose = { at = os.clock(), next = 0 }; log("scene pose: watching Louis, Io and the players for 15 s (" .. why .. ")") end
+function rsPoseTick()
+    local p = rsPose
+    if not p then return end
+    local now = os.clock()
+    if now - p.at > 15 then rsPose = nil; return end
+    if now < p.next then return end
+    p.next = now + 1
+    local parts = {}
+    local function add(x)
+        local l = try(function() return x:K2_GetActorLocation() end)
+        local r = try(function() return x:K2_GetActorRotation() end)
+        local hid = try(function() return x.bHidden end)
+        parts[#parts + 1] = string.format("%s r%s %s yaw %s%s", name(x), tostring(try(function() return x.Role end)),
+            l and string.format("%.0f,%.0f,%.0f", l.X, l.Y, l.Z) or "?", r and string.format("%.0f", r.Yaw) or "?", hid and " hidden" or "")
+    end
+    for _, x in ipairs(FindAllOf("BP_Player_C") or {}) do if valid(x) then add(x) end end
+    for _, x in ipairs(FindAllOf("ScenarioCharacter") or {}) do
+        local n = valid(x) and name(x) or ""
+        if (n:find("Louis", 1, true) or n:find("Io", 1, true)) and not n:find("AttentionPoint", 1, true) then add(x) end
+    end
+    log(string.format("scene pose +%.0f s: %s", now - p.at, table.concat(parts, " | ")))
+end
 function rsFlowTick()
     local now = os.clock()
+    pcall(rsPoseTick)
     local h = rsFlowHost
     if h then
         if flowRunning(h.cls, true) then h.seen = true
@@ -6791,7 +6818,7 @@ function flowShareTick()
         if host and e.ok and e.cls:find("^BP_ScenarioFlowDiagram_e%d") then
             pcall(fsToGuests, "CoopFlow:" .. e.path)
             if #(fsGuests() or {}) > 0 then flowHoldSet(true) end
-            if rsModeHost or (rsFollowAt and now - rsFollowAt < 90) then rsFlowHost = { cls = e.cls, at = now } end
+            if rsModeHost or (rsFollowAt and now - rsFollowAt < 90) then rsFlowHost = { cls = e.cls, at = now }; pcall(rsPoseStart, "our scene after the memory") end
             log("story scene: our game started " .. e.cls .. " -> shared with the guests" .. (flowHoldAt and " (our preparation waits for their copy)" or ""))
         elseif not host then
             log("story scene: our game started " .. e.cls .. " itself (" .. (e.ok and "ok" or "refused") .. ")")
@@ -6843,6 +6870,7 @@ function flowShareTick()
             -- (12-09 SP study) after a restoration memory the follow-up (here e02430_0370 -> PlaySpecialPoly "Louis_M1") is what turns the
             -- screen black over the trip back and plays the scene; his game never starts it itself there (his museum's end is not run)
             log(string.format("story scene: %s from the host, the scene after the restoration memory -> started here at once (%.1f s)", cls, age))
+            pcall(rsPoseStart, "our copy of the host's scene after the memory")
             pcall(flowGuestStart, q.path, cls)
         elseif age < 1.2 then
             keep[#keep + 1] = q
@@ -7013,7 +7041,8 @@ function arrGateTick()
         why = (gs == 1 and "his PC is not ready yet (loading or his move)") or arrRestoreBusy()
         goOwn = not why
         -- (12-09) the scene after a restoration memory: his copy waits for our character's playing state (3.5 s after our start), so
-        -- he gets the go too and both start together (CoopNative lets his wait pass at that go)
+        -- he gets the go too and both start together (CoopNative counts our character as playing on his PC for 8 s from that go)
+        if goOwn and gs == 2 and rsFollowAt and now - rsFollowAt < 90 then goHis = true end
 
     elseif mine == 0 and gs == 2 and gk == 2 then
         if now - (g.readyAt or now) > 5 then goHis = true else why = "our memory wait has not started yet (5 s)" end
