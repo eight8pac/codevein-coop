@@ -3586,6 +3586,21 @@ function rvFindDialog(addr)
     return nil
 end
 function rvDecide(addr, yes, why)
+    if rvConfirm then
+        rvConfirm = false
+        if yes then
+            -- the restoration list is still open with the chosen vestige: the game's own restoration runs now (parts, vestige, flags, memory)
+            local w = FindFirstOf("WDT_RestorationList_C")
+            local ok, e = false, "no restoration list open"
+            if valid(w) then ok, e = pcall(function() w:RestoreItem() end) end
+            vmLog("vote passed -> the list's own RestoreItem() runs: " .. (ok and "ok" or ("NOT run: " .. tostring(e):sub(1, 120))))
+            if not ok then votePopup("The restoration could not start: " .. tostring(e):sub(1, 60)) end
+        else
+            vmLog("vote failed (" .. tostring(why) .. ") -> nothing restored, the parts stay")
+            votePopup("Restoration cancelled" .. (why and (": " .. why) or ""))
+        end
+        return
+    end
     -- (kit 254) the vote runs when "Restore vestiges" is chosen in a companion's menu; agreed -> CoopNative.memvotepass lets the next
     -- choice open the restoration (2 minutes), declined -> nothing is restored
     if yes then
@@ -3603,7 +3618,7 @@ function rvStart(addr, fromGuest)
     local guests = voteGuests()
     voteState = { rvote = true, fromGuest = fromGuest, dlg = addr, at = os.clock(), yes = 0, need = #guests }
     local who = fromGuest and votePlayerName(guests[1]) or votePlayerName(localPC())
-    local text = (who or "Your partner") .. " wants to restore a vestige and watch its memory together."
+    local text = (who or "Your partner") .. (rvConfirm and " wants to start a memory." or " wants to restore a vestige and watch its memory together.")
     -- (the restorer's own menu shows the game's "unavailable in multiplayer" notice once while the others are asked)
     log("memory vote: " .. (fromGuest and "the guest wants" or "we want") .. " to restore a vestige; " .. #guests .. " answer(s) needed")
     if #guests == 0 then votePass(); return end
@@ -3618,10 +3633,13 @@ function rvTick()
     local gs = appGS()
     local isHost = valid(gs) and try(function() return gs.Role end) == 3
     if rvMine and os.clock() - rvMine.at < 35 then return end   -- already asking
+    -- (12-09 owner spec) "confirm" = CoopNative answered the restoration confirm's Yes with No for now (vestige_vote_confirm=1): the
+    -- memory is about to start, everyone is asked "<name> wants to start a memory"; all yes -> the list's own RestoreItem()
+    rvConfirm = s:find("confirm", 1, true) ~= nil
     if isHost then
-        if voteState then vmLog("Restore vestiges chosen while another vote runs -> not now"); rvDecide(nil, false, "another vote is running"); return end
+        if voteState then vmLog("restoration chosen while another vote runs -> not now"); rvDecide(nil, false, "another vote is running"); return end
         rvMine = { at = os.clock() }
-        vmLog("Restore vestiges chosen -> everyone is asked first")
+        vmLog(rvConfirm and "restoration confirmed -> everyone is asked before its memory starts" or "Restore vestiges chosen -> everyone is asked first")
         rvStart(nil, false)
     else
         rvMine = { at = os.clock() }
@@ -7159,7 +7177,9 @@ local function groupTeleport()
                 log("teleport gate: the game's loading screen is kept until the destination is loaded and shown")
             end
             if fogQuiet then fogQuiet(20) end
-            if hbInBase() then hbLeaveStart() end
+            -- (12-09 Io test: the restoration memory's teleport ("quiet") ran the Home Base exit hold: the guest got "CoopHBLeave", hovered
+            -- for a stage that never came and both characters floated) a restoration memory is not a trip out of Home Base
+            if hbInBase() and not pendingTp.quiet then hbLeaveStart() end
         recTeleportDue = true
         lastMistle = nil   -- the last rest may be in another area now: until the next rest he comes back next to the host
             -- item 8 v2: host -> guest message (PlayerController:ClientMessage is a client RPC): the guest fades now, at the start

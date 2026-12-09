@@ -123,7 +123,8 @@ static volatile LONG g_arr_on;                     // arrival_sync=1 (both, defa
 static volatile uintptr_t g_bc_actor;              // the blood code scene's actor (ScenarioActor:TakeArticle)
 static volatile ULONGLONG g_bc_fadein_at;          // its closing fade began (ScenarioActor:LocalFadeInEx on it)
 static volatile LONG g_iface_guard;                // iface_guard (both, default on; 11-27): interface lookups on freed objects answer "none"
-static volatile LONG g_guest_talk_prompt;           // (12-09) guest_talk_prompt=1: NPC talk prompts on the guest
+static volatile LONG g_guest_talk_prompt;
+static volatile LONG g_vest_vote_confirm;           // (12-09) vestige_vote_confirm=1: the restoration's vote at its confirm, not at the menu           // (12-09) guest_talk_prompt=1: NPC talk prompts on the guest
 static volatile LONG g_arrival_shown;               // (12-09) the join notice of this session was shown
 static volatile LONG g_quiet_arrival;              // quiet_arrival=1 (both, 11-27): "{guestname} has rushed over" / "You have come to the aid" only at the join
 static volatile LONG g_in_spawn_impl;              // inside the Mistle / menu teleport (RequestPlayerSpawnToCheckPoint impl)
@@ -1826,7 +1827,8 @@ static void detour_exec_multiplay(void *ctx, void *stack, void *result) {
             // Memory vote (kit 254; owner 11-25: "it should call the function to start the memory only after a decision has been made"):
             // in co-op "Restore vestiges" first keeps the real answer (the menu shows its own notice and stays open) and CoopProbe asks
             // everyone (CoopNative.memvotereq); after everyone agreed (CoopNative.memvotepass, 2 minutes) the next choice opens it.
-            if (g_mem_vote && coop_fresh() && !memvote_pass_fresh(1)) {
+            // (12-09 owner spec) vestige_vote_confirm=1: no vote at the menu any more; the vote comes at the restoration's own confirm
+            if (g_mem_vote && !g_vest_vote_confirm && coop_fresh() && !memvote_pass_fresh(1)) {
                 static ULONGLONG lastreq;
                 if (GetTickCount64() - lastreq > 3000) {
                     lastreq = GetTickCount64();
@@ -3208,6 +3210,8 @@ static void read_settings(void) {
     if (InterlockedExchange(&g_guest_releasers, grel) != grel) logf_("setting guest_releasers = %ld", grel);
     LONG gmis = have_ini && as_guest && strstr(buf, "guest_mistles=1") != NULL;
     if (InterlockedExchange(&g_guest_mistles, gmis) != gmis) logf_("setting guest_mistles = %ld", gmis);
+    LONG vvc = have_ini && strstr(buf, "vestige_vote_confirm=1") != NULL;
+    if (InterlockedExchange(&g_vest_vote_confirm, vvc) != vvc) logf_("setting vestige_vote_confirm = %ld", vvc);
     LONG gtalk = have_ini && as_guest && strstr(buf, "guest_talk_prompt=1") != NULL;
     if (InterlockedExchange(&g_guest_talk_prompt, gtalk) != gtalk) logf_("setting guest_talk_prompt = %ld", gtalk);
     LONG rest = have_ini && strstr(buf, "rest_in_coop=1") != NULL;
@@ -5005,8 +5009,31 @@ static void detour_decide_simple(void *ctx, void *stack, void *result) {
     FILE *f = fopen(p, "a");
     if (f) { fprintf(f, "%llX %d\n", (unsigned long long)(uintptr_t)ctx, opt); fclose(f); }
     logf_("dialog: DecideSimpleOption(%d) on 0x%llX", opt, (unsigned long long)(uintptr_t)ctx);
-    // (kit 253 held the restoration's Yes here: the game thread then spun in Blueprint code for good, 11-25 16:56:42 -> removed;
-    //  the memory vote now runs at the companion menu's "Restore vestiges", see detour_exec_multiplay)
+    // (kit 253 held the restoration's Yes here: the game thread then spun in Blueprint code for good, 11-25 16:56:42 -> removed)
+    // (12-09 owner spec: "only when the memory is supposed to start THEN there should be a prompt for others ... If someone says no,
+    // then the memory doesn't start") vestige_vote_confirm=1: in co-op, while the restoration list is open, the Yes of its confirm
+    // ("Restore this vestige?", Yes = 2) is turned into No (3) for this one call, so the game restores nothing yet and the list stays
+    // open (no hold, the dialog closes as with No); CoopNative.memvotereq "confirm" makes CoopProbe ask everyone, and after everyone
+    // agreed CoopProbe calls the list's own RestoreItem() (the game's restoration: parts, vestige, flags, memory). A no = nothing.
+    if (g_vest_vote_confirm && opt == 2 && coop_fresh() && restui_fresh() && s && readable(s + 0x20, 16)) {
+        uintptr_t code = *(uintptr_t *)(s + 0x20), locals = *(uintptr_t *)(s + 0x28);
+        uint8_t *at = NULL;
+        if (code && readable(code, 2) && *(uint8_t *)code == 0x24) at = (uint8_t *)code + 1;
+        else if (!code && locals && readable(locals, 1)) at = (uint8_t *)locals;
+        if (at) {
+            char rq[MAX_PATH + 32];
+            snprintf(rq, sizeof rq, "%sCoopNative.memvotereq", g_dir);
+            FILE *rf = fopen(rq, "w");
+            if (rf) { fputs("confirm\n", rf); fclose(rf); }
+            logf_("vestige vote: the restoration's Yes is answered No for now (nothing restored yet), everyone is asked first");
+            uint8_t was = *at;
+            *at = 3;
+            g_orig_decide_simple(ctx, stack, result);
+            if (code) *at = was;   // the Blueprint's own byte back (locals are this call's copy)
+            return;
+        }
+        logf_("vestige vote: the restoration's Yes could not be read as a constant -> the game restores as usual");
+    }
     g_orig_decide_simple(ctx, stack, result);
 }
 static volatile LONG g_tp_pending;
@@ -6130,7 +6157,21 @@ static int mz_patch(uintptr_t o, const char *nm) {
         for (size_t off = 0x80; off <= 0x180; off += 8)
             if (readable(o + off, 8) && *(uintptr_t *)(o + off) == MZ_PROCESS_INTERNAL) { g_mz_func_off = off; break; }
         if (g_mz_func_off) logf_("memory zones: UFunction::Func found at +0x%zX (%s)", g_mz_func_off, nm);
-        else { logf_("memory zones: no ProcessInternal pointer in %s -> left alone", nm); return -1; }
+        else {
+            logf_("memory zones: no ProcessInternal pointer in %s -> left alone", nm);
+            // (12-09: never found in any run, so the gate never attached) what the function holds there instead: its code pointers, once
+            static volatile LONG dumped;
+            if (!InterlockedExchange(&dumped, 1)) {
+                char line[700] = ""; size_t at = 0;
+                for (size_t off = 0x40; off <= 0x1F8 && at + 40 < sizeof line; off += 8) {
+                    if (!readable(o + off, 8)) continue;
+                    uintptr_t v = *(uintptr_t *)(o + off);
+                    if (v >= 0x140000000ULL && v < 0x160000000ULL) at += (size_t)snprintf(line + at, sizeof line - at, " +0x%zX=0x%llX", off, (unsigned long long)v);
+                }
+                logf_("memory zones: code pointers in that function object:%s", at ? line : " none");
+            }
+            return -1;
+        }
     }
     uintptr_t slot = o + g_mz_func_off;
     if (!readable(slot, 8)) return -1;
@@ -6201,13 +6242,9 @@ static DWORD WINAPI mz_thread(LPVOID unused) {
     for (;;) {
         Sleep(500);
         mz_take_list();
-        ULONGLONG m = g_memory_at;
-        if (!m || m == seen) continue;
-        seen = m;
-        // the memory's level streams in after PlayMemoryResidue: three looks
-        Sleep(1000); mz_scan("memory start +1 s");
-        Sleep(3000); mz_scan("memory start +4 s");
-        Sleep(6000); mz_scan("memory start +10 s");
+        // (12-09) the full object search (three passes after each memory start) never found a zone event in any run and each pass
+        // took 1-2 minutes reading names off the game thread: dropped; the list CoopProbe hands over (mz_take_list) is the way in
+        (void)seen;
     }
     return 0;
 }
