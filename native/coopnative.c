@@ -123,6 +123,7 @@ static volatile LONG g_arr_on;                     // arrival_sync=1 (both, defa
 static volatile uintptr_t g_bc_actor;              // the blood code scene's actor (ScenarioActor:TakeArticle)
 static volatile ULONGLONG g_bc_fadein_at;          // its closing fade began (ScenarioActor:LocalFadeInEx on it)
 static volatile LONG g_iface_guard;                // iface_guard (both, default on; 11-27): interface lookups on freed objects answer "none"
+static volatile LONG g_arrival_shown;               // (12-09) the join notice of this session was shown
 static volatile LONG g_quiet_arrival;              // quiet_arrival=1 (both, 11-27): "{guestname} has rushed over" / "You have come to the aid" only at the join
 static volatile LONG g_in_spawn_impl;              // inside the Mistle / menu teleport (RequestPlayerSpawnToCheckPoint impl)
 static volatile ULONGLONG g_quiet_until;
@@ -2092,11 +2093,16 @@ static uint8_t detour_multiplay(void *ctx) {
         ULONGLONG nq = GetTickCount64();
         // (11-27 21:41 owner: at the Home Base cutscene he got "You have come to the aid of" again) the session age was measured from
         // g_coop_at, which every "coop" line refreshes: never 90 s old. On his PC nothing else kept it quiet. Now from g_coop_since.
-        if (nq < g_quiet_until || (g_coop_on && g_coop_since && nq - g_coop_since > 90000)) {
+        // (12-09, owner: "'You have to come to the aid of...' still appears for the guest during cutscenes") the first 90 s of a
+        // session still let it through, and a tp straight to the boss puts the boss cutscenes (each re-creates his character) inside
+        // them. Now: shown once per session (the join), every later one skipped; reset when we play alone again ("coop 0").
+        if (nq < g_quiet_until || g_arrival_shown) {
             static volatile LONG qn;
             if (InterlockedIncrement(&qn) <= 30) logf_("arrival notice skipped (quiet_arrival: not the join)");
             return 0;
         }
+        InterlockedExchange(&g_arrival_shown, 1);
+        logf_("arrival notice shown (quiet_arrival: the join, once per session)");
     }
     // (11-27 15:09 both PCs crashed at the memory skip: "NumInCharacterSetup > 0") v5 had set the setup counter to 0 while 3
     // characters were still in setup (host 15:08:48.7, guest 15:08:55.1); when they finished at the memory end the counter went below 0.
@@ -3004,7 +3010,7 @@ static void run_command(char *buf) {
     } else if (strncmp(buf, "coop ", 5) == 0) {
         LONG on = buf[5] == '1', host = strstr(buf, "host") != NULL;
         if (on != g_coop_on || host != g_coop_host) logf_("co-op flag: %s", on ? (host ? "we host, guests here" : "we are a guest") : "alone");
-        if (!on) g_coop_since = 0; else if (!g_coop_on || !g_coop_since) g_coop_since = GetTickCount64();
+        if (!on) { g_coop_since = 0; InterlockedExchange(&g_arrival_shown, 0); } else if (!g_coop_on || !g_coop_since) g_coop_since = GetTickCount64();
         g_coop_on = on; g_coop_host = host; g_coop_at = GetTickCount64();
     } else if (strncmp(buf, "restui ", 7) == 0) {
         LONG on = buf[7] == '1', host = strstr(buf, "host") != NULL;
@@ -6968,12 +6974,17 @@ static DWORD WINAPI worker(LPVOID unused) {
     // Cleanup (2026-10-30, item 4): the pure log hooks (fade trace, GetPlayerController and the
     // IsPlayerPlayable logger) are installed only with diag_hooks=1; hooks that also fix something stay on (the late scenario hooks
     // find the museum actor and the memory end, the loading check holds v3)
+    // (12-09, owner: "is there a way we can check which loading screen type (black vs with tooltip etc) the host is using and
+    // mirror that for the guest?") fade_trace=1: the fade trace alone (all five UIHelper fade functions with usage and caller), log only
+    int fade_trace = 0;
     {
         char ini[4096];
-        g_diag_hooks = read_small_file("CoopNative.ini", ini, sizeof ini) && strstr(ini, "diag_hooks=1");
-        logf_("diag_hooks = %d", g_diag_hooks);
+        int have = read_small_file("CoopNative.ini", ini, sizeof ini);
+        g_diag_hooks = have && strstr(ini, "diag_hooks=1");
+        fade_trace = have && strstr(ini, "fade_trace=1") != NULL;
+        logf_("diag_hooks = %d, fade_trace = %d", g_diag_hooks, fade_trace);
     }
-    if (g_diag_hooks || g_seats_on) for (int i = 0; i < FADE_N; i++) if (g_diag_hooks || i == 1) install(g_fade_name[i], g_fade_addr[i], g_fade_expect[i], g_fade_det[i], (void **)&g_fade_orig[i]);
+    if (g_diag_hooks || g_seats_on || fade_trace) for (int i = 0; i < FADE_N; i++) if (g_diag_hooks || fade_trace || i == 1) install(g_fade_name[i], g_fade_addr[i], g_fade_expect[i], g_fade_det[i], (void **)&g_fade_orig[i]);
     for (int i = 0; i < SYNC_N; i++) install(g_sync_name[i], g_sync_addr[i], g_sync_expect[i], g_sync_det[i], (void **)&g_sync_orig[i]);
     install("InCharge", ADDR_IN_CHARGE,
             "\xE9\xDB\xEE\x94\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_in_charge, (void **)&g_orig_in_charge);

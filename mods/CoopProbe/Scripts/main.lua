@@ -4122,7 +4122,7 @@ function sgFlagLines(txt)
             if talk and not sgHostSent[sym] then
                 sgHostSent[sym] = true
                 local npc = talk:match("^BP_Scenario_(%a+)_talk") or "?"
-                pcall(fsToGuests, "CoopTalkPt:" .. sym .. ":" .. npc .. ":" .. talk .. ":" .. tostring(sgTalkSeen.path or ""))
+                pcall(fsToGuests, "CoopTalkPt:" .. sym .. ":" .. npc .. ":" .. talk .. ":" .. tostring(sgTalkSeen and sgTalkSeen.path or ""))
                 log(string.format("story gate: our conversation %s set %s (%s) -> the guests may hear it first", talk, sym, idx and ("main story point " .. idx) or "story flag"))
             elseif not talk and idx then
                 log(string.format("story gate: main story point %d (%s) set by %s, no conversation of ours -> not held", idx, sym, tostring(who)))
