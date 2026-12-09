@@ -117,6 +117,8 @@ lua_game_thread_loop=1
 lua_crash_lines=1
 crash_watch=1
 save_identity_guard=1
+; the guest saves whenever the host saves (a group rest, a quit), so his level, Haze, items and blood codes are kept; he loads where the group last rested
+guest_save=1
 net_rate_boost=1
 ; the unstuck key (set from seamless_coop_settings.ini, F8 in the kit)
 unstuck_key=F8
