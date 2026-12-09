@@ -3653,6 +3653,12 @@ function rsHbTick()
     -- visible" for a moment and was unloaded in the middle of coming back) the unload only runs while the memory runs: from the first
     -- sign of its end (the host's scene after it, the memory end) nothing is unloaded any more
     if h.stop then if not h.gcAt then rsHb = nil end; return end
+    -- (12-09 23:53 round: unloaded right at the memory start, a Home Base character still in setup held the game's appear lock with its
+    -- level gone -> "block forever", his memory character never appeared, both screens waited) only from our gate's go on: his
+    -- character has appeared then (the lock is free) and the memory runs; the host cannot have skipped yet
+    local st = arrRead()
+    if st == 1 or st == 2 then h.gate = true; return end
+    if not h.gate then return end
     if now - (h.chk or 0) < 0.3 then return end
     h.chk = now
     -- (12-09 23:24 round: the host skipped 3 s after the go and its return came before the unload 6 s after the go) each level the
