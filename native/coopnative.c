@@ -3182,9 +3182,14 @@ static void run_command(char *buf) {
             if (!(g_rsync_on && g_guest_restore)) { write_teleport_marker(nofade ? "start quiet nofade" : "start quiet"); InterlockedExchange(&g_tp_pending, 1); }
             logf_("vestige memory: the host enters the memory -> memory state on, guests follow like a group teleport%s", nofade ? " (no fade: a vote runs)" : "");
         } else if (strncmp(buf + 5, "tp", 2) == 0) {
-            write_teleport_marker("start quiet");
-            InterlockedExchange(&g_tp_pending, 1);
-            logf_("vestige memory: the host is teleported again -> guests follow like a group teleport");
+            // (12-09 23:02) with restore_sync + guest_restore the guest restore already moves him (it put him beside the host at 27.1 s,
+            // then this group teleport held him again, brought him a second time at 30.3 s and showed its loading screen)
+            if (g_rsync_on && g_guest_restore) logf_("vestige memory: the host is teleported again -> no group teleport (restore_sync: the guest restore moves him)");
+            else {
+                write_teleport_marker("start quiet");
+                InterlockedExchange(&g_tp_pending, 1);
+                logf_("vestige memory: the host is teleported again -> guests follow like a group teleport");
+            }
         } else if (strncmp(buf + 5, "end", 3) == 0) {
             relay_append("memend");
             logf_("vestige memory: the host left the memory -> memory state off");
@@ -6059,9 +6064,11 @@ static void note_cover(int i, void *ctx, void *usage) {
 // LoadStreamLevel, RequestPlayerSpawn) - a guest's own trip ran only on his PC (11-25: stuck on its loading screen). CoopProbe sends
 // "guestmem 1" right before RestoreItem; that component's loading screen is then not made, so its trip never starts; the host's
 // game makes the trip with his memory and his screen follows the host's (restore_sync).
+// (12-09 23:01 round: in every guest restoration since 22:00 his own trip ran next to the host's - the "guestmem 1" command reached
+// the plugin 40-550 ms after his RestoreItem had already made this loading screen, then SetPlaceToGoBack etc. on his PC.) A guest's
+// own trip is never wanted in co-op with guest_memory=1: blocked always, no command needed.
 static int guestmem_block(void *ctx) {
-    ULONGLONG at = g_guestmem_block_at;
-    if (!at || GetTickCount64() - at > 20000 || g_coop_host || !ctx || !readable((uintptr_t)ctx + 0x10, 8)) return 0;
+    if (!g_guest_mem || g_coop_host || !coop_fresh() || !ctx || !readable((uintptr_t)ctx + 0x10, 8)) return 0;
     uintptr_t cls = *(uintptr_t *)((uintptr_t)ctx + 0x10);
     if (!((g_restore_class && cls == g_restore_class) || class_name_is(cls, g_restore_name))) return 0;
     g_guestmem_block_at = 0;
@@ -6092,7 +6099,7 @@ static int fade_hold_take(void *ctx, void *caller, uintptr_t usage, uintptr_t fl
 #define FADE_DETOUR(i) static uint64_t fade_det_##i(void *a, void *b, void *c, void *d, void *e, void *f, void *g, void *h) { \
     uintptr_t ret = (uintptr_t)__builtin_return_address(0); \
     if (i == 1 && fade_hold_take(a, b, (uintptr_t)c, (uintptr_t)d)) return 0; \
-    if (i == 0 && g_guestmem_block_at && guestmem_block(a)) return 0; \
+    if (i == 0 && g_guest_mem && guestmem_block(a)) return 0; \
     if (i == 1) mem_lift_note(); \
     note_cover(i, a, c); \
     uint64_t r = g_fade_orig[i](a, b, c, d, e, f, g, h); \

@@ -3726,21 +3726,27 @@ function rsModeTick()
     -- (12-09 22:49 round: with the host's field type 3 his character had no animations and both weapons stayed visible) the memory
     -- field type itself is not copied: the Home Base mode (field 1, his animations work with it) with the host's HUD, menu and item
     -- values, then the game's own visibility calls (hbApplyLook: weapon, veil, mask) - on the other players' characters too
-    if g.last ~= ma then
-        local info = hbBaseInfo()
-        for _, f in ipairs({ "HeadUpDisplayType", "bCanFieldMenu", "UseItemType", "bCanDash", "bCanAttack", "bCanStep", "bWeaponVisibility" }) do
-            if g.info[f] ~= nil then info[f] = g.info[f] end
-        end
-        local ok, e = pcall(function() hlp:SetRestrictedActionInBaseInfo(me, info) end)
-        g.last = ma
-        log("restoration sync: memory look on our " .. name(me) .. " (Home Base mode with the host's HUD " .. tostring(info.HeadUpDisplayType) .. "): " .. (ok and "ok" or tostring(e):sub(1, 100)))
-        pcall(hbApplyLook, hlp, me)
+    -- (12-09 23:01 round: applied before the screen lifted, he still ran with his weapon out) only once the memory runs here (our
+    -- gate is over: the appearance is done), and once more 2 s later
+    local st = arrRead()
+    if st == 1 or st == 2 then g.gate = true; return end
+    if not g.gate then return end
+    g.liftAt = g.liftAt or now
+    local key = tostring(ma) .. (now - g.liftAt >= 2 and ":2" or ":1")
+    if g.last == key then return end
+    g.last = key
+    local info = hbBaseInfo()
+    for _, f in ipairs({ "HeadUpDisplayType", "LimitMoveType", "bCanFieldMenu", "UseItemType", "bCanDash", "bCanAttack", "bCanStep", "bWeaponVisibility" }) do
+        if g.info[f] ~= nil then info[f] = g.info[f] end
     end
-    g.others = g.others or {}
+    local ok, e = pcall(function() hlp:SetRestrictedActionInBaseInfo(me, info) end)
+    g.char = ma
+    log("restoration sync: memory look on our " .. name(me) .. " (Home Base mode with the host's HUD " .. tostring(info.HeadUpDisplayType) ..
+        ", walk limit " .. tostring(info.LimitMoveType) .. "; " .. key:sub(-1) .. "): " .. (ok and "ok" or tostring(e):sub(1, 100)))
+    pcall(hbApplyLook, hlp, me)
     for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
         local pa = valid(p) and try(function() return p:GetAddress() end)
-        if pa and pa ~= ma and not g.others[pa] then
-            g.others[pa] = true
+        if pa and pa ~= ma then
             local okw = pcall(function() hlp:OnAnimNotifyStateChangeVisibilityOfWeapon(p, false, 0.0) end)
             log("restoration sync: the weapon of " .. name(p) .. " hidden here as in the memory (" .. tostring(okw) .. ")")
         end
@@ -3821,7 +3827,7 @@ function rsModeIn(text)
         local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
         local ma = valid(me) and try(function() return me:GetAddress() end)
         local ok, e = "not needed (a new character)", nil
-        if ma and ma == g.last and valid(hlp) then ok, e = pcall(function() hlp:ClearRestrictedActionInBaseInfo(me) end) end
+        if ma and ma == g.char and valid(hlp) then ok, e = pcall(function() hlp:ClearRestrictedActionInBaseInfo(me) end) end
         log("restoration sync: the host's memory mode ended -> ours cleared as the game does (" .. tostring(ok) .. (e and (" " .. tostring(e):sub(1, 80)) or "") .. ")")
         return
     end
