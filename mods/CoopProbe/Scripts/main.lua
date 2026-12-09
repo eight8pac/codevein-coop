@@ -3715,7 +3715,7 @@ function rsModeTick()
         return
     end
     local g = rsModeGuest
-    if not g or now - g.chk < 1 then return end
+    if not g or g.ending or now - g.chk < 1 then return end
     g.chk = now
     local me = try(function() return localPC().Pawn end)
     if not (valid(me) and name(me):find("BP_Player_C", 1, true)) then return end
@@ -3725,6 +3725,37 @@ function rsModeTick()
     local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local ok, e = pcall(function() hlp:SetRestrictedActionInBaseInfo(me, g.info) end)
     if g.last ~= ma then g.last = ma; log("restoration sync: the host's memory mode set on our " .. name(me) .. " (was field " .. tostring(cur and cur.FieldType) .. "): " .. (ok and "ok" or tostring(e):sub(1, 100))) end
+end
+-- (12-09 owner: "when i skipped in the memory, he saw nothingness for a bit and then died") the host's memory ends and its level goes
+-- away under his old character before the host's move brings him back (old BP_Player_C_4 dead 22:18:49.27, new one 0.24 s
+-- before). At the first sign of the end (the host's memory skip, the host's scene after it, the memory end) his character is held
+-- where it is (as the teleport hold) until his new one is there, 20 s at most; the memory mode mirror stops then (the scene after
+-- the memory sets the Home Base mode itself).
+rsEndHold = nil
+function rsEndHoldStart(why)
+    if rsEndHold then return end
+    if rsModeGuest then rsModeGuest.ending = true end
+    local me = try(function() return localPC().Pawn end)
+    if not (valid(me) and name(me):find("BP_Player_C", 1, true)) then return end
+    local cm = try(function() return me.CharacterMovement end)
+    local ok = valid(cm) and pcall(function() cm:StopMovementImmediately(); cm:SetMovementMode(5, 0) end)
+    rsEndHold = { a = try(function() return me:GetAddress() end), at = os.clock() }
+    log("restoration sync: " .. why .. " -> our character " .. name(me) .. " held where it is until the host's move brings us (" .. tostring(ok) .. ")")
+end
+function rsEndHoldTick()
+    local h = rsEndHold
+    if not h then return end
+    local me = try(function() return localPC().Pawn end)
+    local ma = valid(me) and try(function() return me:GetAddress() end)
+    if ma and ma ~= h.a then rsEndHold = nil; log("restoration sync: our new character " .. name(me) .. " is here -> the hold ends") return end
+    local cm = valid(me) and try(function() return me.CharacterMovement end)
+    if os.clock() - h.at > 20 then
+        rsEndHold = nil
+        if valid(cm) and try(function() return cm.MovementMode end) == 5 then pcall(function() cm:SetMovementMode(1, 0) end) end
+        log("restoration sync: no new character within 20 s -> the hold ends")
+        return
+    end
+    if valid(cm) and try(function() return cm.MovementMode end) ~= 5 then pcall(function() cm:StopMovementImmediately(); cm:SetMovementMode(5, 0) end) end
 end
 function rsModeIn(text)
     if text == "CoopMemModeEnd" then
@@ -3859,6 +3890,7 @@ function gmTick()
     if gmComp and os.clock() - gmComp.at > 60 then vmCmd(string.format("unrootobj %X", gmComp.a)); gmComp = nil end
     pcall(rsHbTick)
     pcall(rsModeTick)
+    pcall(rsEndHoldTick)
 end
 function rvDecide(addr, yes, why)
     if rvConfirm then
@@ -6722,8 +6754,14 @@ function flowShareTick()
     for _, q in ipairs(flowQueue) do
         local cls = q.path:match("%.([^%.]+)$") or q.path
         local age = now - q.at
+        local rsm = rsMemAt and now - rsMemAt < 1800
         if flowOwn[cls] and math.abs(flowOwn[cls] - q.at) < 4 then
             log("story scene: " .. cls .. " -> our game started it itself, nothing to do")
+        elseif rsm and not flowRunning(cls, true) and not (flowSkipAt and flowSkipAt >= q.at) then
+            -- (12-09 SP study) after a restoration memory the follow-up (here e02430_0370 -> PlaySpecialPoly "Louis_M1") is what turns the
+            -- screen black over the trip back and plays the scene; his game never starts it itself there (his museum's end is not run)
+            log(string.format("story scene: %s from the host, the scene after the restoration memory -> started here at once (%.1f s)", cls, age))
+            pcall(flowGuestStart, q.path, cls)
         elseif age < 1.2 then
             keep[#keep + 1] = q
         elseif age > 8 then
@@ -8059,6 +8097,7 @@ pcall(function()
         local imv = text and text:match("^CoopIntroMesh:(.+)$")
         if imv and iniHas("memory_intro_guest=1") then pcall(introMeshFromHost, imv) end
         local flowPath = text and text:match("^CoopFlow:(.+)$")
+        if flowPath and rsMemAt and os.clock() - rsMemAt < 1800 then pcall(rsEndHoldStart, "the host's scene after the memory started") end
         if flowPath and iniHas("story_scene_share=1") then
             flowQueue[#flowQueue + 1] = { path = flowPath, at = os.clock() }
             flowHostSeenAt[flowPath:match("%.([^%.]+)$") or flowPath] = os.clock()
@@ -8613,6 +8652,7 @@ local function sceneRelay()
             -- (11-26 20:56) after the memory our character was let go in the air when our screen came back for the final scene (the
             -- host brings us only after it), fell and died: until we stand next to the host (3 minutes at most) the hold stays
             if text == "CoopMemoryEnd" then memEndHoldUntil = os.clock() + 180; memEndRelayAt = os.clock() end
+            if text == "CoopMemoryEnd" and rsMemAt then pcall(rsEndHoldStart, "the host's memory ended") end
             if text == "CoopMemoryEnd" and rsMemAt then rsMemAt = nil; vmCmd("rsmem 0"); log("restoration sync: the host's restoration memory ended -> our museum's end is ours again") end
             memRelayInside = text == "CoopMemoryStart" and os.clock() or nil
             if text == "CoopMemoryStart" then pcall(guestWalkRelease) end
@@ -8622,8 +8662,14 @@ local function sceneRelay()
                 log("guest save: the host's game saved -> ours saves too once our world has settled")
             else log("guest save: the host's game saved (guest_save off: ours does not)") end
         elseif text == "CoopSkip" or text:find("^CoopSkip:") then
-            flowSkipAt = os.clock()
             local hostCls, hostLis = text:match("^CoopSkip:([^|]*)|(.*)$")
+            -- (12-09 22:18:46) in a restoration memory the host's skip of the memory itself (its museum) came 6 ms after the host's follow-up
+            -- scene started, and that scene was then taken for one the host had already ended (not started here)
+            if rsMemAt and os.clock() - rsMemAt < 1800 and hostCls and hostCls:find("MuseumUtility", 1, true) then
+                pcall(rsEndHoldStart, "the host skipped the memory")
+            else
+                flowSkipAt = os.clock()
+            end
             local comp = FindFirstOf("SkipEventUIComponent")
             -- (11-29, the 11-28 08:28 round: the host's skip came 0.9 s late, after his cutscene had ended, and skipped his blood code
             -- screen; he went straight into the Home Base cutscene) skip_only_in_cutscene=1: the host's skip counts only while a cutscene
