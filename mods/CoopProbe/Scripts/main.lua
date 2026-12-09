@@ -3607,13 +3607,14 @@ end
 -- the game's RestoreItem runs. Both screens stay until both PCs are READY and his move is done (arrGateTick: rsync), then both lift
 -- and the memory's intro starts on both PCs with the go.
 rsync = nil
-function rsyncHostStart()
+function rsyncHostStart(mem)
     local pc = localPC()
     local a = valid(pc) and try(function() return pc:GetAddress() end)
     if not a then log("restoration sync: no controller of ours -> not armed") return end
     rsync = { at = os.clock() }
     rsModeHost = { at = os.clock() }
-    fsToGuests("CoopRestoreSync")
+    rsHostMemName = mem
+    fsToGuests("CoopRestoreSync" .. (mem and (":" .. mem) or ""))
     vmCmd(string.format("memgate %X 0", a))
     log("restoration sync: our gate armed, the guests are told to enter their loading screen -> the memory starts when both PCs are ready")
 end
@@ -3720,6 +3721,7 @@ function rsModeTick()
         elseif h.sent and t.FieldType ~= 3 then
             rsModeHost = nil
             rsFollowAt = now
+            if rsHostMemName then rsRewardWant = { mem = rsHostMemName, at = now }; rsHostMemName = nil end
             log("restoration sync: our memory mode ended (field " .. tostring(t.FieldType) .. ")")
         end
         return
@@ -3975,6 +3977,84 @@ function gmGuestRequest()
     vmLog("guest memory: " .. mem .. " (scene after it " .. tostring(afterPath and afterPath:match("%.([^%.]+)$")) .. ") sent to the host (" .. tostring(n) ..
           " message(s)); our list closed (" .. (okc and "ok" or tostring(ec):sub(1, 60)) .. "); the host's game starts it as its own restoration, nothing restored here")
 end
+-- (12-09 owner spec D: "if they had the vestige parts themselves and watched with, then they unlock/get the rewards of the vestige as
+-- well. If they already had it, nothing happens.") After a restoration memory each PC looks at its own player: the vestige of that
+-- memory (the restoration screen's own data: GetAllBloodCodeList -> GetBloodCodePieces -> Vestige / ResourceToRelease, matched by
+-- GetMemoryResidueName), not owned yet and its parts there (HasResource) -> the restoration's own steps without its trip, as
+-- RestoreItem does them: ConsumeResource, GainItem, SetGameProgress for each memory symbol, UpdateAllBloodCodeStatus - on a
+-- restoration component made for it. Once no scene plays here any more (3 minutes at most). Whoever restored through the screen
+-- already has it (RestoreItem ran) -> nothing.
+rsRewardWant, rsMemName, rsHostMemName = nil, nil, nil
+function rsMemOfList(w)
+    local piece = try(function() return w.CurrentBloodCodePiece end)
+    local info = piece and try(function() return piece.BloodCodePieceInfo end)
+    local vest = info and try(function() return info.Vestige end)
+    local comp = try(function() return w.CallerComponent end)
+    return (valid(comp) and vest) and try(function() return comp:GetMemoryResidueName(vest):ToString() end) or nil
+end
+function rsArr(a)
+    local out = {}
+    if a == nil then return out end
+    if type(a) == "table" then for _, x in ipairs(a) do out[#out + 1] = x end; return out end
+    pcall(function() a:ForEach(function(_, el) out[#out + 1] = el:get() end) end)
+    return out
+end
+function rsReward(mem)
+    local pc = localPC()
+    local me = valid(pc) and try(function() return pc.Pawn end) or nil
+    local cls = StaticFindObject(GM_COMP_CLASS)
+    if not valid(cls) then pcall(function() LoadAsset(GM_COMP_CLASS:match("^(.-)%.")) end); cls = StaticFindObject(GM_COMP_CLASS) end
+    if not (valid(pc) and valid(me) and valid(cls)) then log("rewards: " .. mem .. " -> no controller, character or restoration component class here") return end
+    local ok, comp = pcall(StaticConstructObject, cls, pc)
+    if not (ok and valid(comp)) then log("rewards: " .. mem .. " -> the restoration component could not be made (" .. tostring(comp):sub(1, 100) .. ")") return end
+    local vest, res, n = nil, nil, 0
+    for _, art in ipairs(rsArr(try(function() return comp:GetAllBloodCodeList() end))) do
+        for _, piece in ipairs(rsArr(try(function() return art:GetBloodCodePieces() end))) do
+            n = n + 1
+            local v = try(function() return piece.Vestige end)
+            local m = v and try(function() return comp:GetMemoryResidueName(v):ToString() end)
+            if m == mem then vest, res = v, try(function() return piece.ResourceToRelease end) end
+            if vest then break end
+        end
+        if vest then break end
+    end
+    if not vest then log("rewards: " .. mem .. " -> no vestige with this memory among our " .. n .. " blood code piece(s)") return end
+    local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local owned = valid(hlp) and try(function() return hlp:GetItemCount(me, vest) end) or 0
+    if (owned or 0) > 0 then log("rewards: " .. mem .. " -> we already have " .. name(vest) .. " (restored before) -> nothing") return end
+    local has = res and try(function() return comp:HasResource(res) end)
+    if not has then log("rewards: " .. mem .. " -> we do not have the parts for " .. name(vest) .. " -> nothing") return end
+    local okc, rc = pcall(function() return comp:ConsumeResource(res) end)
+    local okg, rg = pcall(function() return comp:GainItem(vest, 1) end)
+    local sym, nsym = {}, 0
+    local asm = StaticFindObject("/Script/Extensions.Default__AppSaveManager")
+    for _, x in ipairs(rsArr(try(function() return comp:GetMemoryResidueAdditionSymbols(vest) end))) do
+        nsym = nsym + 1
+        local oks = valid(asm) and pcall(function() asm:SetGameProgress(x, pc, true) end)
+        sym[#sym + 1] = tostring(try(function() return x:ToString() end) or x) .. (oks and "" or " (failed)")
+    end
+    pcall(function() comp:UpdateAllBloodCodeStatus() end)
+    log(string.format("rewards: %s -> we had the parts and watched: parts used %s, %s gained %s, %d memory symbol(s) set (%s)", mem,
+        okc and tostring(rc) or ("ERROR " .. tostring(rc):sub(1, 60)), name(vest), okg and tostring(rg) or ("ERROR " .. tostring(rg):sub(1, 60)),
+        nsym, table.concat(sym, ", "):sub(1, 160)))
+end
+function rsRewardTick()
+    local w = rsRewardWant
+    if not w then return end
+    local now = os.clock()
+    if now - w.at < 3 then return end
+    local busy = false
+    if now - w.at < 180 then
+        local pc = localPC()
+        local me = valid(pc) and try(function() return pc.Pawn end) or nil
+        local sm = StaticFindObject("/Script/Extensions.Default__ScenarioManager")
+        busy = not (valid(me) and name(me):find("BP_Player_C", 1, true)) or (valid(sm) and try(function() return sm:IsScenarioPlaying(me) end) == true)
+        if not busy then for _, sp in ipairs(FindAllOf("LevelSequencePlayer") or {}) do if valid(sp) and try(function() return sp:IsPlaying() end) then busy = true; break end end end
+    end
+    if busy then return end
+    rsRewardWant = nil
+    pcall(rsReward, w.mem)
+end
 function gmHostTrip(str)
     local mem, afterPath = str:match("^([^|]*)|?(.*)$")
     mem = mem or str
@@ -3998,7 +4078,7 @@ function gmHostTrip(str)
     if not ca then log("guest memory: " .. mem .. " -> the restoration component could not be made (" .. tostring(comp):sub(1, 120) .. "), no trip"); return end
     vmCmd(string.format("rootobj %X", ca))
     gmComp = { c = comp, a = ca, at = os.clock() }
-    if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncHostStart) end
+    if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncHostStart, mem) end
     local okj, ej = pcall(function() comp:JumpToMemory(FName(mem, 1)) end)
     log(string.format("guest memory: the guest's memory %s -> our trip with the restoration screen's own JumpToMemory on %s: %s (the scene after it, %s: %s)",
         mem, name(comp), okj and "started" or ("ERROR " .. tostring(ej):sub(1, 120)), tostring(afterPath ~= "" and afterPath:match("%.([^%.]+)$") or "-"),
@@ -4011,6 +4091,7 @@ function gmTick()
     pcall(rsModeTick)
     pcall(rsEndHoldTick)
     pcall(rsFlowTick)
+    pcall(rsRewardTick)
 end
 function rvDecide(addr, yes, why)
     if rvConfirm then
@@ -4021,7 +4102,10 @@ function rvDecide(addr, yes, why)
             return
         end
         if yes then
-            if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncHostStart) end
+            if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then
+                local lw = rvList()
+                pcall(rsyncHostStart, valid(lw) and rsMemOfList(lw) or nil)
+            end
             -- the restoration list is still open with the chosen vestige: the game's own restoration runs now (parts, vestige, flags, memory)
             local w = rvList()
             local ok, e = false, "no restoration list open"
@@ -7251,6 +7335,9 @@ function guestRestoreTick()
                     local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
                     local okb, eb = pcall(function() hlp:SetRestrictedActionInBaseInfo(g, hbBaseInfo()) end)
                     log("hb: Home Base mode on our copy of the guest's " .. name(g) .. " -> " .. (okb and "ok" or ("ERROR " .. tostring(eb):sub(1, 100))))
+                    -- (12-09 23:43, owner: on the host's screen he wore his memory clothes, veil on, no mask, after his respawn) the mode is
+                    -- only data; his own PC makes the game's visibility calls on his character, ours had none for our copy of it
+                    pcall(hbApplyLook, hlp, g)
                 end
             end
         end
@@ -7322,7 +7409,14 @@ function guestRestoreTick()
             for _, sp in ipairs(FindAllOf("LevelSequencePlayer") or {}) do
                 if valid(sp) and try(function() return sp:IsPlaying() end) then playing = true; break end
             end
+            -- (12-09 23:42 round: the memory level went away under his character while we waited; it fell for 2 s and died on landing
+            -- in Home Base) while we wait, his character is held where it is (as at the memory start); at the move its speed is cleared
+            if pa and not (ol and not playing) and valid(gm) and try(function() return gm.MovementMode end) ~= 5 then
+                pcall(function() gm:StopMovementImmediately() end); pcall(function() gm:SetMovementMode(5, 0) end)
+                if not e.memHeld then e.memHeld = true; log("guest restore: inside the memory " .. name(p) .. " held where it is until we can put him beside us") end
+            end
             if ol and pa and not playing then
+                if valid(gm) then pcall(function() gm:StopMovementImmediately() end) end
                 local yaw = try(function() return our:K2_GetActorRotation().Yaw end) or 0
                 local r = { Pitch = 0, Yaw = yaw, Roll = 0 }
                 local placed = "at our own spot"
@@ -8205,6 +8299,7 @@ pcall(function()
         end
         if text == "CoopMemModeEnd" or (text and text:find("^CoopMemMode:")) then pcall(rsModeIn, text) end
         if text and text:find("^CoopFlowEnd:") then rsFlowEnd = { cls = text:sub(13), at = os.clock() }; log("restoration sync: the host's " .. text:sub(13) .. " has ended") end
+        if text and text:find("^CoopRestoreSync:") then rsMemName = text:sub(17); text = "CoopRestoreSync" end
         if text == "CoopRestoreSync" then
             if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncGuestStart)
             else log("restoration sync: the host's memory starts, but restore_sync=1 / arrival_sync=1 is not set here -> no gate") end
@@ -8779,6 +8874,7 @@ local function sceneRelay()
             -- host brings us only after it), fell and died: until we stand next to the host (3 minutes at most) the hold stays
             if text == "CoopMemoryEnd" then memEndHoldUntil = os.clock() + 180; memEndRelayAt = os.clock() end
             if text == "CoopMemoryEnd" and rsMemAt then pcall(rsEndHoldStart, "the host's memory ended") end
+            if text == "CoopMemoryEnd" and rsMemName then rsRewardWant = { mem = rsMemName, at = os.clock() }; rsMemName = nil end
             if text == "CoopMemoryEnd" and rsMemAt then rsMemAt = nil; vmCmd("rsmem 0"); log("restoration sync: the host's restoration memory ended -> our museum's end is ours again") end
             memRelayInside = text == "CoopMemoryStart" and os.clock() or nil
             if text == "CoopMemoryStart" then pcall(guestWalkRelease) end
