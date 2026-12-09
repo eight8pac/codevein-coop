@@ -2160,6 +2160,25 @@ static uint8_t detour_multiplay(void *ctx) {
     // black. The callers are shared talk/menu code, not restoration-only, so they are answered only while a restoration is on (the
     // companion menu's "Restore vestiges" was allowed in the last 15 s, or the restoration screen is open); every other talk gets the
     // game's own co-op answer.
+    // (12-09, owner: "restore vestige is still greyed out and i cant press it", also at the companion before the Ridge boss) the
+    // rule below needed "Restore vestiges" to have been chosen, but that option is greyed out exactly by these checks: the game's
+    // option menu (setup 0x14713D390, choice 0x147143D60) asks IsOnlineMultiplay(<the menu's owner>) and greys every option the
+    // menu data marks "not in multiplayer" - so it could never be chosen (deadlock since 11-25). The owner object is the menu scene
+    // itself: for the companions' restoration menus (Io, Leda, Cyllene, Thebe, Themisto, relics: the class names CoopProbe registers)
+    // the host gets "not multiplayer" here, so the option is offered and the memory vote starts on choosing it. Louis's follower offer
+    // (his own talk scene, the 11-25 reason) and every other menu keep the game's answer; a guest only with guest_vestige=1.
+    if (r && g_vestige_keep && caller >= 0x14713D000ULL && caller < 0x147145000ULL && ctx && readable((uintptr_t)ctx + 0x10, 8) &&
+        (g_coop_host || g_guest_vestige)) {
+        uintptr_t mcls = *(uintptr_t *)((uintptr_t)ctx + 0x10);
+        LONG nn = g_vest_menu_names_n; if (nn > VEST_MENU_N) nn = VEST_MENU_N;
+        int menu = 0;
+        for (LONG i = 0; i < nn && !menu; i++) if (class_name_is(mcls, g_vest_menu_names[i])) menu = 1;
+        if (menu) {
+            static ULONGLONG lastm;
+            if (GetTickCount64() - lastm > 5000) { lastm = GetTickCount64(); logf_("vestige: a companion's restoration menu asked at 0x%llX -> \"not multiplayer\" (its options are offered)", (unsigned long long)caller); }
+            return 0;
+        }
+    }
     if (r && g_vestige_keep && caller >= 0x14713D000ULL && caller < 0x147145000ULL &&
         !((g_vest_menu_at && GetTickCount64() - g_vest_menu_at < 15000) || restui_fresh())) {
         static ULONGLONG lastskip;
