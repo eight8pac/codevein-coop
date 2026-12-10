@@ -1971,6 +1971,42 @@ function ptRosterTick(force)
     -- (12-10, first 3-player test: the third player's connection failed with "Server full." although the Steam lobby took him) the
     -- game's session caps the players itself: AGameSession::MaxPlayers is set to 2 while hosting, and the engine's login check
     -- refuses anyone beyond it. With max_players above 2 the host keeps that cap at max_players (checked every second).
+    -- ("Server full." research, host) the session's cap and the game mode's player count whenever they change; once: which functions
+    -- the game's session and game mode classes replace (CoopNative compares their vtables with the engine's base classes)
+    do
+        local gsx = FindFirstOf("AppGameSession")
+        local gm = FindFirstOf("BP_AppGameMode_C") or FindFirstOf("AppGameMode")
+        local mpx = valid(gsx) and try(function() return gsx.MaxPlayers end) or nil
+        local np = valid(gm) and try(function() return gm:GetNumPlayers() end) or nil
+        local sig = tostring(mpx) .. "/" .. tostring(np)
+        if sig ~= ptCapSig then ptCapSig = sig; log("party: the game session's cap is " .. tostring(mpx) .. " players, the game mode counts " .. tostring(np)) end
+        if not ptVtSent and valid(gsx) then
+            ptVtSent = true
+            local function addr(o) return valid(o) and try(function() return o:GetAddress() end) or nil end
+            local cg, bg = addr(StaticFindObject("/Script/Extensions.Default__AppGameSession")), addr(StaticFindObject("/Script/Engine.Default__GameSession"))
+            local cm, bm = addr(gm and try(function() return gm:GetClass():GetCDO() end)), addr(StaticFindObject("/Script/Engine.Default__GameModeBase"))
+            local cm2 = addr(StaticFindObject("/Script/Extensions.Default__AppGameMode"))
+            local bm2 = addr(StaticFindObject("/Script/Engine.Default__GameMode"))
+            if cg and bg then vmCmd(string.format("vtdiff %X %X 160 AppGameSession", cg, bg)) end
+            if cm2 and bm2 then vmCmd(string.format("vtdiff %X %X 260 AppGameMode-vs-GameMode", cm2, bm2)) end
+            if cm2 and bm then vmCmd(string.format("vtdiff %X %X 260 AppGameMode-vs-GameModeBase", cm2, bm)) end
+            log("party: vtable comparison asked (session " .. tostring(cg ~= nil) .. "/" .. tostring(bg ~= nil) .. ", game mode " .. tostring(cm2 ~= nil) .. "/" .. tostring(bm2 ~= nil) .. "/" .. tostring(bm ~= nil) .. ", BP game mode CDO " .. tostring(cm ~= nil) .. ")")
+        end
+    end
+    -- (12-10 17:16: the session's cap read 16 with one and two players, and AppGameSession replaces no engine function, yet the
+    -- third player got "Server full.") the engine's capacity check (AGameSession::AtCapacity) uses the console variable
+    -- net.MaxPlayersOverride instead of MaxPlayers whenever it is above 0. The host keeps it at max_players (every 2 s); the first
+    -- time its old value is printed to the engine log (CodeVein.log) by asking the console without a value.
+    if PT_MAX > 2 and os.clock() - (ptCvarAt or -100) >= 2 then
+        ptCvarAt = os.clock()
+        local ksl = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+        local pcx = localPC()
+        if valid(ksl) and valid(pcx) then
+            if not ptCvarAsked then ptCvarAsked = true; pcall(function() ksl:ExecuteConsoleCommand(pcx, "net.MaxPlayersOverride", pcx) end) end
+            local okc = pcall(function() ksl:ExecuteConsoleCommand(pcx, "net.MaxPlayersOverride " .. PT_MAX, pcx) end)
+            if not ptCvarLogged then ptCvarLogged = true; log("party: net.MaxPlayersOverride set to " .. PT_MAX .. " (the engine's capacity check) " .. tostring(okc)) end
+        end
+    end
     if PT_MAX > 2 then
         local gsn = FindFirstOf("AppGameSession")
         local mp = valid(gsn) and try(function() return gsn.MaxPlayers end) or nil
@@ -3273,6 +3309,13 @@ function testCommand(c)
             local after = try(function() return helper:GetItemCount(me, art) end)
             log("test: t_give " .. path .. " x" .. n .. " -> " .. (ok and "given" or ("ERROR " .. tostring(e):sub(1, 120))) .. " (count " .. tostring(before) .. " -> " .. tostring(after) .. ")")
         end
+    elseif c:find("^t_exec ") then
+        -- (12-10) a console command on our PC (its output, if any, goes to the engine log CodeVein.log)
+        local cmd = c:match("^t_exec%s+(.+)$")
+        local ksl = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+        local pcx = localPC()
+        local ok = cmd and valid(ksl) and valid(pcx) and pcall(function() ksl:ExecuteConsoleCommand(pcx, cmd, pcx) end)
+        log("test: console command '" .. tostring(cmd) .. "' -> " .. tostring(ok))
     elseif c:find("^t_call ") then
         local cls, fn = c:match("^t_call%s+(%S+)%s+(%S+)")
         local o = cls and FindFirstOf(cls)

@@ -3238,6 +3238,21 @@ static void run_command(char *buf) {
     } else if (strncmp(buf, "mydeath", 7) == 0) {
         g_own_death_at = GetTickCount64();
         logf_("coop keep: our character died -> the death end of co-op is blocked for 60 s");
+    } else if (strncmp(buf, "vtdiff ", 7) == 0) {
+        // (12-10, "Server full." research) two objects' vtables side by side: the slots where the first (the game's class) differs
+        // from the second (the engine's base class) are the functions the game replaces
+        unsigned long long oa = 0, ob = 0; int n = 0; char tag[48] = "";
+        if (sscanf(buf + 7, "%llx %llx %d %47s", &oa, &ob, &n, tag) >= 3 && oa && ob && n > 0 && n <= 400 && readable(oa, 8) && readable(ob, 8)) {
+            uintptr_t va = *(uintptr_t *)oa, vb = *(uintptr_t *)ob;
+            int diffs = 0;
+            logf_("vtdiff %s: vtable 0x%llX vs 0x%llX, %d slots", tag, (unsigned long long)va, (unsigned long long)vb, n);
+            for (int k = 0; k < n; k++) {
+                if (!readable(va + k * 8, 8) || !readable(vb + k * 8, 8)) break;
+                uintptr_t fa = ((uintptr_t *)va)[k], fb = ((uintptr_t *)vb)[k];
+                if (fa != fb && diffs++ < 80) logf_("vtdiff %s: slot %d (+0x%X): 0x%llX (ours) / 0x%llX (base)", tag, k, k * 8, (unsigned long long)fa, (unsigned long long)fb);
+            }
+            logf_("vtdiff %s: %d slot(s) differ", tag, diffs);
+        } else logf_("vtdiff: bad arguments or unreadable objects");
     } else if (strncmp(buf, "gameopen ", 9) == 0) {
         LONG v = atoi(buf + 9) ? 1 : 0;
         g_game_open_at = GetTickCount64();
@@ -3951,6 +3966,25 @@ static volatile ULONGLONG g_game_open_at;
 static int (*g_lp_num_fn)(void *, unsigned long long);
 static char g_pt_numpub[16], g_pt_numopen[16];
 static volatile LONG g_pt_lines;
+// (12-10 17:0x, first 3-player test: the third player got into the host's Steam lobby but his connection was refused with "Server
+// full.") The engine's login check (AGameSession::ApproveLogin 0x14EC0B870) asks the session's AtCapacity (vtable +0x610). The game's
+// AAppGameSession replaces it (stub 0x1407E3D50 -> 0x146D93050) with its own two-player rule; the engine's own AtCapacity (stub
+// 0x141DE5D20 -> 0x14EC0C230) compares the players with MaxPlayers or, when above 0, net.MaxPlayersOverride (CoopProbe keeps that at
+// max_players). With max_players above 2 the host answers with the engine's check: room up to max_players, no more.
+#define ADDR_APP_AT_CAPACITY 0x1407E3D50ULL
+#define ADDR_ENGINE_AT_CAPACITY 0x141DE5D20ULL
+typedef uint8_t (*atcap_fn)(void *session, uint8_t spectator);
+static atcap_fn g_orig_app_atcap;
+static uint8_t detour_app_atcap(void *session, uint8_t spectator) {
+    uint8_t game = g_orig_app_atcap(session, spectator);
+    if (g_max_players <= 2 || spectator) return game;
+    uint8_t eng = ((atcap_fn)ADDR_ENGINE_AT_CAPACITY)(session, spectator);
+    static volatile LONG lines;
+    if (InterlockedIncrement(&lines) <= 30)
+        logf_("party: a player wants in: the game's session says %s, the engine's check (max_players %ld) says %s -> %s",
+              game ? "full" : "room", (long)g_max_players, eng ? "full" : "room", eng ? "refused" : "let in");
+    return eng;
+}
 static int lp_members(unsigned long long lobby) {
     if (!lobby || !g_lp_mm || !g_lp_num_fn) return -1;
     return g_lp_num_fn(g_lp_mm, lobby);
@@ -7553,6 +7587,9 @@ static DWORD WINAPI worker(LPVOID unused) {
             if (mp > 2) logf_("party: max_players %d (seamless_coop_settings.ini)", mp);
         }
         if (g_lp_log_on || g_private_lobby || g_max_players > 2) CreateThread(NULL, 0, lp_thread, NULL, 0, NULL);   // (12-01) research for a third player
+        if (g_max_players > 2)   // (12-10) the game's own two-player capacity rule -> the engine's check with max_players
+            install("AppGameSession:AtCapacity", ADDR_APP_AT_CAPACITY, "\xE9\xFB\xF2\x5A\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC",
+                    (void *)detour_app_atcap, (void **)&g_orig_app_atcap);
         if (strstr(lini, "memory_zone_host=1")) { g_mz_on = 1; CreateThread(NULL, 0, mz_thread, NULL, 0, NULL); }   // (12-01) the host decides
         if (strstr(lini, "guest_save=1")) { g_guest_save_on = 1; CreateThread(NULL, 0, gs_window_thread, NULL, 0, NULL); }   // (12-09) the guest's leave save
         if (strstr(lini, "sound_log=1")) {   // (12-10) sound log during the boss watch
