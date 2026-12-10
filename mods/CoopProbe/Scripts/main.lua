@@ -10863,6 +10863,27 @@ do local f = io.open(OUTRO_PATH, "r"); if f then f:close(); os.remove(OUTRO_PATH
 -- volume without collision. His own logic switched walls back on before, hence the repetition.
 deadBossAreas, bossWallAt = {}, -1000
 function bossWallsOff()
+    -- (12-10) CoopNative names every boss area that starts on a guest's PC with its boss already beaten (the host's check): its walls
+    -- go off at once and stay off, like those of a boss he saw die (before: only those, so beaten bosses from the save kept their mist)
+    local bf = io.open(WIN64 .. "\\plugins\\CoopNative.arenabeaten", "r")
+    if bf then
+        local t = bf:read("*a") or ""; bf:close(); os.remove(WIN64 .. "\\plugins\\CoopNative.arenabeaten")
+        for hex in t:gmatch("%x+") do
+            local want = tonumber(hex, 16)
+            for _, a in ipairs(FindAllOf("BossAreaBase") or {}) do
+                if valid(a) and try(function() return a:GetAddress() end) == want then
+                    local al = try(function() return a:K2_GetActorLocation() end)
+                    local known = false
+                    for _, d in ipairs(deadBossAreas) do
+                        if al and (d.X - al.X) ^ 2 + (d.Y - al.Y) ^ 2 + (d.Z - al.Z) ^ 2 < 100 * 100 then known = true end
+                    end
+                    if al and not known then deadBossAreas[#deadBossAreas + 1] = { X = al.X, Y = al.Y, Z = al.Z } end
+                    log("boss door: " .. name(a) .. " started here with its boss beaten (the host's check) -> its walls go off" .. (known and " (known)" or ""))
+                    bossWallAt = -1000
+                end
+            end
+        end
+    end
     if #deadBossAreas == 0 or os.clock() - bossWallAt < 1 then return end
     bossWallAt = os.clock()
     for _, w in ipairs(FindAllOf("BossWallBase") or {}) do

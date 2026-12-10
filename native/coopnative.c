@@ -1428,8 +1428,32 @@ static void detour_arena_bp(void *arena) {
             hid++;
         }
     }
-    logf_("boss arena: %s began play on our PC (role %u): \"%s\" already reached (the check the host's arena runs) -> marked beaten, %d pre-fight model(s) hidden at its start and kept hidden, as the host's game has them gone",
-          an, role, sym, hid);
+    // (12-10 round 2: no figures any more, but the fog walls still showed - no collision) the arena's walls (Walls +0x5D8,
+    // ABossWallBase: BlockWall +0x380, MistWall +0x388): the mist is hidden here in the same step and guarded like the models;
+    // CoopProbe then switches them off with the game's own setters (its boss-door routine of 11-03, which so far only knew bosses
+    // he saw die in this run) - told through CoopNative.arenabeaten
+    int walls = 0;
+    uintptr_t wd = readable(a + 0x5D8, 0x10) ? *(uintptr_t *)(a + 0x5D8) : 0;
+    int wn = wd ? *(int *)(a + 0x5E0) : 0;
+    if (wn > 0 && wn < 32 && readable(wd, (size_t)wn * 8)) {
+        for (int i = 0; i < wn; i++) {
+            uintptr_t wl = ((uintptr_t *)wd)[i];
+            if (!obj_alive(wl) || !readable(wl + 0x388, 8)) continue;
+            uintptr_t mist = *(uintptr_t *)(wl + 0x388);
+            if (!obj_alive(mist) || !readable(*(uintptr_t *)mist + 0x2C0, 8)) continue;
+            for (int j = 0; j < ARENA_GUARD_N; j++) {
+                if (!g_arena_guard[j] || !obj_alive(g_arena_guard[j]) || j == ARENA_GUARD_N - 1) { g_arena_guard[j] = mist; break; }
+            }
+            ((void (*)(void *, uint8_t))(*(void ***)mist)[0x2C0 / 8])((void *)mist, 1);
+            walls++;
+        }
+    }
+    char bp[MAX_PATH + 32];
+    snprintf(bp, sizeof bp, "%sCoopNative.arenabeaten", g_dir);
+    FILE *bf = fopen(bp, "a");
+    if (bf) { fprintf(bf, "%llX\n", (unsigned long long)a); fclose(bf); }
+    logf_("boss arena: %s began play on our PC (role %u): \"%s\" already reached (the check the host's arena runs) -> marked beaten, %d pre-fight model(s) and %d wall mist(s) hidden at its start and kept hidden, as the host's game has them gone",
+          an, role, sym, hid, walls);
 }
 
 // Game-thread pump (2026-10-30, after the Lies of P study, which drains its queue from a hooked engine tick): UGameEngine::Tick
