@@ -1830,6 +1830,14 @@ function ptPawn(key)
     return valid(q) and q or nil
 end
 function ptCount() local n = 0; for _ in pairs(ptRoster) do n = n + 1 end; return n end
+-- (12-10) more than one guest in the session (host: the roster; a guest's PC: the roster the host sent). Guest-side changes run
+-- only then, so a two-player session takes exactly the old paths
+function ptMulti()
+    if next(ptRoster) then return ptCount() > 1 end
+    local n = 0
+    for _ in pairs(ptPeers or {}) do n = n + 1 end
+    return n > 1
+end
 function ptSlotSide(slot) return ({ 1, -1, 2, -2 })[slot or 1] or 1 end
 function ptSide(c) local e = ptRoster[ptKeyOf(c) or ""]; return ptSlotSide(e and e.slot) end
 function ptMySide() return ptSlotSide(ptMySlot) end
@@ -1953,7 +1961,7 @@ function ptRosterTick(force)
         if next(ptRoster) then ptRoster, ptComp, ptSig = {}, {}, "" end
         if now - ptHostAt >= 2 then
             ptHostAt = now
-            local h = hostCharacter()
+            local h = ptMulti() and hostCharacter() or nil
             local ha = valid(h) and try(function() return h:GetAddress() end) or nil
             local hs = ha and string.format("%X", ha) or "0"
             if hs ~= ptHostSent then ptHostSent = hs; vmCmd("hostchar " .. hs) end
@@ -1994,7 +2002,9 @@ function ptRosterTick(force)
         end
     end
     for k, e in pairs(ptRoster) do
-        if not seen[k] then
+        if seen[k] then e.missingAt = nil
+        elseif not e.missingAt then e.missingAt = now
+        elseif now - e.missingAt >= 5 then
             ptRoster[k] = nil
             changed = true
             for _, t in pairs(ptRep) do t[k] = nil end
@@ -8490,6 +8500,14 @@ local function keepDying(rested)
                 if ps then openPs[ps] = true end
             end
             local anyOpen = next(openPs) ~= nil
+            if anyOpen then
+                local matched = false
+                for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
+                    local qps = valid(q) and try(function() return q.PlayerState:GetAddress() end)
+                    if qps and openPs[qps] then matched = true; break end
+                end
+                if not matched then anyOpen = false end
+            end
             for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
                 local a = valid(p) and p ~= mine and try(function() return p:GetAddress() end)
                 local pps = anyOpen and valid(p) and try(function() return p.PlayerState:GetAddress() end) or nil
@@ -8805,7 +8823,7 @@ local function guestTeleportFade()
     local mineName = valid(mine) and name(mine) or nil
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     -- (12-10, party framework) with two guests there are two other characters: the game's own host lookup first
-    local host = hostCharacter()
+    local host = ptMulti() and hostCharacter() or nil
     if not valid(host) then
         for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
             if valid(p) and name(p) ~= mineName then host = p end
@@ -10329,9 +10347,11 @@ function fsOther(host)
         local g = fsGuests()[1]
         return g and try(function() return g.Pawn end) or nil
     end
-    -- (12-10) a guest's PC: the seat messages come from the host, so "the other player" is the host's character
-    local hc = hostCharacter()
-    if hc then return hc end
+    -- (12-10) a guest's PC with two guests: the seat messages come from the host, so "the other player" is the host's character
+    if ptMulti() then
+        local hc = hostCharacter()
+        if hc then return hc end
+    end
     local pc = localPC()
     local mine = valid(fsMyChar) and fsMyChar or (valid(pc) and try(function() return pc.Pawn end) or nil)
     local ma = valid(mine) and try(function() return mine:GetAddress() end)
@@ -11607,7 +11627,7 @@ function unstuckTick(world)
     local pc = localPC()
     local me = valid(pc) and try(function() return pc.Pawn end) or nil
     local ma = valid(me) and try(function() return me:GetAddress() end) or nil
-    local hostP = hostCharacter()
+    local hostP = ptMulti() and hostCharacter() or nil
     if not valid(hostP) then
         for _, b in ipairs(FindAllOf("BP_Player_C") or {}) do
             if valid(b) and try(function() return b:GetAddress() end) ~= ma then hostP = b; break end

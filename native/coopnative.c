@@ -6643,10 +6643,11 @@ static int mz_host_char(uintptr_t o, void *wctx) {
     // (12-10, party framework) on a guest's PC the host's character and another guest's are both simulated proxies (role 1): only
     // the host's counts. The game's own lookup at this very moment (CharacterHelper:GetHostActor through our guard, which answers
     // "none" for a replaced character - memory starts re-create it), else CoopProbe's last report ("hostchar"), else any role 1
-    if (role == 1) {
+    // Only with two or more guests (CoopProbe sends a "hostchar" then, "0" with one guest): two players keep the old rule exactly.
+    if (role == 1 && g_host_char) {
         uintptr_t h = wctx ? ((uintptr_t (*)(void *))ADDR_GET_HOST_ACTOR)(wctx) : 0;
         if (h && ac_is_obj(h)) return o == h;
-        if (g_host_char && !actor_gone(g_host_char)) return o == g_host_char;
+        if (!actor_gone(g_host_char)) return o == g_host_char;
         return 1;
     }
     return role == 3 ? remote != 2 : role == 1;
