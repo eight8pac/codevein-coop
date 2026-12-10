@@ -4017,33 +4017,53 @@ function rsReward(mem)
     -- script cannot call on the article) the restoration screen's own list instead: GetAllRestorableBloodCodePieceInfoList(PersonageId)
     -- (WDT_RestorationList:GetAvailablePieceList; entries {BloodCodeArticle, BloodCodePieceInfo{Vestige, ResourceToRelease, ...}}), for
     -- every companion id, as we do not know which companion's list holds this vestige
-    local vest, res, n, ids = nil, nil, 0, {}
+    -- (12-10 10:44: the list came (his 2 pieces at id 4) but nothing matched; the entries were read after the iteration) each entry is
+    -- read while the list is iterated, and every entry is logged (vestige, its memory name)
+    local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local vest, n, ids, seen, outcome, okc, rc, okg, rg = nil, 0, {}, {}, nil, false, nil, false, nil
     for id = 0, 31 do
-        local list = rsArr(try(function() return comp:GetAllRestorableBloodCodePieceInfoList(id) end))
-        if #list > 0 then ids[#ids + 1] = id .. ":" .. #list end
-        for _, e in ipairs(list) do
-            n = n + 1
-            local info = try(function() return e.BloodCodePieceInfo end)
-            local v = info and try(function() return info.Vestige end)
-            local m = valid(v) and try(function() return comp:GetMemoryResidueName(v):ToString() end)
-            if m == mem then vest, res = v, try(function() return info.ResourceToRelease end); break end
+        local arr = try(function() return comp:GetAllRestorableBloodCodePieceInfoList(id) end)
+        local cnt = 0
+        if arr ~= nil then
+            pcall(function() arr:ForEach(function(_, el)
+                cnt = cnt + 1; n = n + 1
+                if vest then return end
+                local e = el:get()
+                local info = try(function() return e.BloodCodePieceInfo end)
+                local v = info and try(function() return info.Vestige end)
+                local m = valid(v) and try(function() return comp:GetMemoryResidueName(v):ToString() end) or nil
+                if #seen < 8 then seen[#seen + 1] = string.format("%d:%s=%s", id, valid(v) and name(v) or tostring(v), tostring(m)) end
+                if m == mem then
+                    -- the parts data is part of this temporary list: checked and used right here
+                    vest = v
+                    local owned = valid(hlp) and try(function() return hlp:GetItemCount(me, v) end) or 0
+                    if (owned or 0) > 0 then outcome = "owned"; return end
+                    local res = try(function() return info.ResourceToRelease end)
+                    local has = res and try(function() return comp:HasResource(res) end)
+                    if not has then outcome = "noparts"; return end
+                    okc, rc = pcall(function() return comp:ConsumeResource(res) end)
+                    okg, rg = pcall(function() return comp:GainItem(v, 1) end)
+                    outcome = "given"
+                end
+            end) end)
         end
+        if cnt > 0 then ids[#ids + 1] = id .. ":" .. cnt end
         if vest then break end
     end
+    log("rewards: " .. mem .. " -> restorable pieces seen: " .. table.concat(seen, ", "))
     if not vest then log("rewards: " .. mem .. " -> no vestige with this memory among our " .. n .. " restorable piece(s) (lists " .. table.concat(ids, " ") .. ")") return end
-    local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
-    local owned = valid(hlp) and try(function() return hlp:GetItemCount(me, vest) end) or 0
-    if (owned or 0) > 0 then log("rewards: " .. mem .. " -> we already have " .. name(vest) .. " (restored before) -> nothing") return end
-    local has = res and try(function() return comp:HasResource(res) end)
-    if not has then log("rewards: " .. mem .. " -> we do not have the parts for " .. name(vest) .. " -> nothing") return end
-    local okc, rc = pcall(function() return comp:ConsumeResource(res) end)
-    local okg, rg = pcall(function() return comp:GainItem(vest, 1) end)
+    if outcome == "owned" then log("rewards: " .. mem .. " -> we already have " .. name(vest) .. " (restored before) -> nothing") return end
+    if outcome == "noparts" then log("rewards: " .. mem .. " -> we do not have the parts for " .. name(vest) .. " -> nothing") return end
     local sym, nsym = {}, 0
     local asm = StaticFindObject("/Script/Extensions.Default__AppSaveManager")
-    for _, x in ipairs(rsArr(try(function() return comp:GetMemoryResidueAdditionSymbols(vest) end))) do
-        nsym = nsym + 1
-        local oks = valid(asm) and pcall(function() asm:SetGameProgress(x, pc, true) end)
-        sym[#sym + 1] = tostring(try(function() return x:ToString() end) or x) .. (oks and "" or " (failed)")
+    local syms = try(function() return comp:GetMemoryResidueAdditionSymbols(vest) end)
+    if syms ~= nil then
+        pcall(function() syms:ForEach(function(_, el)
+            local x = el:get()
+            nsym = nsym + 1
+            local oks = valid(asm) and pcall(function() asm:SetGameProgress(x, pc, true) end)
+            sym[#sym + 1] = tostring(try(function() return x:ToString() end) or x) .. (oks and "" or " (failed)")
+        end) end)
     end
     pcall(function() comp:UpdateAllBloodCodeStatus() end)
     log(string.format("rewards: %s -> we had the parts and watched: parts used %s, %s gained %s, %d memory symbol(s) set (%s)", mem,
