@@ -2052,6 +2052,109 @@ function hostCharacter()
     end
     return n == 1 and other or nil
 end
+-- ---- A bar for the other players (12-10, owner: "the chosen partner of the host has an identical ui element of that of a guest,
+-- with the guest being above him. is it possible to add another ... equidistant from each other? ... use the partner + guest's ui
+-- elements as reference for a guest + guest, just higher") ----
+-- The HUD (WDT_PlayerIndicator_C) has two fixed bars of one class (WDT_NPCIndicatorPageFixPosition_C): WDT_BuddyIndicator (the AI
+-- partner) and WDT_GuestIndicator above it, both fed by the game (name, health, downed). With more than one other player the game has
+-- no place for the second one. Each PC makes one more bar of the same class in the same panel, placed above the guest bar by the
+-- same step as from the partner bar to the guest bar, and feeds it with the other player the game's guest bar does not show (its
+-- Name text tells which one): name, health, downed. Only with two or more guests (ptMulti), or with the test command "t_bar".
+pbBar, pbAt, pbForce, pbShown, pbErrAt, pbLogged = nil, -1000, false, nil, -1000, false
+function pbVec(v) return v and { X = v.X, Y = v.Y } or nil end
+function pbOthers()
+    local pc = localPC()
+    local mine = valid(pc) and try(function() return pc.Pawn:GetAddress() end) or nil
+    local byName = {}
+    for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
+        if valid(q) and not name(q):find("Default__", 1, true) and try(function() return q:GetAddress() end) ~= mine then
+            local n = try(function() return q.PlayerState.PlayerName:ToString() end)
+            if type(n) == "string" and n ~= "" then byName[n] = q end   -- one character per player (the newest object wins)
+        end
+    end
+    local names = {}
+    for n in pairs(byName) do names[#names + 1] = n end
+    table.sort(names)
+    return names, byName
+end
+function pbMake(hud, gi, bi)
+    local wbl = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+    local cls = try(function() return gi:GetClass() end)
+    local pc = localPC()
+    local w = (valid(wbl) and valid(cls) and valid(pc)) and try(function() return wbl:Create(pc, cls, pc) end) or nil
+    local panel = valid(w) and try(function() return gi:GetParent() end) or nil
+    local slot = valid(panel) and try(function() return panel:AddChildToCanvas(w) end) or nil
+    if not (valid(w) and valid(slot)) then
+        if os.clock() - pbErrAt > 30 then pbErrAt = os.clock(); log("player bar: could not make the extra bar (widget " .. tostring(valid(w)) .. ", panel " .. tostring(valid(panel)) .. ", slot " .. tostring(valid(slot)) .. ")") end
+        return nil
+    end
+    -- the page's own place: as the guest bar's; the step between the partner's and the guest's bar decides where ours goes
+    local gs, bs = try(function() return gi.Slot end), try(function() return bi.Slot end)
+    local gp, bp = valid(gs) and pbVec(try(function() return gs:GetPosition() end)), valid(bs) and pbVec(try(function() return bs:GetPosition() end))
+    pcall(function() slot:SetAnchors(gs:GetAnchors()) end)
+    pcall(function() slot:SetAlignment(gs:GetAlignment()) end)
+    pcall(function() slot:SetAutoSize(gs:GetAutoSize()) end)
+    pcall(function() slot:SetSize(gs:GetSize()) end)
+    pcall(function() slot:SetZOrder(gs:GetZOrder()) end)
+    local gpc = try(function() return gi.WDT_NPCIndicatorFixPositionPiece.Slot end)
+    local bpc = try(function() return bi.WDT_NPCIndicatorFixPositionPiece.Slot end)
+    local gpp, bpp = valid(gpc) and pbVec(try(function() return gpc:GetPosition() end)), valid(bpc) and pbVec(try(function() return bpc:GetPosition() end))
+    local how
+    if gp and bp and (math.abs(gp.X - bp.X) > 1 or math.abs(gp.Y - bp.Y) > 1) then
+        pcall(function() slot:SetPosition({ X = gp.X + (gp.X - bp.X), Y = gp.Y + (gp.Y - bp.Y) }) end)
+        how = string.format("page at %.0f,%.0f (guest %.0f,%.0f, partner %.0f,%.0f)", gp.X + (gp.X - bp.X), gp.Y + (gp.Y - bp.Y), gp.X, gp.Y, bp.X, bp.Y)
+    else
+        if gp then pcall(function() slot:SetPosition(gp) end) end
+        local opc = try(function() return w.WDT_NPCIndicatorFixPositionPiece.Slot end)
+        if gpp and bpp and valid(opc) then
+            pcall(function() opc:SetPosition({ X = gpp.X + (gpp.X - bpp.X), Y = gpp.Y + (gpp.Y - bpp.Y) }) end)
+            how = string.format("inner bar at %.0f,%.0f (guest %.0f,%.0f, partner %.0f,%.0f)", gpp.X + (gpp.X - bpp.X), gpp.Y + (gpp.Y - bpp.Y), gpp.X, gpp.Y, bpp.X, bpp.Y)
+        else
+            how = "no positions readable (guest page " .. tostring(gp ~= nil) .. ", pieces " .. tostring(gpp ~= nil) .. "/" .. tostring(bpp ~= nil) .. ")"
+        end
+    end
+    log("player bar: extra bar made above the guest bar: " .. how)
+    return w
+end
+function pbTick()
+    local want = pbForce or ptMulti()
+    if not want then
+        if valid(pbBar) and pbShown then pcall(function() pbBar:SetVisibility(1) end); pbShown = nil end
+        return
+    end
+    local now = os.clock()
+    if now - pbAt < 0.25 then return end
+    pbAt = now
+    local hud = FindFirstOf("WDT_PlayerIndicator_C")
+    if not valid(hud) then return end
+    local gi, bi = try(function() return hud.WDT_GuestIndicator end), try(function() return hud.WDT_BuddyIndicator end)
+    if not (valid(gi) and valid(bi)) then return end
+    if not valid(pbBar) then pbBar = pbMake(hud, gi, bi); pbShown = nil; if not valid(pbBar) then return end end
+    local names, byName = pbOthers()
+    local shown = try(function() return gi.WDT_NPCIndicatorFixPositionPiece.Name:GetText():ToString() end)
+    local pick
+    if pbForce and #names == 1 then pick = names[1]
+    else
+        for i = #names, 1, -1 do if names[i] ~= shown then pick = names[i]; break end end
+    end
+    local q = pick and byName[pick] or nil
+    local giVis = try(function() return gi:GetVisibility() end)
+    if not valid(q) or giVis == 1 or giVis == 2 then
+        if pbShown then pcall(function() pbBar:SetVisibility(1) end); pbShown = nil end
+        return
+    end
+    if pbShown ~= pick then
+        pbShown = pick
+        pcall(function() pbBar:SetVisibility(4) end)
+        pcall(function() pbBar:UpdateCharacterNameIndicator(FText(pick)) end)
+        log("player bar: the extra bar shows " .. pick .. " (the game's guest bar shows " .. tostring(shown) .. ")")
+    end
+    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local hp, mx = try(function() return helper:GetHealth(q) end), try(function() return helper:GetMaxHealth(q) end)
+    if type(hp) == "number" and type(mx) == "number" and mx > 0 then pcall(function() pbBar:UpdateHPIndicator(hp, mx) end) end
+    local down = try(function() return helper:IsDying(q) end) == true or try(function() return helper:IsDowned(q) end) == true
+    if down ~= pbDown then pbDown = down; pcall(function() pbBar:ShowDyingIndicator(down) end) end
+end
 function voteGuests()
     local out = {}
     for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
@@ -3088,6 +3191,12 @@ function testCommand(c)
     if c == "uidump" then uiDump(); return end
     local me, loc = tcMe()
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    if c == "t_bar" then
+        -- (12-10) the extra player bar with two players: shows the one other player above the guest bar (to check its place and look)
+        pbForce = not pbForce
+        log("test: extra player bar " .. (pbForce and "on (shows the other player above the guest bar)" or "off"))
+        return
+    end
     if c == "t_status" then
         local players, enemies, alive = 0, 0, 0
         for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do if valid(p) then players = players + 1 end end
@@ -8117,6 +8226,7 @@ local function groupTeleport()
     pcall(itemCensusTick)
     pcall(soloTick)
     pcall(ptRosterTick)
+    pcall(pbTick)
     pcall(voteTick)
     pcall(droppedRpcTick)
     pcall(tgSettleTick)
