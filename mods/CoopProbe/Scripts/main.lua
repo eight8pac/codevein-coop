@@ -11404,8 +11404,8 @@ function bossWatchStart(why)
     bwUntil, bwStart, bwNext, bwSeen, bwAreas, bwBusy, bwSk = os.clock() + 12, os.clock(), 0, {}, {}, {}, {}
     bwArenaLevels = bwArenaLevels or {}
     log("boss watch: on for 12 s (" .. why .. ")")
-    pcall(bwSoundHooks)
-    bwSounds = 0
+    -- (12-10 12:07: the UE4SS hooks on the Wwise post functions crashed the host inside UE4SS) the sound log is CoopNative's now
+    tgCmd("soundlog 12")
 end
 -- (12-10, owner: on his PC "he could still hear the boss approaching (or a monster attacking for a split second)" at the rests) every
 -- sound a Blueprint posts during the boss watch is logged with its event and actor (sounds started from C++ code, e.g. animation
@@ -11419,6 +11419,7 @@ function bwSoundLog(kind, ev, actor)
     log(string.format("boss watch: +%.2f s sound %s %s on %s", os.clock() - bwStart, kind, tostring(en), valid(a) and (name(a) .. " (level " .. bwLevel(a) .. ")") or "-"))
 end
 function bwSoundHooks()
+    if true then return end   -- (12-10 12:07) retired: crashed the host inside UE4SS; CoopNative logs the sounds (sound_log=1)
     if bwSoundHooked then return end
     bwSoundHooked = true
     local n = 0

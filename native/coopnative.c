@@ -1359,6 +1359,34 @@ static arena_bp_fn g_orig_arena_bp;
 // it is marked beaten (bIsBossDefeated +0x3E6), its pre-fight models are hidden, and for 30 s any call that would show one of them
 // again (AActor::SetActorHiddenInGame, the vtable +0x2C0 target, hooked once at the first such arena) is refused and logged with
 // its caller - the host's game has them gone. ABossAreaBase is the one class of every boss area in the game.
+// (12-10, owner: on the guest's PC "he could still hear the boss approaching" at rests) sound log, sound_log=1: while CoopProbe's
+// boss watch runs ("soundlog <s>"), every Wwise event posted through UAkComponent::PostAkEvent (impl 0x154BD9CA0) or
+// UAkGameplayStatics::PostEvent (impl 0x154BDB290) is logged with its event and owner. (The first try, UE4SS RegisterHook on the
+// same functions from Lua, crashed the host inside UE4SS when the player's Mistle animation posted its sound.)
+static volatile ULONGLONG g_soundlog_until, g_soundlog_from;
+static volatile LONG g_soundlog_n;
+typedef int64_t (*ak8_fn)(void *, void *, void *, void *, void *, void *, void *, void *);
+static ak8_fn g_orig_ak_comp_post, g_orig_ak_static_post;
+static void soundlog_line(const char *kind, void *ev, uintptr_t owner) {
+    ULONGLONG now = GetTickCount64();
+    if (!g_soundlog_until || now > g_soundlog_until || InterlockedIncrement(&g_soundlog_n) > 80) return;
+    char en[96] = "?", on[96] = "-";
+    if (ev && obj_alive((uintptr_t)ev)) mz_name((uintptr_t)ev, en, sizeof en);
+    if (owner && obj_alive(owner)) mz_name(owner, on, sizeof on);
+    logf_("sound: +%.2f s %s %s on %s", (now - g_soundlog_from) / 1000.0, kind, en, on);
+}
+static int64_t detour_ak_comp_post(void *self, void *ev, void *c, void *d, void *e, void *f, void *g, void *h) {
+    if (g_soundlog_until) {
+        uintptr_t comp = (uintptr_t)self, owner = 0;
+        if (comp && readable(comp + 0x20, 8)) owner = *(uintptr_t *)(comp + 0x20);   // UObject outer = the component's actor
+        soundlog_line("PostAkEvent", ev, owner);
+    }
+    return g_orig_ak_comp_post(self, ev, c, d, e, f, g, h);
+}
+static int64_t detour_ak_static_post(void *ev, void *actor, void *c, void *d, void *e, void *f, void *g, void *h) {
+    if (g_soundlog_until) soundlog_line("PostEvent", ev, (uintptr_t)actor);
+    return g_orig_ak_static_post(ev, actor, c, d, e, f, g, h);
+}
 #define ARENA_GUARD_N 16
 static volatile uintptr_t g_arena_guard[ARENA_GUARD_N];
 static volatile ULONGLONG g_arena_guard_at;
@@ -3214,6 +3242,11 @@ static void run_command(char *buf) {
         if (g_tg_ini) fcbcguard_cmd((uintptr_t)a);
     } else if (strcmp(buf, "traitscan") == 0) {
         trait_scan();
+    } else if (strncmp(buf, "soundlog ", 9) == 0) {
+        int sec = atoi(buf + 9);
+        g_soundlog_from = GetTickCount64(); g_soundlog_n = 0;
+        g_soundlog_until = sec > 0 ? g_soundlog_from + (ULONGLONG)sec * 1000 : 0;
+        if (sec > 0) logf_("sound: logging Wwise events for %d s", sec);
     } else if (strncmp(buf, "solo ", 5) == 0) {
         LONG v = atoi(buf + 5) ? 1 : 0;
         if (InterlockedExchange(&g_solo, v) != v)
@@ -7371,6 +7404,12 @@ static DWORD WINAPI worker(LPVOID unused) {
         if (g_lp_log_on || g_private_lobby) CreateThread(NULL, 0, lp_thread, NULL, 0, NULL);   // (12-01) research for a third player
         if (strstr(lini, "memory_zone_host=1")) { g_mz_on = 1; CreateThread(NULL, 0, mz_thread, NULL, 0, NULL); }   // (12-01) the host decides
         if (strstr(lini, "guest_save=1")) { g_guest_save_on = 1; CreateThread(NULL, 0, gs_window_thread, NULL, 0, NULL); }   // (12-09) the guest's leave save
+        if (strstr(lini, "sound_log=1")) {   // (12-10) sound log during the boss watch
+            install("AkComponent:PostAkEvent", 0x154BD9CA0ULL, "\x49\x89\xE3\x53\x48\x83\xEC\x70\x49\x89\x6B\x08\x31\xDB\x49\x89",
+                    (void *)detour_ak_comp_post, (void **)&g_orig_ak_comp_post);
+            install("AkGameplayStatics:PostEvent", 0x154BDB290ULL, "\x40\x53\x57\x41\x54\x41\x55\x41\x56\x48\x83\xEC\x70\x45\x31\xED",
+                    (void *)detour_ak_static_post, (void **)&g_orig_ak_static_post);
+        }
         if (strstr(lini, "boss_arena_guest=1"))   // (12-09) a beaten boss's arena on a guest's PC: his game runs the host's defeat check
             install("BossAreaBase:BeginPlay", ADDR_ARENA_BEGINPLAY,
                     "\xE9\x0B\xD5\x2A\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_arena_bp, (void **)&g_orig_arena_bp);
