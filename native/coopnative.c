@@ -1401,6 +1401,20 @@ static void detour_sahig(void *actor, uint8_t hidden) {
                 mz_name((uintptr_t)actor, mn, sizeof mn);
                 logf_("boss arena: %s was to be shown again on our PC (caller 0x%llX) -> kept hidden: the host's game has the boss beaten",
                       mn, (unsigned long long)(uintptr_t)__builtin_return_address(0));
+                // (12-10 v0.403) who starts the pre-fight setup on his copy (the figures' intro animation with Oliver's sounds, the
+                // walls' mist): the whole call chain, once per caller and arena start
+                static ULONGLONG bt_at[4]; static uintptr_t bt_caller[4];
+                uintptr_t rc = (uintptr_t)__builtin_return_address(0);
+                int slot = -1, seen = 0;
+                for (int k = 0; k < 4; k++) { if (bt_caller[k] == rc && bt_at[k] == g_arena_guard_at) seen = 1; if (slot < 0 && bt_at[k] != g_arena_guard_at) slot = k; }
+                if (!seen && slot >= 0) {
+                    bt_at[slot] = g_arena_guard_at; bt_caller[slot] = rc;
+                    void *frames[28];
+                    USHORT n = RtlCaptureStackBackTrace(1, 28, frames, NULL);
+                    char bt[28 * 20] = "";
+                    for (USHORT j = 0; j < n; j++) { char one[20]; snprintf(one, sizeof one, " %llX", (unsigned long long)(uintptr_t)frames[j]); strcat_s(bt, sizeof bt, one); }
+                    logf_("boss arena: call chain of that show (caller 0x%llX):%s", (unsigned long long)rc, bt);
+                }
                 return;
             }
         }

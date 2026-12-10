@@ -10889,10 +10889,33 @@ function bossWallsOff()
                     if al and not known then deadBossAreas[#deadBossAreas + 1] = { X = al.X, Y = al.Y, Z = al.Z, quiet = true } end
                     log("boss door: " .. name(a) .. " started here with its boss beaten (the host's check) -> its walls go off" .. (known and " (known)" or ""))
                     bossWallAt = -1000
+                    bossWallFastUntil = os.clock() + 5   -- the first 5 s: every tick (his copy turns them back on at its intro)
+                    bossArenaStart = os.clock()
+                    -- (12-10 v0.403: Oliver's footsteps, bark and landing came from the hidden SK_OliverEvil_14 on his PC, never on the
+                    -- host's) his copies of a beaten boss's pre-fight figures are made as inert as the host's: no anim notifies, the
+                    -- animation stopped, the mesh not ticking
+                    local inert = 0
+                    pcall(function()
+                        a.PreStartSKActorList:ForEach(function(_, e)
+                            local sk = e:get()
+                            if valid(sk) then
+                                pcall(function() sk.bShouldDoAnimNotifies = false end)
+                                local mc = try(function() return sk.SkeletalMeshComponent end)
+                                if valid(mc) then
+                                    pcall(function() mc:Stop() end)
+                                    pcall(function() mc:SetComponentTickEnabled(false) end)
+                                end
+                                pcall(function() sk:SetActorTickEnabled(false) end)
+                                inert = inert + 1
+                            end
+                        end)
+                    end)
+                    log("boss door: " .. inert .. " pre-fight figure(s) of " .. name(a) .. " made inert (no animation, no sounds)")
                 end
             end
         end
     end
+    if bossWallFastUntil and os.clock() < bossWallFastUntil then bossWallAt = -1000 end
     if #deadBossAreas == 0 or os.clock() - bossWallAt < 1 then return end
     bossWallAt = os.clock()
     for _, w in ipairs(FindAllOf("BossWallBase") or {}) do
@@ -10924,7 +10947,7 @@ function bossWallsOff()
                 pcall(function() block:SetActorEnableCollision(false) end)
                 changed = true
             end
-            if changed then log("boss door: " .. name(w) .. " off" .. (loud and " with the dissolve" or " quietly") .. " (mist " .. (valid(mist) and name(mist) or "-") .. ", block " .. (valid(block) and name(block) or "-") .. ")") end
+            if changed then log("boss door: " .. name(w) .. " off" .. (loud and " with the dissolve" or " quietly") .. (bossArenaStart and string.format(" %.2f s after the arena start", os.clock() - bossArenaStart) or "") .. " (mist " .. (valid(mist) and name(mist) or "-") .. ", block " .. (valid(block) and name(block) or "-") .. ")") end
         end
     end
 end
