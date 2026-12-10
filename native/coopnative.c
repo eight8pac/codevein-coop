@@ -979,7 +979,7 @@ static void arr_tick(void) {
 // The sequences played on this PC during the gate are listed in plugins\CoopNative.memseq (the host sends its list to the guests:
 // on his PC Memory_e02430_005, played by the level script's BeginPlay, did not play at 17:44).
 // g_rsmem_at (guest): a restoration memory runs; its museum's own end (FinishMuseum: his own trip back) is not run (crashed 17:47:27).
-static volatile ULONGLONG g_memgate_at, g_rsmem_at;
+static volatile ULONGLONG g_memgate_at, g_rsmem_at, g_memgate_appear_at;
 static volatile uintptr_t g_memgate_pc, g_memgate_req_pc;
 static volatile LONG g_memgate_own_fade, g_memgate_arm_pending, g_memgate_req_fade, g_memgate_asked, g_memgate_yes;
 #define MEMSEQ_N 16
@@ -999,7 +999,7 @@ static void memgate_arm(void) {
     uintptr_t pc = g_memgate_req_pc;
     g_memgate_pc = pc; g_memgate_own_fade = g_memgate_req_fade;
     g_fade_held_n = 0; g_fade_hold_at = now; InterlockedExchange(&g_fade_hold, 1);
-    g_memgate_at = now; g_memgate_asked = 0; g_memgate_yes = 0;
+    g_memgate_at = now; g_memgate_asked = 0; g_memgate_yes = 0; g_memgate_appear_at = 0;
     g_memseq_n = 0;
     { char p[MAX_PATH + 32]; snprintf(p, sizeof p, "%sCoopNative.memseq", g_dir); DeleteFileA(p); }
     if (!g_coop_host) g_rsmem_at = now;
@@ -1033,13 +1033,19 @@ static void memgate_tick(void) {
     ULONGLONG now = GetTickCount64();
     if (g_arr_cur != 1 || !g_arr_state) { memgate_end("another scene took the arrival gate"); return; }
     g_arr_last_upd = now;   // loading: no museum call yet, the gate stays
-    if (g_arr_state == 1 && g_memgate_asked) {
+    // (12-10 11:06, Prometheus III: Memory_e02530 never asks IsPlayerPlayable - 48 of the 60 memory levels do not; they play their
+    // opening at BeginPlay - so neither PC got ready and both waited for the 60 s cap) ready = our character has appeared (its
+    // AppearPC unfade held) and the memory runs here: it asked, or it played a scene during the gate, or 1.5 s have passed since
+    if (g_arr_state == 1) {
         int appeared = 0;
         for (LONG i = 0; i < g_fade_held_n && i < 8; i++) if (g_fade_held[i] == 101) appeared = 1;
-        if (appeared || g_memgate_yes) {
+        if (appeared && !g_memgate_appear_at) g_memgate_appear_at = now;
+        int running = g_memgate_asked || g_memseq_n > 0 || (g_memgate_appear_at && now - g_memgate_appear_at >= 1500);
+        if ((appeared && running) || (g_memgate_asked && g_memgate_yes)) {
             g_arr_state = 2; g_arr_ready_at = now;
-            logf_("restoration memory: READY TO PLAY %.1f s after the gate (the memory runs here and %s) -> held for the go (%d s at most)",
-                  (now - g_arr_start_at) / 1000.0, appeared ? "our character has appeared: only its screen lift is left" : "it says we may start",
+            logf_("restoration memory: READY TO PLAY %.1f s after the gate (%s; %s) -> held for the go (%d s at most)",
+                  (now - g_arr_start_at) / 1000.0, appeared ? "our character has appeared: only its screen lift is left" : "the memory says we may start",
+                  g_memgate_asked ? "the memory asked" : g_memseq_n > 0 ? "the memory played its first scene" : "1.5 s after our character appeared",
                   MEMGATE_READY_CAP_MS / 1000);
             arr_publish();
         }
