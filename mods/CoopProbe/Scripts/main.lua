@@ -4027,14 +4027,19 @@ function rsReward(memv)
     -- (12-10 10:44: the list came (his 2 pieces at id 4) but nothing matched; the entries were read after the iteration) each entry is
     -- read while the list is iterated, and every entry is logged (vestige, its memory name)
     local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
-    local vest, n, ids, seen, outcome, okc, rc, okg, rg = nil, 0, {}, {}, nil, false, nil, false, nil
+    local vest, n, ids, seen, outcome, okc, rc, okg, rg, unreadable = nil, 0, {}, {}, nil, false, nil, false, nil, nil
     for id = 0, 31 do
         local arr = try(function() return comp:GetAllRestorableBloodCodePieceInfoList(id) end)
         local cnt = 0
         -- (12-10 10:55: ForEach found 0 - the list comes back as a Lua table here; 10:44 its entries did not match) both forms; each
         -- entry logged with the kinds of its parts
+        -- (12-10 11:04: the table's entries were wrapped values: "userdata/nil/nil") unwrapped with :get() where they have it
         local function each(fn)
-            if type(arr) == "table" then for _, e in ipairs(arr) do fn(e) end
+            if type(arr) == "table" then
+                for _, e in ipairs(arr) do
+                    local okg, g = pcall(function() return e:get() end)
+                    fn((okg and g ~= nil) and g or e)
+                end
             elseif arr ~= nil then pcall(function() arr:ForEach(function(_, el) fn(el:get()) end) end) end
         end
         if arr ~= nil then
@@ -4044,6 +4049,7 @@ function rsReward(memv)
                 local info = try(function() return e.BloodCodePieceInfo end)
                 local v = info and try(function() return info.Vestige end)
                 local vn = valid(v) and name(v) or nil
+                if not vn then unreadable = (unreadable or 0) + 1 end
                 local m = vn and try(function() return comp:GetMemoryResidueName(v):ToString() end) or nil
                 if #seen < 8 then seen[#seen + 1] = string.format("%d:%s/%s/%s %s=%s", id, type(e), type(info), type(v), tostring(vn), tostring(m)) end
                 if m == mem then
@@ -4070,9 +4076,11 @@ function rsReward(memv)
         local vo = (vestPath and vestPath ~= "") and StaticFindObject(vestPath) or nil
         local hlp0 = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
         local owned = valid(vo) and valid(hlp0) and (try(function() return hlp0:GetItemCount(me, vo) end) or 0) > 0
+        -- (11:04: unreadable entries were taken for "no parts" and the notice came wrongly) only a sure "no parts" shows the notice
+        local sure = not owned and not unreadable
         log("rewards: " .. mem .. " -> no vestige with this memory among our " .. n .. " restorable piece(s) (lists " .. table.concat(ids, " ") .. ")" ..
-            (owned and "; we already have it" or " -> no parts here"))
-        if not owned then pcall(hudNotice, "You had no parts for this vestige - the memory was not restored for you", 7) end
+            (owned and "; we already have it" or unreadable and ("; " .. unreadable .. " of them could not be read -> no notice") or " -> no parts here"))
+        if sure then pcall(hudNotice, "You had no parts for this vestige - the memory was not restored for you", 7) end
         return
     end
     if outcome == "owned" then log("rewards: " .. mem .. " -> we already have " .. name(vest) .. " (restored before) -> nothing") return end
