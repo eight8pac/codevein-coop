@@ -1353,6 +1353,32 @@ static uint8_t detour_check_progress(void *symbol, void *ctx) {
 #define ADDR_ARENA_BEGINPLAY 0x14069FEF0ULL
 typedef void (*arena_bp_fn)(void *arena);
 static arena_bp_fn g_orig_arena_bp;
+// (12-10, Collins St02: his game hid the 5 pre-fight models at the arena's start, 0.6 s later they were shown again and stood until
+// the host's removal came; owner: "these fixes need to account for other instances too") the solo study showed single player also
+// rebuilds the arena at every rest - only the host's copy knows the boss is beaten. So his copy now takes that decision as a whole:
+// it is marked beaten (bIsBossDefeated +0x3E6), its pre-fight models are hidden, and for 30 s any call that would show one of them
+// again (AActor::SetActorHiddenInGame, the vtable +0x2C0 target, hooked once at the first such arena) is refused and logged with
+// its caller - the host's game has them gone. ABossAreaBase is the one class of every boss area in the game.
+#define ARENA_GUARD_N 16
+static volatile uintptr_t g_arena_guard[ARENA_GUARD_N];
+static volatile ULONGLONG g_arena_guard_at;
+static uintptr_t g_sahig_at;
+typedef void (*sahig_fn)(void *actor, uint8_t hidden);
+static sahig_fn g_orig_sahig;
+static void detour_sahig(void *actor, uint8_t hidden) {
+    if (!hidden && g_arena_guard_at && GetTickCount64() - g_arena_guard_at < 30000) {
+        for (int i = 0; i < ARENA_GUARD_N; i++) {
+            if (g_arena_guard[i] && g_arena_guard[i] == (uintptr_t)actor) {
+                char mn[96];
+                mz_name((uintptr_t)actor, mn, sizeof mn);
+                logf_("boss arena: %s was to be shown again on our PC (caller 0x%llX) -> kept hidden: the host's game has the boss beaten",
+                      mn, (unsigned long long)(uintptr_t)__builtin_return_address(0));
+                return;
+            }
+        }
+    }
+    g_orig_sahig(actor, hidden);
+}
 static void detour_arena_bp(void *arena) {
     g_orig_arena_bp(arena);
     uintptr_t a = (uintptr_t)arena;
@@ -1376,10 +1402,25 @@ static void detour_arena_bp(void *arena) {
     if (!def) { logf_("boss arena: %s began play on our PC (role %u): \"%s\" not reached -> left as it is", an, role, sym); return; }
     uintptr_t data = *(uintptr_t *)(a + 0x4E8);
     int n = *(int *)(a + 0x4F0), hid = 0;
+    if (readable(a + 0x3E6, 1)) *(uint8_t *)(a + 0x3E6) = 1;   // bIsBossDefeated: his copy knows what the host's knows
     if (n > 0 && n < 64 && data && readable(data, (size_t)n * 8)) {
         for (int i = 0; i < n; i++) {
             uintptr_t m = ((uintptr_t *)data)[i];
             if (!obj_alive(m) || !readable(*(uintptr_t *)m + 0x2C0, 8)) continue;
+            if (!g_sahig_at) {
+                uintptr_t fn = *(uintptr_t *)(*(uintptr_t *)m + 0x2C0);
+                if (fn && readable(fn, 16)) {
+                    MH_STATUS c = MH_CreateHook((void *)fn, (void *)detour_sahig, (void **)&g_orig_sahig);
+                    MH_STATUS e = c == MH_OK ? MH_EnableHook((void *)fn) : c;
+                    g_sahig_at = fn;
+                    logf_("boss arena: SetActorHiddenInGame 0x%llX hooked (keeps a beaten boss's models hidden on our PC) -> %s / %s",
+                          (unsigned long long)fn, MH_StatusToString(c), MH_StatusToString(e));
+                }
+            }
+            for (int j = 0; j < ARENA_GUARD_N; j++) {   // newest arena first: older entries are overwritten in turn
+                if (!g_arena_guard[j] || !obj_alive(g_arena_guard[j]) || j == ARENA_GUARD_N - 1) { g_arena_guard[j] = m; break; }
+            }
+            g_arena_guard_at = GetTickCount64();
             ((void (*)(void *, uint8_t))(*(void ***)m)[0x2C0 / 8])((void *)m, 1);
             char mn[96];
             mz_name(m, mn, sizeof mn);
@@ -1387,7 +1428,7 @@ static void detour_arena_bp(void *arena) {
             hid++;
         }
     }
-    logf_("boss arena: %s began play on our PC (role %u): \"%s\" already reached (the check the host's arena runs) -> %d pre-fight model(s) hidden at its start, as the host's game has them gone",
+    logf_("boss arena: %s began play on our PC (role %u): \"%s\" already reached (the check the host's arena runs) -> marked beaten, %d pre-fight model(s) hidden at its start and kept hidden, as the host's game has them gone",
           an, role, sym, hid);
 }
 
@@ -1524,6 +1565,9 @@ static int g_lock_reset_tp;                // lock_reset_tp=1
 static void rec_window(int seconds, const char *why);
 static int g_skip_fields[16], g_skip_n;
 static volatile LONG g_in_ui_tp, g_vote_pass;   // teleport vote: inside the menu teleport call / the next one may go through
+// (12-10, owner: "even though it is single player, teleporting from place to place has a delay") CoopProbe says "solo 1" while
+// we are the host and nobody else is in the session: the teleport then is the game's own (no vote hold, no group-teleport marker)
+static volatile LONG g_solo;
 static int g_vote_on;                          // teleport_vote=1
 static int g_vote_hb;                          // vote_home_base=1 (2026-11-21, owner: "can we have the teleport vote work for the home base too?")
 static volatile LONG g_tp_pending;
@@ -1534,7 +1578,7 @@ static uint64_t detour_spawn_impl(void *self, int64_t field, int64_t point, void
     for (int i = 0; i < g_skip_n; i++) if (g_skip_fields[i] == fid) skip = 1;
     InterlockedExchange(&g_tp_skip, skip);
     logf_("teleport destination: FieldID %d, PointIndex %d%s", fid, pid, skip ? "  (teleport_skip_fields: vanilla behaviour)" : "");
-    if (g_vote_on && g_in_ui_tp) {
+    if (g_vote_on && g_in_ui_tp && !g_solo) {
         LONG pass = InterlockedExchange(&g_vote_pass, 0);
         if (!pass && (fid != 0 || g_vote_hb)) {
             char vp[MAX_PATH + 32];
@@ -3146,6 +3190,11 @@ static void run_command(char *buf) {
         if (g_tg_ini) fcbcguard_cmd((uintptr_t)a);
     } else if (strcmp(buf, "traitscan") == 0) {
         trait_scan();
+    } else if (strncmp(buf, "solo ", 5) == 0) {
+        LONG v = atoi(buf + 5) ? 1 : 0;
+        if (InterlockedExchange(&g_solo, v) != v)
+            logf_("%s", v ? "alone in the session: teleports are the game's own (no vote hold, no group teleport)"
+                          : "someone else is in the session: teleport vote and group teleport are on again");
     } else if (strncmp(buf, "votepass", 8) == 0) {
         InterlockedExchange(&g_vote_pass, 1);
         logf_("teleport vote: passed, the next Mistle teleport goes through");

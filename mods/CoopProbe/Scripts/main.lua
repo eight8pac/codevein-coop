@@ -1268,7 +1268,7 @@ function hbWatch()
         -- 11-06: his ground streams away with the host's departure; twice he was already falling when the host moved him, and then the move
         -- did not stop him (the 08:49 run just won that race). So he is held in the air from the very start.
         local gss = appGS()
-        if f and valid(gss) and try(function() return gss.Role end) == 3 then
+        if f and valid(gss) and try(function() return gss.Role end) == 3 and not soloHost() then
             hbHostHold, hbRelease = true, nil
             hbHoldFrom = os.clock() + 1.2
             hbEntryFade, hbEntryOffAt, hbEntryUsed = true, nil, true
@@ -1778,6 +1778,23 @@ function voteGuests()
         if valid(c) and not try(function() return c:IsLocalController() end) then out[#out + 1] = c end
     end
     return out
+end
+-- (12-10, owner: single-player teleports had a delay: the vote hold + 1 s, the loading-screen gate and the Home Base holds ran with
+-- nobody else in the session) true while we are the host (or offline) and no other player's controller exists
+function soloHost()
+    local gs = appGS()
+    if not (valid(gs) and try(function() return gs.Role end) == 3) then return false end
+    return #voteGuests() == 0
+end
+function soloTick()
+    local now = os.clock()
+    if soloAt and now - soloAt < 1.0 then return end   -- the controller search walks every object: once a second is enough
+    soloAt = now
+    local s = soloHost()
+    if s ~= soloSent then
+        local c = io.open(WIN64 .. "\\plugins\\CoopNative.cmd", "a")
+        if c then c:write(s and "solo 1\n" or "solo 0\n"); c:close(); soloSent = s end
+    end
 end
 function voteSendAll(msg)
     for _, c in ipairs(voteGuests()) do pcall(function() c:ClientMessage(msg, FName("None"), 0) end) end
@@ -7767,6 +7784,7 @@ local function groupTeleport()
     pcall(progressMirrorTick)
     pcall(fallVoiceTick)
     pcall(itemCensusTick)
+    pcall(soloTick)
     pcall(voteTick)
     pcall(droppedRpcTick)
     pcall(tgSettleTick)
@@ -7776,6 +7794,8 @@ local function groupTeleport()
     if f then
         local what = f:read("*a") or ""; f:close(); os.remove(TELEPORT_PATH)
         if not iniHas("group_teleport=1") then
+        elseif what:find("^start") and soloHost() then
+            log("group teleport: nobody else in the session -> the game's own teleport (no gate, no holds)")
         elseif what:find("^start") then
             local pc0 = localPC()
             local m0 = valid(pc0) and try(function() return pc0.Pawn end) or nil
@@ -11453,6 +11473,18 @@ function bossWatchTick()
                 end)
             end)
             st = st .. ", pre-fight models [" .. table.concat(parts, "; ") .. "]"
+            -- (12-10 Collins: the owner also saw the fog walls) the arena's own walls: shown / collision on each PC
+            local walls = {}
+            pcall(function()
+                b.Walls:ForEach(function(_, e)
+                    local wl = e:get()
+                    if valid(wl) then
+                        walls[#walls + 1] = string.format("%s hidden %s collision %s", name(wl), tostring(try(function() return wl.bHidden end)),
+                            tostring(try(function() return wl:GetActorEnableCollision() end)))
+                    end
+                end)
+            end)
+            if #walls > 0 then st = st .. ", walls [" .. table.concat(walls, "; ") .. "]" end
             bwArenaLevels[bwLevel(b)] = true
             if not bwAreas[a] then bwAreas[a] = { st = st, n = name(b) }; log(string.format("boss watch: +%.2f s boss area %s (level %s) | %s", t, name(b), bwLevel(b), st))
             elseif bwAreas[a].st ~= st then bwAreas[a].st = st; log(string.format("boss watch: +%.2f s boss area %s | %s", t, bwAreas[a].n, st)) end
