@@ -2130,10 +2130,40 @@ function pbMake(hud, gi, bi)
     local pc = localPC()
     local w = (valid(wbl) and valid(cls) and valid(pc)) and try(function() return wbl:Create(pc, cls, pc) end) or nil
     local panel = valid(w) and try(function() return gi:GetParent() end) or nil
+    local pcls = valid(panel) and try(function() return panel:GetClass():GetFName():ToString() end) or "?"
+    -- (12-10 17:34, first 3-player session: "slot false") the guest bar's parent is not a canvas panel: then the generic AddChild
+    -- (overlay or any panel), the slot's alignment copied from the guest bar's, and the inner bar moved by the partner->guest step
     local slot = valid(panel) and try(function() return panel:AddChildToCanvas(w) end) or nil
+    local canvas = valid(slot)
+    if not canvas and valid(panel) then slot = try(function() return panel:AddChild(w) end) end
     if not (valid(w) and valid(slot)) then
-        if os.clock() - pbErrAt > 30 then pbErrAt = os.clock(); log("player bar: could not make the extra bar (widget " .. tostring(valid(w)) .. ", panel " .. tostring(valid(panel)) .. ", slot " .. tostring(valid(slot)) .. ")") end
+        if os.clock() - pbErrAt > 30 then pbErrAt = os.clock(); log("player bar: could not make the extra bar (widget " .. tostring(valid(w)) .. ", panel " .. tostring(valid(panel)) .. " " .. pcls .. ", slot " .. tostring(valid(slot)) .. ")") end
         return nil
+    end
+    log("player bar: the bars sit in a " .. pcls .. (canvas and " (canvas)" or " (not a canvas: generic slot)"))
+    if not canvas then
+        local gsl = try(function() return gi.Slot end)
+        pcall(function() slot:SetHorizontalAlignment(gsl:GetHorizontalAlignment()) end)
+        pcall(function() slot:SetVerticalAlignment(gsl:GetVerticalAlignment()) end)
+        pcall(function() slot:SetHorizontalAlignment(gsl.HorizontalAlignment) end)
+        pcall(function() slot:SetVerticalAlignment(gsl.VerticalAlignment) end)
+        pcall(function() slot:SetPadding(gsl.Padding) end)
+        local gpc = try(function() return gi.WDT_NPCIndicatorFixPositionPiece.Slot end)
+        local bpc = try(function() return bi.WDT_NPCIndicatorFixPositionPiece.Slot end)
+        local gpp, bpp = valid(gpc) and pbVec(try(function() return gpc:GetPosition() end)), valid(bpc) and pbVec(try(function() return bpc:GetPosition() end))
+        local opc = try(function() return w.WDT_NPCIndicatorFixPositionPiece.Slot end)
+        if gpp and bpp and valid(opc) then
+            pcall(function() opc:SetPosition({ X = gpp.X + (gpp.X - bpp.X), Y = gpp.Y + (gpp.Y - bpp.Y) }) end)
+            log(string.format("player bar: extra bar made: inner bar at %.0f,%.0f (guest %.0f,%.0f, partner %.0f,%.0f)", gpp.X + (gpp.X - bpp.X), gpp.Y + (gpp.Y - bpp.Y), gpp.X, gpp.Y, bpp.X, bpp.Y))
+        else
+            -- no readable inner positions: the whole widget moved up by the step between the two pages' on-screen places
+            local gt = pbVec(try(function() return gi.RenderTransform.Translation end)) or { X = 0, Y = 0 }
+            local bt = pbVec(try(function() return bi.RenderTransform.Translation end)) or { X = 0, Y = 0 }
+            pcall(function() w:SetRenderTranslation({ X = gt.X + (gt.X - bt.X), Y = gt.Y + (gt.Y - bt.Y) }) end)
+            log(string.format("player bar: extra bar made: no inner positions readable (guest piece %s, partner piece %s) -> moved by the pages' offsets %.0f,%.0f",
+                tostring(gpp ~= nil), tostring(bpp ~= nil), gt.X - bt.X, gt.Y - bt.Y))
+        end
+        return w
     end
     -- the page's own place: as the guest bar's; the step between the partner's and the guest's bar decides where ours goes
     local gs, bs = try(function() return gi.Slot end), try(function() return bi.Slot end)
@@ -2176,7 +2206,12 @@ function pbTick()
     if not valid(hud) then return end
     local gi, bi = try(function() return hud.WDT_GuestIndicator end), try(function() return hud.WDT_BuddyIndicator end)
     if not (valid(gi) and valid(bi)) then return end
-    if not valid(pbBar) then pbBar = pbMake(hud, gi, bi); pbShown = nil; if not valid(pbBar) then return end end
+    if not valid(pbBar) then
+        if pbFailAt and now - pbFailAt < 30 then return end   -- (12-10) a failed attempt is retried after 30 s, not 4 times a second
+        pbBar = pbMake(hud, gi, bi); pbShown = nil
+        if not valid(pbBar) then pbFailAt = now; return end
+        pbFailAt = nil
+    end
     local names, byName = pbOthers()
     local shown = try(function() return gi.WDT_NPCIndicatorFixPositionPiece.Name:GetText():ToString() end)
     local pick
