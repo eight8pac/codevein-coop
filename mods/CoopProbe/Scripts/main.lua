@@ -4013,18 +4013,24 @@ function rsReward(mem)
     if not (valid(pc) and valid(me) and valid(cls)) then log("rewards: " .. mem .. " -> no controller, character or restoration component class here") return end
     local ok, comp = pcall(StaticConstructObject, cls, pc)
     if not (ok and valid(comp)) then log("rewards: " .. mem .. " -> the restoration component could not be made (" .. tostring(comp):sub(1, 100) .. ")") return end
-    local vest, res, n = nil, nil, 0
-    for _, art in ipairs(rsArr(try(function() return comp:GetAllBloodCodeList() end))) do
-        for _, piece in ipairs(rsArr(try(function() return art:GetBloodCodePieces() end))) do
+    -- (12-10: GetAllBloodCodeList -> GetBloodCodePieces gave 0 pieces on both PCs: GetBloodCodePieces is an interface function the
+    -- script cannot call on the article) the restoration screen's own list instead: GetAllRestorableBloodCodePieceInfoList(PersonageId)
+    -- (WDT_RestorationList:GetAvailablePieceList; entries {BloodCodeArticle, BloodCodePieceInfo{Vestige, ResourceToRelease, ...}}), for
+    -- every companion id, as we do not know which companion's list holds this vestige
+    local vest, res, n, ids = nil, nil, 0, {}
+    for id = 0, 31 do
+        local list = rsArr(try(function() return comp:GetAllRestorableBloodCodePieceInfoList(id) end))
+        if #list > 0 then ids[#ids + 1] = id .. ":" .. #list end
+        for _, e in ipairs(list) do
             n = n + 1
-            local v = try(function() return piece.Vestige end)
-            local m = v and try(function() return comp:GetMemoryResidueName(v):ToString() end)
-            if m == mem then vest, res = v, try(function() return piece.ResourceToRelease end) end
-            if vest then break end
+            local info = try(function() return e.BloodCodePieceInfo end)
+            local v = info and try(function() return info.Vestige end)
+            local m = valid(v) and try(function() return comp:GetMemoryResidueName(v):ToString() end)
+            if m == mem then vest, res = v, try(function() return info.ResourceToRelease end); break end
         end
         if vest then break end
     end
-    if not vest then log("rewards: " .. mem .. " -> no vestige with this memory among our " .. n .. " blood code piece(s)") return end
+    if not vest then log("rewards: " .. mem .. " -> no vestige with this memory among our " .. n .. " restorable piece(s) (lists " .. table.concat(ids, " ") .. ")") return end
     local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local owned = valid(hlp) and try(function() return hlp:GetItemCount(me, vest) end) or 0
     if (owned or 0) > 0 then log("rewards: " .. mem .. " -> we already have " .. name(vest) .. " (restored before) -> nothing") return end
