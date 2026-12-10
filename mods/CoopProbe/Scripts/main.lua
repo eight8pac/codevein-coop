@@ -1268,7 +1268,7 @@ function hbWatch()
         -- 11-06: his ground streams away with the host's departure; twice he was already falling when the host moved him, and then the move
         -- did not stop him (the 08:49 run just won that race). So he is held in the air from the very start.
         local gss = appGS()
-        if f and valid(gss) and try(function() return gss.Role end) == 3 then
+        if f and valid(gss) and try(function() return gss.Role end) == 3 and not soloHost() then
             hbHostHold, hbRelease = true, nil
             hbHoldFrom = os.clock() + 1.2
             hbEntryFade, hbEntryOffAt, hbEntryUsed = true, nil, true
@@ -1778,6 +1778,23 @@ function voteGuests()
         if valid(c) and not try(function() return c:IsLocalController() end) then out[#out + 1] = c end
     end
     return out
+end
+-- (12-10, owner: single-player teleports had a delay: the vote hold + 1 s, the loading-screen gate and the Home Base holds ran with
+-- nobody else in the session) true while we are the host (or offline) and no other player's controller exists
+function soloHost()
+    local gs = appGS()
+    if not (valid(gs) and try(function() return gs.Role end) == 3) then return false end
+    return #voteGuests() == 0
+end
+function soloTick()
+    local now = os.clock()
+    if soloAt and now - soloAt < 1.0 then return end   -- the controller search walks every object: once a second is enough
+    soloAt = now
+    local s = soloHost()
+    if s ~= soloSent then
+        local c = io.open(WIN64 .. "\\plugins\\CoopNative.cmd", "a")
+        if c then c:write(s and "solo 1\n" or "solo 0\n"); c:close(); soloSent = s end
+    end
 end
 function voteSendAll(msg)
     for _, c in ipairs(voteGuests()) do pcall(function() c:ClientMessage(msg, FName("None"), 0) end) end
@@ -2476,6 +2493,14 @@ function restReloadTick()
         table.sort(names)
         local ea, en = rrEnemies()
         rrNeed = (rrGuest and rrGuest.done or 0) + 1
+        -- (12-10 11:57: the 3rd rest came 3.5 s after the 2nd; the gate was only re-checked once a reload had finished, so it still said
+        -- "allowed" from before the 2nd -> the guest's game had to drop enemy levels it was still adding -> stack overflow) the gate
+        -- closes the moment a reload starts and opens again only once ours is back and the guest's game has loaded it too
+        if rrOk then
+            rrOk = false
+            tgCmd("restreload_ok 0")
+            rrLog("not now: our reload #" .. seq .. " is still running (until our enemy levels are back and the guest's game has them too)")
+        end
         rrState = { seq = seq, at = now, phase = "wait", lv = lv, names = names, ea = ea, en = en, sawClosed = false }
         if #names > 0 then pcall(rrFade, true, "our rest reloads the enemy levels") end
         rrLog("#" .. seq .. " watching " .. (#names > 0 and table.concat(names, ", ") or "no enemy level") .. " (" .. en .. " enemies)")
@@ -3607,14 +3632,14 @@ end
 -- the game's RestoreItem runs. Both screens stay until both PCs are READY and his move is done (arrGateTick: rsync), then both lift
 -- and the memory's intro starts on both PCs with the go.
 rsync = nil
-function rsyncHostStart(mem)
+function rsyncHostStart(mem, vestPath)
     local pc = localPC()
     local a = valid(pc) and try(function() return pc:GetAddress() end)
     if not a then log("restoration sync: no controller of ours -> not armed") return end
     rsync = { at = os.clock() }
     rsModeHost = { at = os.clock() }
-    rsHostMemName = mem
-    fsToGuests("CoopRestoreSync" .. (mem and (":" .. mem) or ""))
+    rsHostMemName = mem and (mem .. "|" .. (vestPath or "")) or nil
+    fsToGuests("CoopRestoreSync" .. (mem and (":" .. mem .. "|" .. (vestPath or "")) or ""))
     vmCmd(string.format("memgate %X 0", a))
     log("restoration sync: our gate armed, the guests are told to enter their loading screen -> the memory starts when both PCs are ready")
 end
@@ -3979,7 +4004,7 @@ function gmGuestRequest()
     if afterPath then afterPath = afterPath:match("^%S+%s+(.+)$") or afterPath end
     if not mem or mem == "" or mem == "None" then vmLog("guest memory: this vestige has no memory -> no request"); return end
     local okc, ec = pcall(function() w:StartClosing(false, false) end)
-    local n = fsStrSend(3, mem .. "|" .. (afterPath or ""))
+    local n = fsStrSend(3, mem .. "|" .. (afterPath or "") .. "|" .. (rsVestPath(vest) or ""))
     vmLog("guest memory: " .. mem .. " (scene after it " .. tostring(afterPath and afterPath:match("%.([^%.]+)$")) .. ") sent to the host (" .. tostring(n) ..
           " message(s)); our list closed (" .. (okc and "ok" or tostring(ec):sub(1, 60)) .. "); the host's game starts it as its own restoration, nothing restored here")
 end
@@ -3996,7 +4021,12 @@ function rsMemOfList(w)
     local info = piece and try(function() return piece.BloodCodePieceInfo end)
     local vest = info and try(function() return info.Vestige end)
     local comp = try(function() return w.CallerComponent end)
-    return (valid(comp) and vest) and try(function() return comp:GetMemoryResidueName(vest):ToString() end) or nil
+    local mem = (valid(comp) and vest) and try(function() return comp:GetMemoryResidueName(vest):ToString() end) or nil
+    return mem, rsVestPath(vest)
+end
+function rsVestPath(v)
+    local p = valid(v) and try(function() return v:GetFullName() end) or nil
+    return p and (p:match("^%S+%s+(.+)$") or p) or nil
 end
 function rsArr(a)
     local out = {}
@@ -4005,7 +4035,9 @@ function rsArr(a)
     pcall(function() a:ForEach(function(_, el) out[#out + 1] = el:get() end) end)
     return out
 end
-function rsReward(mem)
+function rsReward(memv)
+    local mem, vestPath = tostring(memv):match("^([^|]*)|?(.*)$")
+    mem = mem or memv
     local pc = localPC()
     local me = valid(pc) and try(function() return pc.Pawn end) or nil
     local cls = StaticFindObject(GM_COMP_CLASS)
@@ -4013,32 +4045,85 @@ function rsReward(mem)
     if not (valid(pc) and valid(me) and valid(cls)) then log("rewards: " .. mem .. " -> no controller, character or restoration component class here") return end
     local ok, comp = pcall(StaticConstructObject, cls, pc)
     if not (ok and valid(comp)) then log("rewards: " .. mem .. " -> the restoration component could not be made (" .. tostring(comp):sub(1, 100) .. ")") return end
-    local vest, res, n = nil, nil, 0
-    for _, art in ipairs(rsArr(try(function() return comp:GetAllBloodCodeList() end))) do
-        for _, piece in ipairs(rsArr(try(function() return art:GetBloodCodePieces() end))) do
-            n = n + 1
-            local v = try(function() return piece.Vestige end)
-            local m = v and try(function() return comp:GetMemoryResidueName(v):ToString() end)
-            if m == mem then vest, res = v, try(function() return piece.ResourceToRelease end) end
-            if vest then break end
+    -- (12-10: GetAllBloodCodeList -> GetBloodCodePieces gave 0 pieces on both PCs: GetBloodCodePieces is an interface function the
+    -- script cannot call on the article) the restoration screen's own list instead: GetAllRestorableBloodCodePieceInfoList(PersonageId)
+    -- (WDT_RestorationList:GetAvailablePieceList; entries {BloodCodeArticle, BloodCodePieceInfo{Vestige, ResourceToRelease, ...}}), for
+    -- every companion id, as we do not know which companion's list holds this vestige
+    -- (12-10 10:44: the list came (his 2 pieces at id 4) but nothing matched; the entries were read after the iteration) each entry is
+    -- read while the list is iterated, and every entry is logged (vestige, its memory name)
+    local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local vest, n, ids, seen, outcome, okc, rc, okg, rg, unreadable = nil, 0, {}, {}, nil, false, nil, false, nil, nil
+    for id = 0, 31 do
+        local arr = try(function() return comp:GetAllRestorableBloodCodePieceInfoList(id) end)
+        local cnt = 0
+        -- (12-10 10:55: ForEach found 0 - the list comes back as a Lua table here; 10:44 its entries did not match) both forms; each
+        -- entry logged with the kinds of its parts
+        -- (12-10 11:04: the table's entries were wrapped values: "userdata/nil/nil") unwrapped with :get() where they have it
+        local function each(fn)
+            if type(arr) == "table" then
+                for _, e in ipairs(arr) do
+                    local okg, g = pcall(function() return e:get() end)
+                    fn((okg and g ~= nil) and g or e)
+                end
+            elseif arr ~= nil then pcall(function() arr:ForEach(function(_, el) fn(el:get()) end) end) end
         end
+        if arr ~= nil then
+            pcall(each, function(e)
+                cnt = cnt + 1; n = n + 1
+                if vest then return end
+                local info = try(function() return e.BloodCodePieceInfo end)
+                local v = info and try(function() return info.Vestige end)
+                local vn = valid(v) and name(v) or nil
+                if not vn then unreadable = (unreadable or 0) + 1 end
+                local m = vn and try(function() return comp:GetMemoryResidueName(v):ToString() end) or nil
+                if #seen < 8 then seen[#seen + 1] = string.format("%d:%s/%s/%s %s=%s", id, type(e), type(info), type(v), tostring(vn), tostring(m)) end
+                if m == mem then
+                    -- the parts data is part of this temporary list: checked and used right here
+                    vest = v
+                    local owned = valid(hlp) and try(function() return hlp:GetItemCount(me, v) end) or 0
+                    if (owned or 0) > 0 then outcome = "owned"; return end
+                    local res = try(function() return info.ResourceToRelease end)
+                    local has = res and try(function() return comp:HasResource(res) end)
+                    if not has then outcome = "noparts"; return end
+                    okc, rc = pcall(function() return comp:ConsumeResource(res) end)
+                    okg, rg = pcall(function() return comp:GainItem(v, 1) end)
+                    outcome = "given"
+                end
+            end)
+        end
+        if cnt > 0 then ids[#ids + 1] = id .. ":" .. cnt end
         if vest then break end
     end
-    if not vest then log("rewards: " .. mem .. " -> no vestige with this memory among our " .. n .. " blood code piece(s)") return end
-    local hlp = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
-    local owned = valid(hlp) and try(function() return hlp:GetItemCount(me, vest) end) or 0
-    if (owned or 0) > 0 then log("rewards: " .. mem .. " -> we already have " .. name(vest) .. " (restored before) -> nothing") return end
-    local has = res and try(function() return comp:HasResource(res) end)
-    if not has then log("rewards: " .. mem .. " -> we do not have the parts for " .. name(vest) .. " -> nothing") return end
-    local okc, rc = pcall(function() return comp:ConsumeResource(res) end)
-    local okg, rg = pcall(function() return comp:GainItem(vest, 1) end)
+    log("rewards: " .. mem .. " -> restorable pieces seen: " .. table.concat(seen, ", "))
+    -- (12-10 owner: "a small notice pops up on the top left when the guest or host finished watching a memory restoration they had no
+    -- parts for") not in our list: owned already (nothing to say) or no parts (the notice)
+    if not vest then
+        local vo = (vestPath and vestPath ~= "") and StaticFindObject(vestPath) or nil
+        local hlp0 = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+        local owned = valid(vo) and valid(hlp0) and (try(function() return hlp0:GetItemCount(me, vo) end) or 0) > 0
+        -- (11:04: unreadable entries were taken for "no parts" and the notice came wrongly) only a sure "no parts" shows the notice
+        local sure = not owned and not unreadable
+        log("rewards: " .. mem .. " -> no vestige with this memory among our " .. n .. " restorable piece(s) (lists " .. table.concat(ids, " ") .. ")" ..
+            (owned and "; we already have it" or unreadable and ("; " .. unreadable .. " of them could not be read -> no notice") or " -> no parts here"))
+        if sure then pcall(hudNotice, "You had no parts for this vestige - the memory was not restored for you", 7) end
+        return
+    end
+    if outcome == "owned" then log("rewards: " .. mem .. " -> we already have " .. name(vest) .. " (restored before) -> nothing") return end
+    if outcome == "noparts" then
+        log("rewards: " .. mem .. " -> we do not have the parts for " .. name(vest) .. " -> nothing")
+        pcall(hudNotice, "You had no parts for this vestige - the memory was not restored for you", 7)
+        return
+    end
     local sym, nsym = {}, 0
     local asm = StaticFindObject("/Script/Extensions.Default__AppSaveManager")
-    for _, x in ipairs(rsArr(try(function() return comp:GetMemoryResidueAdditionSymbols(vest) end))) do
+    local syms = try(function() return comp:GetMemoryResidueAdditionSymbols(vest) end)
+    local function setSym(x)
         nsym = nsym + 1
         local oks = valid(asm) and pcall(function() asm:SetGameProgress(x, pc, true) end)
         sym[#sym + 1] = tostring(try(function() return x:ToString() end) or x) .. (oks and "" or " (failed)")
     end
+    if type(syms) == "table" then for _, x in ipairs(syms) do setSym(x) end
+    elseif syms ~= nil then pcall(function() syms:ForEach(function(_, el) setSym(el:get()) end) end) end
     pcall(function() comp:UpdateAllBloodCodeStatus() end)
     log(string.format("rewards: %s -> we had the parts and watched: parts used %s, %s gained %s, %d memory symbol(s) set (%s)", mem,
         okc and tostring(rc) or ("ERROR " .. tostring(rc):sub(1, 60)), name(vest), okg and tostring(rg) or ("ERROR " .. tostring(rg):sub(1, 60)),
@@ -4062,7 +4147,7 @@ function rsRewardTick()
     pcall(rsReward, w.mem)
 end
 function gmHostTrip(str)
-    local mem, afterPath = str:match("^([^|]*)|?(.*)$")
+    local mem, afterPath, vestPath = str:match("^([^|]*)|?([^|]*)|?(.*)$")
     mem = mem or str
     if not iniHas("guest_memory=1") then log("guest memory: the guest restored a vestige with memory " .. mem .. ", guest_memory=1 is not set here -> no trip") return end
     local pc = localPC()
@@ -4084,7 +4169,7 @@ function gmHostTrip(str)
     if not ca then log("guest memory: " .. mem .. " -> the restoration component could not be made (" .. tostring(comp):sub(1, 120) .. "), no trip"); return end
     vmCmd(string.format("rootobj %X", ca))
     gmComp = { c = comp, a = ca, at = os.clock() }
-    if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncHostStart, mem) end
+    if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncHostStart, mem, vestPath ~= "" and vestPath or nil) end
     local okj, ej = pcall(function() comp:JumpToMemory(FName(mem, 1)) end)
     log(string.format("guest memory: the guest's memory %s -> our trip with the restoration screen's own JumpToMemory on %s: %s (the scene after it, %s: %s)",
         mem, name(comp), okj and "started" or ("ERROR " .. tostring(ej):sub(1, 120)), tostring(afterPath ~= "" and afterPath:match("%.([^%.]+)$") or "-"),
@@ -4110,7 +4195,9 @@ function rvDecide(addr, yes, why)
         if yes then
             if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then
                 local lw = rvList()
-                pcall(rsyncHostStart, valid(lw) and rsMemOfList(lw) or nil)
+                local lm, lv = nil, nil
+                if valid(lw) then lm, lv = rsMemOfList(lw) end
+                pcall(rsyncHostStart, lm, lv)
             end
             -- the restoration list is still open with the chosen vestige: the game's own restoration runs now (parts, vestige, flags, memory)
             local w = rvList()
@@ -7705,6 +7792,7 @@ local function groupTeleport()
     pcall(progressMirrorTick)
     pcall(fallVoiceTick)
     pcall(itemCensusTick)
+    pcall(soloTick)
     pcall(voteTick)
     pcall(droppedRpcTick)
     pcall(tgSettleTick)
@@ -7714,6 +7802,8 @@ local function groupTeleport()
     if f then
         local what = f:read("*a") or ""; f:close(); os.remove(TELEPORT_PATH)
         if not iniHas("group_teleport=1") then
+        elseif what:find("^start") and soloHost() then
+            log("group teleport: nobody else in the session -> the game's own teleport (no gate, no holds)")
         elseif what:find("^start") then
             local pc0 = localPC()
             local m0 = valid(pc0) and try(function() return pc0.Pawn end) or nil
@@ -10781,15 +10871,60 @@ do local f = io.open(OUTRO_PATH, "r"); if f then f:close(); os.remove(OUTRO_PATH
 -- volume without collision. His own logic switched walls back on before, hence the repetition.
 deadBossAreas, bossWallAt = {}, -1000
 function bossWallsOff()
+    -- (12-10) CoopNative names every boss area that starts on a guest's PC with its boss already beaten (the host's check): its walls
+    -- go off at once and stay off, like those of a boss he saw die (before: only those, so beaten bosses from the save kept their mist)
+    local bf = io.open(WIN64 .. "\\plugins\\CoopNative.arenabeaten", "r")
+    if bf then
+        local t = bf:read("*a") or ""; bf:close(); os.remove(WIN64 .. "\\plugins\\CoopNative.arenabeaten")
+        for hex in t:gmatch("%x+") do
+            local want = tonumber(hex, 16)
+            for _, a in ipairs(FindAllOf("BossAreaBase") or {}) do
+                if valid(a) and try(function() return a:GetAddress() end) == want then
+                    local al = try(function() return a:K2_GetActorLocation() end)
+                    local known = false
+                    for _, d in ipairs(deadBossAreas) do
+                        if al and (d.X - al.X) ^ 2 + (d.Y - al.Y) ^ 2 + (d.Z - al.Z) ^ 2 < 100 * 100 then known = true end
+                    end
+                    -- quiet: a boss beaten before - the host's game has these walls simply off (no dissolve effect, which belongs to the kill)
+                    if al and not known then deadBossAreas[#deadBossAreas + 1] = { X = al.X, Y = al.Y, Z = al.Z, quiet = true } end
+                    log("boss door: " .. name(a) .. " started here with its boss beaten (the host's check) -> its walls go off" .. (known and " (known)" or ""))
+                    bossWallAt = -1000
+                    bossWallFastUntil = os.clock() + 5   -- the first 5 s: every tick (his copy turns them back on at its intro)
+                    bossArenaStart = os.clock()
+                    -- (12-10 v0.403: Oliver's footsteps, bark and landing came from the hidden SK_OliverEvil_14 on his PC, never on the
+                    -- host's) his copies of a beaten boss's pre-fight figures are made as inert as the host's: no anim notifies, the
+                    -- animation stopped, the mesh not ticking
+                    local inert = 0
+                    pcall(function()
+                        a.PreStartSKActorList:ForEach(function(_, e)
+                            local sk = e:get()
+                            if valid(sk) then
+                                pcall(function() sk.bShouldDoAnimNotifies = false end)
+                                local mc = try(function() return sk.SkeletalMeshComponent end)
+                                if valid(mc) then
+                                    pcall(function() mc:Stop() end)
+                                    pcall(function() mc:SetComponentTickEnabled(false) end)
+                                end
+                                pcall(function() sk:SetActorTickEnabled(false) end)
+                                inert = inert + 1
+                            end
+                        end)
+                    end)
+                    log("boss door: " .. inert .. " pre-fight figure(s) of " .. name(a) .. " made inert (no animation, no sounds)")
+                end
+            end
+        end
+    end
+    if bossWallFastUntil and os.clock() < bossWallFastUntil then bossWallAt = -1000 end
     if #deadBossAreas == 0 or os.clock() - bossWallAt < 1 then return end
     bossWallAt = os.clock()
     for _, w in ipairs(FindAllOf("BossWallBase") or {}) do
         local wl = valid(w) and try(function() return w:K2_GetActorLocation() end)
-        local near = false
+        local near, loud = false, false
         if wl then
             for _, a in ipairs(deadBossAreas) do
                 local dx, dy, dz = wl.X - a.X, wl.Y - a.Y, wl.Z - a.Z
-                if dx * dx + dy * dy + dz * dz < 12000 * 12000 then near = true end
+                if dx * dx + dy * dy + dz * dz < 12000 * 12000 then near = true; if not a.quiet then loud = true end end
             end
         end
         if near then
@@ -10797,10 +10932,14 @@ function bossWallsOff()
             local block = try(function() return w.BlockWall end)
             local changed = false
             if valid(mist) and (try(function() return mist.bProcessEnable end) ~= false or not try(function() return mist.bHidden end)) then
-                pcall(function() mist:SetActorTickEnabled(true) end)
+                -- (12-10 v0.401: "the fog wall appears for a split second but then disappears") the dissolve (tick on, OnDeactivate,
+                -- DestructEffect) only for a boss he saw die; a boss beaten before just has its mist off, as on the host's PC
+                if loud then pcall(function() mist:SetActorTickEnabled(true) end) end
                 pcall(function() mist:SetStateMistWall(false, true) end)
-                pcall(function() mist:OnDeactivate(true) end)
-                pcall(function() mist:DestructEffect() end)
+                if loud then
+                    pcall(function() mist:OnDeactivate(true) end)
+                    pcall(function() mist:DestructEffect() end)
+                end
                 pcall(function() mist:SetActorHiddenInGame(true) end)
                 changed = true
             end
@@ -10808,7 +10947,7 @@ function bossWallsOff()
                 pcall(function() block:SetActorEnableCollision(false) end)
                 changed = true
             end
-            if changed then log("boss door: " .. name(w) .. " off (mist " .. (valid(mist) and name(mist) or "-") .. ", block " .. (valid(block) and name(block) or "-") .. ")") end
+            if changed then log("boss door: " .. name(w) .. " off" .. (loud and " with the dissolve" or " quietly") .. (bossArenaStart and string.format(" %.2f s after the arena start", os.clock() - bossArenaStart) or "") .. " (mist " .. (valid(mist) and name(mist) or "-") .. ", block " .. (valid(block) and name(block) or "-") .. ")") end
         end
     end
 end
@@ -11288,6 +11427,35 @@ function bossWatchStart(why)
     bwUntil, bwStart, bwNext, bwSeen, bwAreas, bwBusy, bwSk = os.clock() + 12, os.clock(), 0, {}, {}, {}, {}
     bwArenaLevels = bwArenaLevels or {}
     log("boss watch: on for 12 s (" .. why .. ")")
+    -- (12-10 12:07: the UE4SS hooks on the Wwise post functions crashed the host inside UE4SS) the sound log is CoopNative's now
+    tgCmd("soundlog 12")
+end
+-- (12-10, owner: on his PC "he could still hear the boss approaching (or a monster attacking for a split second)" at the rests) every
+-- sound a Blueprint posts during the boss watch is logged with its event and actor (sounds started from C++ code, e.g. animation
+-- notifies, do not pass here)
+function bwSoundLog(kind, ev, actor)
+    if not bwUntil or os.clock() > bwUntil or (bwSounds or 0) >= 60 then return end
+    bwSounds = (bwSounds or 0) + 1
+    local e = try(function() return ev:get() end)
+    local a = try(function() return actor:get() end)
+    local en = (valid(e) and name(e)) or tostring(try(function() return e:ToString() end))
+    log(string.format("boss watch: +%.2f s sound %s %s on %s", os.clock() - bwStart, kind, tostring(en), valid(a) and (name(a) .. " (level " .. bwLevel(a) .. ")") or "-"))
+end
+function bwSoundHooks()
+    if true then return end   -- (12-10 12:07) retired: crashed the host inside UE4SS; CoopNative logs the sounds (sound_log=1)
+    if bwSoundHooked then return end
+    bwSoundHooked = true
+    local n = 0
+    for _, h in ipairs({
+        { "/Script/AkAudio.AkGameplayStatics:PostEvent", function(_, ev, actor) pcall(bwSoundLog, "PostEvent", ev, actor) end },
+        { "/Script/AkAudio.AkGameplayStatics:PostEventAttached", function(_, ev, actor) pcall(bwSoundLog, "PostEventAttached", ev, actor) end },
+        { "/Script/AkAudio.AkGameplayStatics:PostEventAtLocation", function(_, ev) pcall(bwSoundLog, "PostEventAtLocation", ev, nil) end },
+        { "/Script/AkAudio.AkComponent:PostAkEvent", function(ctx, ev) local c = try(function() return ctx:get() end); pcall(bwSoundLog, "PostAkEvent", ev, valid(c) and { get = function() return try(function() return c:GetOwner() end) end } or nil) end },
+    }) do
+        local ok = pcall(function() RegisterHook(h[1], h[2]) end)
+        if ok then n = n + 1 end
+    end
+    log("boss watch: " .. n .. " sound hook(s) registered")
 end
 function bwLevel(a)
     local lv = try(function() return a:GetOuter() end)
@@ -11391,6 +11559,18 @@ function bossWatchTick()
                 end)
             end)
             st = st .. ", pre-fight models [" .. table.concat(parts, "; ") .. "]"
+            -- (12-10 Collins: the owner also saw the fog walls) the arena's own walls: shown / collision on each PC
+            local walls = {}
+            pcall(function()
+                b.Walls:ForEach(function(_, e)
+                    local wl = e:get()
+                    if valid(wl) then
+                        walls[#walls + 1] = string.format("%s hidden %s collision %s", name(wl), tostring(try(function() return wl.bHidden end)),
+                            tostring(try(function() return wl:GetActorEnableCollision() end)))
+                    end
+                end)
+            end)
+            if #walls > 0 then st = st .. ", walls [" .. table.concat(walls, "; ") .. "]" end
             bwArenaLevels[bwLevel(b)] = true
             if not bwAreas[a] then bwAreas[a] = { st = st, n = name(b) }; log(string.format("boss watch: +%.2f s boss area %s (level %s) | %s", t, name(b), bwLevel(b), st))
             elseif bwAreas[a].st ~= st then bwAreas[a].st = st; log(string.format("boss watch: +%.2f s boss area %s | %s", t, bwAreas[a].n, st)) end

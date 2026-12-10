@@ -979,7 +979,7 @@ static void arr_tick(void) {
 // The sequences played on this PC during the gate are listed in plugins\CoopNative.memseq (the host sends its list to the guests:
 // on his PC Memory_e02430_005, played by the level script's BeginPlay, did not play at 17:44).
 // g_rsmem_at (guest): a restoration memory runs; its museum's own end (FinishMuseum: his own trip back) is not run (crashed 17:47:27).
-static volatile ULONGLONG g_memgate_at, g_rsmem_at;
+static volatile ULONGLONG g_memgate_at, g_rsmem_at, g_memgate_appear_at;
 static volatile uintptr_t g_memgate_pc, g_memgate_req_pc;
 static volatile LONG g_memgate_own_fade, g_memgate_arm_pending, g_memgate_req_fade, g_memgate_asked, g_memgate_yes;
 #define MEMSEQ_N 16
@@ -999,7 +999,7 @@ static void memgate_arm(void) {
     uintptr_t pc = g_memgate_req_pc;
     g_memgate_pc = pc; g_memgate_own_fade = g_memgate_req_fade;
     g_fade_held_n = 0; g_fade_hold_at = now; InterlockedExchange(&g_fade_hold, 1);
-    g_memgate_at = now; g_memgate_asked = 0; g_memgate_yes = 0;
+    g_memgate_at = now; g_memgate_asked = 0; g_memgate_yes = 0; g_memgate_appear_at = 0;
     g_memseq_n = 0;
     { char p[MAX_PATH + 32]; snprintf(p, sizeof p, "%sCoopNative.memseq", g_dir); DeleteFileA(p); }
     if (!g_coop_host) g_rsmem_at = now;
@@ -1033,13 +1033,19 @@ static void memgate_tick(void) {
     ULONGLONG now = GetTickCount64();
     if (g_arr_cur != 1 || !g_arr_state) { memgate_end("another scene took the arrival gate"); return; }
     g_arr_last_upd = now;   // loading: no museum call yet, the gate stays
-    if (g_arr_state == 1 && g_memgate_asked) {
+    // (12-10 11:06, Prometheus III: Memory_e02530 never asks IsPlayerPlayable - 48 of the 60 memory levels do not; they play their
+    // opening at BeginPlay - so neither PC got ready and both waited for the 60 s cap) ready = our character has appeared (its
+    // AppearPC unfade held) and the memory runs here: it asked, or it played a scene during the gate, or 1.5 s have passed since
+    if (g_arr_state == 1) {
         int appeared = 0;
         for (LONG i = 0; i < g_fade_held_n && i < 8; i++) if (g_fade_held[i] == 101) appeared = 1;
-        if (appeared || g_memgate_yes) {
+        if (appeared && !g_memgate_appear_at) g_memgate_appear_at = now;
+        int running = g_memgate_asked || g_memseq_n > 0 || (g_memgate_appear_at && now - g_memgate_appear_at >= 1500);
+        if ((appeared && running) || (g_memgate_asked && g_memgate_yes)) {
             g_arr_state = 2; g_arr_ready_at = now;
-            logf_("restoration memory: READY TO PLAY %.1f s after the gate (the memory runs here and %s) -> held for the go (%d s at most)",
-                  (now - g_arr_start_at) / 1000.0, appeared ? "our character has appeared: only its screen lift is left" : "it says we may start",
+            logf_("restoration memory: READY TO PLAY %.1f s after the gate (%s; %s) -> held for the go (%d s at most)",
+                  (now - g_arr_start_at) / 1000.0, appeared ? "our character has appeared: only its screen lift is left" : "the memory says we may start",
+                  g_memgate_asked ? "the memory asked" : g_memseq_n > 0 ? "the memory played its first scene" : "1.5 s after our character appeared",
                   MEMGATE_READY_CAP_MS / 1000);
             arr_publish();
         }
@@ -1347,6 +1353,74 @@ static uint8_t detour_check_progress(void *symbol, void *ctx) {
 #define ADDR_ARENA_BEGINPLAY 0x14069FEF0ULL
 typedef void (*arena_bp_fn)(void *arena);
 static arena_bp_fn g_orig_arena_bp;
+// (12-10, Collins St02: his game hid the 5 pre-fight models at the arena's start, 0.6 s later they were shown again and stood until
+// the host's removal came; owner: "these fixes need to account for other instances too") the solo study showed single player also
+// rebuilds the arena at every rest - only the host's copy knows the boss is beaten. So his copy now takes that decision as a whole:
+// it is marked beaten (bIsBossDefeated +0x3E6), its pre-fight models are hidden, and for 30 s any call that would show one of them
+// again (AActor::SetActorHiddenInGame, the vtable +0x2C0 target, hooked once at the first such arena) is refused and logged with
+// its caller - the host's game has them gone. ABossAreaBase is the one class of every boss area in the game.
+// (12-10, owner: on the guest's PC "he could still hear the boss approaching" at rests) sound log, sound_log=1: while CoopProbe's
+// boss watch runs ("soundlog <s>"), every Wwise event posted through UAkComponent::PostAkEvent (impl 0x154BD9CA0) or
+// UAkGameplayStatics::PostEvent (impl 0x154BDB290) is logged with its event and owner. (The first try, UE4SS RegisterHook on the
+// same functions from Lua, crashed the host inside UE4SS when the player's Mistle animation posted its sound.)
+static volatile ULONGLONG g_soundlog_until, g_soundlog_from;
+static volatile LONG g_soundlog_n;
+typedef int64_t (*ak8_fn)(void *, void *, void *, void *, void *, void *, void *, void *);
+static ak8_fn g_orig_ak_comp_post, g_orig_ak_static_post;
+static void soundlog_line(const char *kind, void *ev, uintptr_t owner) {
+    ULONGLONG now = GetTickCount64();
+    if (!g_soundlog_until || now > g_soundlog_until || InterlockedIncrement(&g_soundlog_n) > 80) return;
+    char en[96] = "?", on[96] = "-";
+    if (ev && obj_alive((uintptr_t)ev)) mz_name((uintptr_t)ev, en, sizeof en);
+    if (owner && obj_alive(owner)) mz_name(owner, on, sizeof on);
+    logf_("sound: +%.2f s %s %s on %s", (now - g_soundlog_from) / 1000.0, kind, en, on);
+}
+static int64_t detour_ak_comp_post(void *self, void *ev, void *c, void *d, void *e, void *f, void *g, void *h) {
+    if (g_soundlog_until) {
+        uintptr_t comp = (uintptr_t)self, owner = 0;
+        if (comp && readable(comp + 0x20, 8)) owner = *(uintptr_t *)(comp + 0x20);   // UObject outer = the component's actor
+        soundlog_line("PostAkEvent", ev, owner);
+    }
+    return g_orig_ak_comp_post(self, ev, c, d, e, f, g, h);
+}
+static int64_t detour_ak_static_post(void *ev, void *actor, void *c, void *d, void *e, void *f, void *g, void *h) {
+    if (g_soundlog_until) soundlog_line("PostEvent", ev, (uintptr_t)actor);
+    return g_orig_ak_static_post(ev, actor, c, d, e, f, g, h);
+}
+#define ARENA_GUARD_N 16
+static volatile uintptr_t g_arena_guard[ARENA_GUARD_N];
+static volatile ULONGLONG g_arena_guard_at;
+static uintptr_t g_sahig_at;
+typedef void (*sahig_fn)(void *actor, uint8_t hidden);
+static sahig_fn g_orig_sahig;
+static void detour_sahig(void *actor, uint8_t hidden) {
+    if (!hidden && g_arena_guard_at && GetTickCount64() - g_arena_guard_at < 30000) {
+        for (int i = 0; i < ARENA_GUARD_N; i++) {
+            if (g_arena_guard[i] && g_arena_guard[i] == (uintptr_t)actor) {
+                char mn[96];
+                mz_name((uintptr_t)actor, mn, sizeof mn);
+                logf_("boss arena: %s was to be shown again on our PC (caller 0x%llX) -> kept hidden: the host's game has the boss beaten",
+                      mn, (unsigned long long)(uintptr_t)__builtin_return_address(0));
+                // (12-10 v0.403) who starts the pre-fight setup on his copy (the figures' intro animation with Oliver's sounds, the
+                // walls' mist): the whole call chain, once per caller and arena start
+                static ULONGLONG bt_at[4]; static uintptr_t bt_caller[4];
+                uintptr_t rc = (uintptr_t)__builtin_return_address(0);
+                int slot = -1, seen = 0;
+                for (int k = 0; k < 4; k++) { if (bt_caller[k] == rc && bt_at[k] == g_arena_guard_at) seen = 1; if (slot < 0 && bt_at[k] != g_arena_guard_at) slot = k; }
+                if (!seen && slot >= 0) {
+                    bt_at[slot] = g_arena_guard_at; bt_caller[slot] = rc;
+                    void *frames[28];
+                    USHORT n = RtlCaptureStackBackTrace(1, 28, frames, NULL);
+                    char bt[28 * 20] = "";
+                    for (USHORT j = 0; j < n; j++) { char one[20]; snprintf(one, sizeof one, " %llX", (unsigned long long)(uintptr_t)frames[j]); strcat_s(bt, sizeof bt, one); }
+                    logf_("boss arena: call chain of that show (caller 0x%llX):%s", (unsigned long long)rc, bt);
+                }
+                return;
+            }
+        }
+    }
+    g_orig_sahig(actor, hidden);
+}
 static void detour_arena_bp(void *arena) {
     g_orig_arena_bp(arena);
     uintptr_t a = (uintptr_t)arena;
@@ -1370,10 +1444,25 @@ static void detour_arena_bp(void *arena) {
     if (!def) { logf_("boss arena: %s began play on our PC (role %u): \"%s\" not reached -> left as it is", an, role, sym); return; }
     uintptr_t data = *(uintptr_t *)(a + 0x4E8);
     int n = *(int *)(a + 0x4F0), hid = 0;
+    if (readable(a + 0x3E6, 1)) *(uint8_t *)(a + 0x3E6) = 1;   // bIsBossDefeated: his copy knows what the host's knows
     if (n > 0 && n < 64 && data && readable(data, (size_t)n * 8)) {
         for (int i = 0; i < n; i++) {
             uintptr_t m = ((uintptr_t *)data)[i];
             if (!obj_alive(m) || !readable(*(uintptr_t *)m + 0x2C0, 8)) continue;
+            if (!g_sahig_at) {
+                uintptr_t fn = *(uintptr_t *)(*(uintptr_t *)m + 0x2C0);
+                if (fn && readable(fn, 16)) {
+                    MH_STATUS c = MH_CreateHook((void *)fn, (void *)detour_sahig, (void **)&g_orig_sahig);
+                    MH_STATUS e = c == MH_OK ? MH_EnableHook((void *)fn) : c;
+                    g_sahig_at = fn;
+                    logf_("boss arena: SetActorHiddenInGame 0x%llX hooked (keeps a beaten boss's models hidden on our PC) -> %s / %s",
+                          (unsigned long long)fn, MH_StatusToString(c), MH_StatusToString(e));
+                }
+            }
+            for (int j = 0; j < ARENA_GUARD_N; j++) {   // newest arena first: older entries are overwritten in turn
+                if (!g_arena_guard[j] || !obj_alive(g_arena_guard[j]) || j == ARENA_GUARD_N - 1) { g_arena_guard[j] = m; break; }
+            }
+            g_arena_guard_at = GetTickCount64();
             ((void (*)(void *, uint8_t))(*(void ***)m)[0x2C0 / 8])((void *)m, 1);
             char mn[96];
             mz_name(m, mn, sizeof mn);
@@ -1381,8 +1470,32 @@ static void detour_arena_bp(void *arena) {
             hid++;
         }
     }
-    logf_("boss arena: %s began play on our PC (role %u): \"%s\" already reached (the check the host's arena runs) -> %d pre-fight model(s) hidden at its start, as the host's game has them gone",
-          an, role, sym, hid);
+    // (12-10 round 2: no figures any more, but the fog walls still showed - no collision) the arena's walls (Walls +0x5D8,
+    // ABossWallBase: BlockWall +0x380, MistWall +0x388): the mist is hidden here in the same step and guarded like the models;
+    // CoopProbe then switches them off with the game's own setters (its boss-door routine of 11-03, which so far only knew bosses
+    // he saw die in this run) - told through CoopNative.arenabeaten
+    int walls = 0;
+    uintptr_t wd = readable(a + 0x5D8, 0x10) ? *(uintptr_t *)(a + 0x5D8) : 0;
+    int wn = wd ? *(int *)(a + 0x5E0) : 0;
+    if (wn > 0 && wn < 32 && readable(wd, (size_t)wn * 8)) {
+        for (int i = 0; i < wn; i++) {
+            uintptr_t wl = ((uintptr_t *)wd)[i];
+            if (!obj_alive(wl) || !readable(wl + 0x388, 8)) continue;
+            uintptr_t mist = *(uintptr_t *)(wl + 0x388);
+            if (!obj_alive(mist) || !readable(*(uintptr_t *)mist + 0x2C0, 8)) continue;
+            for (int j = 0; j < ARENA_GUARD_N; j++) {
+                if (!g_arena_guard[j] || !obj_alive(g_arena_guard[j]) || j == ARENA_GUARD_N - 1) { g_arena_guard[j] = mist; break; }
+            }
+            ((void (*)(void *, uint8_t))(*(void ***)mist)[0x2C0 / 8])((void *)mist, 1);
+            walls++;
+        }
+    }
+    char bp[MAX_PATH + 32];
+    snprintf(bp, sizeof bp, "%sCoopNative.arenabeaten", g_dir);
+    FILE *bf = fopen(bp, "a");
+    if (bf) { fprintf(bf, "%llX\n", (unsigned long long)a); fclose(bf); }
+    logf_("boss arena: %s began play on our PC (role %u): \"%s\" already reached (the check the host's arena runs) -> marked beaten, %d pre-fight model(s) and %d wall mist(s) hidden at its start and kept hidden, as the host's game has them gone",
+          an, role, sym, hid, walls);
 }
 
 // Game-thread pump (2026-10-30, after the Lies of P study, which drains its queue from a hooked engine tick): UGameEngine::Tick
@@ -1518,6 +1631,9 @@ static int g_lock_reset_tp;                // lock_reset_tp=1
 static void rec_window(int seconds, const char *why);
 static int g_skip_fields[16], g_skip_n;
 static volatile LONG g_in_ui_tp, g_vote_pass;   // teleport vote: inside the menu teleport call / the next one may go through
+// (12-10, owner: "even though it is single player, teleporting from place to place has a delay") CoopProbe says "solo 1" while
+// we are the host and nobody else is in the session: the teleport then is the game's own (no vote hold, no group-teleport marker)
+static volatile LONG g_solo;
 static int g_vote_on;                          // teleport_vote=1
 static int g_vote_hb;                          // vote_home_base=1 (2026-11-21, owner: "can we have the teleport vote work for the home base too?")
 static volatile LONG g_tp_pending;
@@ -1528,7 +1644,7 @@ static uint64_t detour_spawn_impl(void *self, int64_t field, int64_t point, void
     for (int i = 0; i < g_skip_n; i++) if (g_skip_fields[i] == fid) skip = 1;
     InterlockedExchange(&g_tp_skip, skip);
     logf_("teleport destination: FieldID %d, PointIndex %d%s", fid, pid, skip ? "  (teleport_skip_fields: vanilla behaviour)" : "");
-    if (g_vote_on && g_in_ui_tp) {
+    if (g_vote_on && g_in_ui_tp && !g_solo) {
         LONG pass = InterlockedExchange(&g_vote_pass, 0);
         if (!pass && (fid != 0 || g_vote_hb)) {
             char vp[MAX_PATH + 32];
@@ -3140,6 +3256,16 @@ static void run_command(char *buf) {
         if (g_tg_ini) fcbcguard_cmd((uintptr_t)a);
     } else if (strcmp(buf, "traitscan") == 0) {
         trait_scan();
+    } else if (strncmp(buf, "soundlog ", 9) == 0) {
+        int sec = atoi(buf + 9);
+        g_soundlog_from = GetTickCount64(); g_soundlog_n = 0;
+        g_soundlog_until = sec > 0 ? g_soundlog_from + (ULONGLONG)sec * 1000 : 0;
+        if (sec > 0) logf_("sound: logging Wwise events for %d s", sec);
+    } else if (strncmp(buf, "solo ", 5) == 0) {
+        LONG v = atoi(buf + 5) ? 1 : 0;
+        if (InterlockedExchange(&g_solo, v) != v)
+            logf_("%s", v ? "alone in the session: teleports are the game's own (no vote hold, no group teleport)"
+                          : "someone else is in the session: teleport vote and group teleport are on again");
     } else if (strncmp(buf, "votepass", 8) == 0) {
         InterlockedExchange(&g_vote_pass, 1);
         logf_("teleport vote: passed, the next Mistle teleport goes through");
@@ -7292,6 +7418,12 @@ static DWORD WINAPI worker(LPVOID unused) {
         if (g_lp_log_on || g_private_lobby) CreateThread(NULL, 0, lp_thread, NULL, 0, NULL);   // (12-01) research for a third player
         if (strstr(lini, "memory_zone_host=1")) { g_mz_on = 1; CreateThread(NULL, 0, mz_thread, NULL, 0, NULL); }   // (12-01) the host decides
         if (strstr(lini, "guest_save=1")) { g_guest_save_on = 1; CreateThread(NULL, 0, gs_window_thread, NULL, 0, NULL); }   // (12-09) the guest's leave save
+        if (strstr(lini, "sound_log=1")) {   // (12-10) sound log during the boss watch
+            install("AkComponent:PostAkEvent", 0x154BD9CA0ULL, "\x49\x89\xE3\x53\x48\x83\xEC\x70\x49\x89\x6B\x08\x31\xDB\x49\x89",
+                    (void *)detour_ak_comp_post, (void **)&g_orig_ak_comp_post);
+            install("AkGameplayStatics:PostEvent", 0x154BDB290ULL, "\x40\x53\x57\x41\x54\x41\x55\x41\x56\x48\x83\xEC\x70\x45\x31\xED",
+                    (void *)detour_ak_static_post, (void **)&g_orig_ak_static_post);
+        }
         if (strstr(lini, "boss_arena_guest=1"))   // (12-09) a beaten boss's arena on a guest's PC: his game runs the host's defeat check
             install("BossAreaBase:BeginPlay", ADDR_ARENA_BEGINPLAY,
                     "\xE9\x0B\xD5\x2A\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_arena_bp, (void **)&g_orig_arena_bp);
@@ -7458,6 +7590,12 @@ static DWORD WINAPI worker(LPVOID unused) {
     { char hini[8192]; if (read_small_file("CoopNative.ini", hini, sizeof hini) && strstr(hini, "restore_sync=1"))
         install("HostPlayingCheck", ADDR_HOST_PLAYING, "\xE9\xFB\xAF\x75\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC",
                 (void *)detour_hostplay, (void **)&g_orig_hostplay); }
+    // (12-10 10:53 round: installed with the 42 late hooks at the restoration gate, this one was in only 5 s later, after the guest's
+    // memory had already asked and started its intro -> his gate never reported ready) with arrival_sync=1 it goes in at start; it
+    // only passes the game's answer through while no gate holds it
+    { char pini[8192]; if (read_small_file("CoopNative.ini", pini, sizeof pini) && strstr(pini, "arrival_sync=1"))
+        install("MuseumUtilityActor:IsPlayerPlayable", ADDR_EXEC_PLAYER_PLAYABLE,
+                "\xE9\x1B\xA1\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_playable, (void **)&g_orig_playable); }
     install("AssertFatal", 0x1494F9D20ULL,
             "\x4C\x89\x4C\x24\x20\x53\x55\x56\x41\x56\xB8\x68\x29\x00\x00\xE8", (void *)detour_assert_fatal, (void **)&g_orig_assert_fatal);
     install("AppearFinish", 0x1405B07B0ULL,
@@ -7792,11 +7930,14 @@ static DWORD WINAPI worker(LPVOID unused) {
         // item 10 (2026-10-30): a vestige restoration plays a memory without a boss kill: also install them at a memory start
         // 11-26: also at a guest's first talk with an NPC (the talk override answered): the Louis follower offer left his screen black,
         // and these show what his scenario waits for
-        if ((g_bosskill_at || g_memory_at || g_restore_seen_at || restui_fresh() || g_vest_menu_at || g_talk_answers > 0) && !g_late_installed && InterlockedExchange(&g_late_installed, 1) == 0) {
-            logf_("late scenario trace: installing %d hooks (%s)", LATE_N, g_bosskill_at ? "after the boss kill" : g_memory_at ? "memory start" :
+        // (12-10 10:42 round: a guest who had just joined and talked to nobody had none of these when the host's restoration memory
+        // started -> no IsPlayerPlayable hook, his gate never reported ready, both screens waited for the 30 s cap) the restoration
+        // memory gate counts too; its memory level needs seconds to load, the hooks go in within a second
+        if ((g_bosskill_at || g_memory_at || g_restore_seen_at || restui_fresh() || g_vest_menu_at || g_talk_answers > 0 || g_memgate_at) && !g_late_installed && InterlockedExchange(&g_late_installed, 1) == 0) {
+            logf_("late scenario trace: installing %d hooks (%s)", LATE_N, g_memgate_at ? "restoration memory gate" : g_bosskill_at ? "after the boss kill" : g_memory_at ? "memory start" :
                   (g_talk_answers > 0 && !g_vest_menu_at && !g_restore_seen_at) ? "a talk with an NPC" : "restoration chosen in a talk menu");
             for (int i = 0; i < LATE_N; i++) install(g_late_name[i], g_late_addr[i], g_late_expect[i], g_late_det[i], (void **)&g_late_orig[i]);
-            if (g_diag_hooks || g_arr_on) install("MuseumUtilityActor:IsPlayerPlayable", ADDR_EXEC_PLAYER_PLAYABLE,
+            if ((g_diag_hooks || g_arr_on) && !g_orig_playable) install("MuseumUtilityActor:IsPlayerPlayable", ADDR_EXEC_PLAYER_PLAYABLE,
                     "\xE9\x1B\xA1\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_playable, (void **)&g_orig_playable);
         }
         // museum field dump every 3 s for 3 minutes after it began (raw reads on the worker)

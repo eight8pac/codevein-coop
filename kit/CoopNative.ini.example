@@ -1,4 +1,4 @@
-; Code Vein seamless co-op - internal switches, release defaults (DRAFT, kit v0.360, 2026-12-01)
+; Code Vein seamless co-op - internal switches, release defaults (kit v0.405, 2026-12-10)
 ;
 ; Copied as <game>\CodeVein\Binaries\Win64\plugins\CoopNative.ini on every PC (host and guest).
 ; Players change the main choices in seamless_coop_settings.ini (password, auto host and join, votes, rewards,
@@ -67,6 +67,10 @@ flavor_sync=1
 fall_voice=1
 weapon_reshow=1
 
+; a beaten boss's area rebuilt on a guest's PC (rests, area loads) takes the host's decision at its start: no pre-fight
+; figures, no figure sounds, its fog walls off (every boss area)
+boss_arena_guest=1
+
 ; ---- Home Base ----
 hb_base_mode=1
 hb_keep_layout=1
@@ -84,6 +88,8 @@ story_scene_share_guest=1
 guest_flow_dedupe=1
 
 ; ---- Story: the host's story, conversations held for the guest (see [Story] in the settings file) ----
+; the guest can talk to NPCs in a session (which conversations he may have is the story gate's job)
+guest_talk_prompt=1
 story_mode=host
 story_scene_gate=block
 story_talk_override=1
@@ -110,6 +116,12 @@ vestige_keep=1
 vestige_relay=1
 memory_vote=1
 host_vestige=1
+; vestige restoration together (12-09/12-10): everyone is asked at the restoration's confirm, both loading screens and the memory
+; start together, a guest may ask for a restoration (the host's game runs it as its own), and every player who had the parts and
+; watched gets the vestige and its story progress (a player without the parts gets a short notice)
+vestige_vote_confirm=1
+restore_sync=1
+guest_memory=1
 
 ; ---- Doors and Mistles: the guest opens doors and lights Mistles in the host's world ----
 guest_doors=1
@@ -117,6 +129,8 @@ guest_mistles=1
 
 ; ---- Stability and protection ----
 lua_game_thread_loop=1
+; a streamed level added again on a guest's PC keeps its world settings (Home Base after a vestige memory)
+ws_repair=1
 lua_crash_lines=1
 crash_watch=1
 save_identity_guard=1
@@ -127,7 +141,7 @@ net_rate_boost=1
 unstuck_key=F8
 
 ; ---- Not in the release yet (switched off here) ----
-; guest_vestige: the guest's own vestige restoration in co-op, does not play together yet
+; guest_vestige: the guest's own restoration screen (replaced: a guest's request now runs the host's restoration, restore_sync)
 ; group_rest: heal every player at the host's rest, untested
 ; chain_follow, sync_spawn, memory_intro_hostplace: earlier designs, replaced
 ;
@@ -136,4 +150,5 @@ unstuck_key=F8
 ;
 ; ---- Diagnostics (logs only; switch on when asked for a log) ----
 ; trig_census, trigger_trace, story_trace, scenario_trace, trace_death, scene_trace, hud_trace, phase_trace,
-; float_rec, memory_intro_trace, subtitle_study, diag_trace
+; float_rec, memory_intro_trace, subtitle_study, diag_trace, boss_watch, boss_wall_watch, rest_census, sound_log, fade_trace,
+; lobby_probe
