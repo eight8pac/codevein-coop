@@ -2493,6 +2493,14 @@ function restReloadTick()
         table.sort(names)
         local ea, en = rrEnemies()
         rrNeed = (rrGuest and rrGuest.done or 0) + 1
+        -- (12-10 11:57: the 3rd rest came 3.5 s after the 2nd; the gate was only re-checked once a reload had finished, so it still said
+        -- "allowed" from before the 2nd -> the guest's game had to drop enemy levels it was still adding -> stack overflow) the gate
+        -- closes the moment a reload starts and opens again only once ours is back and the guest's game has loaded it too
+        if rrOk then
+            rrOk = false
+            tgCmd("restreload_ok 0")
+            rrLog("not now: our reload #" .. seq .. " is still running (until our enemy levels are back and the guest's game has them too)")
+        end
         rrState = { seq = seq, at = now, phase = "wait", lv = lv, names = names, ea = ea, en = en, sawClosed = false }
         if #names > 0 then pcall(rrFade, true, "our rest reloads the enemy levels") end
         rrLog("#" .. seq .. " watching " .. (#names > 0 and table.concat(names, ", ") or "no enemy level") .. " (" .. en .. " enemies)")
@@ -10877,7 +10885,8 @@ function bossWallsOff()
                     for _, d in ipairs(deadBossAreas) do
                         if al and (d.X - al.X) ^ 2 + (d.Y - al.Y) ^ 2 + (d.Z - al.Z) ^ 2 < 100 * 100 then known = true end
                     end
-                    if al and not known then deadBossAreas[#deadBossAreas + 1] = { X = al.X, Y = al.Y, Z = al.Z } end
+                    -- quiet: a boss beaten before - the host's game has these walls simply off (no dissolve effect, which belongs to the kill)
+                    if al and not known then deadBossAreas[#deadBossAreas + 1] = { X = al.X, Y = al.Y, Z = al.Z, quiet = true } end
                     log("boss door: " .. name(a) .. " started here with its boss beaten (the host's check) -> its walls go off" .. (known and " (known)" or ""))
                     bossWallAt = -1000
                 end
@@ -10888,11 +10897,11 @@ function bossWallsOff()
     bossWallAt = os.clock()
     for _, w in ipairs(FindAllOf("BossWallBase") or {}) do
         local wl = valid(w) and try(function() return w:K2_GetActorLocation() end)
-        local near = false
+        local near, loud = false, false
         if wl then
             for _, a in ipairs(deadBossAreas) do
                 local dx, dy, dz = wl.X - a.X, wl.Y - a.Y, wl.Z - a.Z
-                if dx * dx + dy * dy + dz * dz < 12000 * 12000 then near = true end
+                if dx * dx + dy * dy + dz * dz < 12000 * 12000 then near = true; if not a.quiet then loud = true end end
             end
         end
         if near then
@@ -10900,10 +10909,14 @@ function bossWallsOff()
             local block = try(function() return w.BlockWall end)
             local changed = false
             if valid(mist) and (try(function() return mist.bProcessEnable end) ~= false or not try(function() return mist.bHidden end)) then
-                pcall(function() mist:SetActorTickEnabled(true) end)
+                -- (12-10 v0.401: "the fog wall appears for a split second but then disappears") the dissolve (tick on, OnDeactivate,
+                -- DestructEffect) only for a boss he saw die; a boss beaten before just has its mist off, as on the host's PC
+                if loud then pcall(function() mist:SetActorTickEnabled(true) end) end
                 pcall(function() mist:SetStateMistWall(false, true) end)
-                pcall(function() mist:OnDeactivate(true) end)
-                pcall(function() mist:DestructEffect() end)
+                if loud then
+                    pcall(function() mist:OnDeactivate(true) end)
+                    pcall(function() mist:DestructEffect() end)
+                end
                 pcall(function() mist:SetActorHiddenInGame(true) end)
                 changed = true
             end
@@ -10911,7 +10924,7 @@ function bossWallsOff()
                 pcall(function() block:SetActorEnableCollision(false) end)
                 changed = true
             end
-            if changed then log("boss door: " .. name(w) .. " off (mist " .. (valid(mist) and name(mist) or "-") .. ", block " .. (valid(block) and name(block) or "-") .. ")") end
+            if changed then log("boss door: " .. name(w) .. " off" .. (loud and " with the dissolve" or " quietly") .. " (mist " .. (valid(mist) and name(mist) or "-") .. ", block " .. (valid(block) and name(block) or "-") .. ")") end
         end
     end
 end
@@ -11391,6 +11404,34 @@ function bossWatchStart(why)
     bwUntil, bwStart, bwNext, bwSeen, bwAreas, bwBusy, bwSk = os.clock() + 12, os.clock(), 0, {}, {}, {}, {}
     bwArenaLevels = bwArenaLevels or {}
     log("boss watch: on for 12 s (" .. why .. ")")
+    pcall(bwSoundHooks)
+    bwSounds = 0
+end
+-- (12-10, owner: on his PC "he could still hear the boss approaching (or a monster attacking for a split second)" at the rests) every
+-- sound a Blueprint posts during the boss watch is logged with its event and actor (sounds started from C++ code, e.g. animation
+-- notifies, do not pass here)
+function bwSoundLog(kind, ev, actor)
+    if not bwUntil or os.clock() > bwUntil or (bwSounds or 0) >= 60 then return end
+    bwSounds = (bwSounds or 0) + 1
+    local e = try(function() return ev:get() end)
+    local a = try(function() return actor:get() end)
+    local en = (valid(e) and name(e)) or tostring(try(function() return e:ToString() end))
+    log(string.format("boss watch: +%.2f s sound %s %s on %s", os.clock() - bwStart, kind, tostring(en), valid(a) and (name(a) .. " (level " .. bwLevel(a) .. ")") or "-"))
+end
+function bwSoundHooks()
+    if bwSoundHooked then return end
+    bwSoundHooked = true
+    local n = 0
+    for _, h in ipairs({
+        { "/Script/AkAudio.AkGameplayStatics:PostEvent", function(_, ev, actor) pcall(bwSoundLog, "PostEvent", ev, actor) end },
+        { "/Script/AkAudio.AkGameplayStatics:PostEventAttached", function(_, ev, actor) pcall(bwSoundLog, "PostEventAttached", ev, actor) end },
+        { "/Script/AkAudio.AkGameplayStatics:PostEventAtLocation", function(_, ev) pcall(bwSoundLog, "PostEventAtLocation", ev, nil) end },
+        { "/Script/AkAudio.AkComponent:PostAkEvent", function(ctx, ev) local c = try(function() return ctx:get() end); pcall(bwSoundLog, "PostAkEvent", ev, valid(c) and { get = function() return try(function() return c:GetOwner() end) end } or nil) end },
+    }) do
+        local ok = pcall(function() RegisterHook(h[1], h[2]) end)
+        if ok then n = n + 1 end
+    end
+    log("boss watch: " .. n .. " sound hook(s) registered")
 end
 function bwLevel(a)
     local lv = try(function() return a:GetOuter() end)
