@@ -7792,8 +7792,11 @@ static DWORD WINAPI worker(LPVOID unused) {
         // item 10 (2026-10-30): a vestige restoration plays a memory without a boss kill: also install them at a memory start
         // 11-26: also at a guest's first talk with an NPC (the talk override answered): the Louis follower offer left his screen black,
         // and these show what his scenario waits for
-        if ((g_bosskill_at || g_memory_at || g_restore_seen_at || restui_fresh() || g_vest_menu_at || g_talk_answers > 0) && !g_late_installed && InterlockedExchange(&g_late_installed, 1) == 0) {
-            logf_("late scenario trace: installing %d hooks (%s)", LATE_N, g_bosskill_at ? "after the boss kill" : g_memory_at ? "memory start" :
+        // (12-10 10:42 round: a guest who had just joined and talked to nobody had none of these when the host's restoration memory
+        // started -> no IsPlayerPlayable hook, his gate never reported ready, both screens waited for the 30 s cap) the restoration
+        // memory gate counts too; its memory level needs seconds to load, the hooks go in within a second
+        if ((g_bosskill_at || g_memory_at || g_restore_seen_at || restui_fresh() || g_vest_menu_at || g_talk_answers > 0 || g_memgate_at) && !g_late_installed && InterlockedExchange(&g_late_installed, 1) == 0) {
+            logf_("late scenario trace: installing %d hooks (%s)", LATE_N, g_memgate_at ? "restoration memory gate" : g_bosskill_at ? "after the boss kill" : g_memory_at ? "memory start" :
                   (g_talk_answers > 0 && !g_vest_menu_at && !g_restore_seen_at) ? "a talk with an NPC" : "restoration chosen in a talk menu");
             for (int i = 0; i < LATE_N; i++) install(g_late_name[i], g_late_addr[i], g_late_expect[i], g_late_det[i], (void **)&g_late_orig[i]);
             if (g_diag_hooks || g_arr_on) install("MuseumUtilityActor:IsPlayerPlayable", ADDR_EXEC_PLAYER_PLAYABLE,
