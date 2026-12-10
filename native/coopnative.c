@@ -128,6 +128,11 @@ static volatile LONG g_guest_mem;                  // (12-09) guest_memory=1 (bo
 static volatile ULONGLONG g_guestmem_block_at;     // guest: his own restoration's trip is not made (the next restoration loading screen, 20 s)
 static volatile LONG g_restdlg_name;              // (12-09) name index of 'VestigeRestoreConfirmDialog' (CoopProbe)
 static volatile LONG g_rsync_on;                   // (12-09) restore_sync=1 (both): a restoration memory starts on both PCs together (owner blueprint)
+// (12-10) party framework (more than one guest), defined with the lobby code further down; used by the command reader
+static volatile LONG g_max_players;
+static volatile LONG g_game_open;
+static volatile ULONGLONG g_game_open_at;
+static volatile uintptr_t g_host_char;   // a guest's PC: the host's character (CoopProbe, "hostchar")
 static volatile LONG g_vest_vote_confirm;           // (12-09) vestige_vote_confirm=1: the restoration's vote at its confirm, not at the menu           // (12-09) guest_talk_prompt=1: NPC talk prompts on the guest
 static volatile LONG g_arrival_shown;               // (12-09) the join notice of this session was shown
 static volatile LONG g_quiet_arrival;              // quiet_arrival=1 (both, 11-27): "{guestname} has rushed over" / "You have come to the aid" only at the join
@@ -3233,6 +3238,14 @@ static void run_command(char *buf) {
     } else if (strncmp(buf, "mydeath", 7) == 0) {
         g_own_death_at = GetTickCount64();
         logf_("coop keep: our character died -> the death end of co-op is blocked for 60 s");
+    } else if (strncmp(buf, "gameopen ", 9) == 0) {
+        LONG v = atoi(buf + 9) ? 1 : 0;
+        g_game_open_at = GetTickCount64();
+        if (InterlockedExchange(&g_game_open, v) != v && g_max_players > 2)
+            logf_("party: the game %s the session (CoopSeamless)", v ? "wants to keep open" : "closes");
+    } else if (strncmp(buf, "hostchar ", 9) == 0) {
+        uintptr_t h = (uintptr_t)strtoull(buf + 9, NULL, 16);
+        if (h != g_host_char) { g_host_char = h; logf_("party: the host's character on our PC is 0x%llX", (unsigned long long)h); }
     } else if (strncmp(buf, "otherbusy ", 10) == 0) {
         int b = atoi(buf + 10);
         ULONGLONG was = g_other_busy_at;
@@ -3922,6 +3935,81 @@ static void lp_key(const char *s, char *out, size_t n) {
     while (len < 48 && readable((uintptr_t)s + len, 1) && s[len] >= 32 && s[len] < 127) len++;
     snprintf(out, n, "%.*s", (int)len, s);
 }
+// ---- Party framework: room for more than one guest (12-10, owner: "start the framework around having 3 players in the session")
+// The 12-01 lobby probe (two players) showed where the one-guest limit sits: the game's Steam lobby. CreateLobby(public, member
+// limit 2), every session update sets the limit to 2 again, the lobby data say NUMPUBCONN 2 / NUMOPENPUBCONN 1 (0 with a guest
+// in), and the moment the guest joined the lobby became unjoinable (SetLobbyJoinable 0, alone, 12:20:10) although the game itself
+// still wanted it open (IsPublicSession 1, all four session channels open). The engine takes 16 players and the game's own code
+// only asks "more than 0 other players". max_players (seamless_coop_settings.ini [Session], host; 2 = the game's own limit,
+// 3 = host + two guests, 4 at most): the member limit becomes max_players; while fewer are in, a lobby the game made public stays
+// joinable and reports its free places. Whatever the game closes itself (a private lobby type: teleports, rests, boss fights,
+// scenes - CoopSeamless reports the game's own openness as "gameopen") stays closed.
+static volatile LONG g_max_players = 2;
+static volatile LONG g_lp_type = -1;              // the last lobby type the game set (2 public, 0 private)
+static volatile LONG g_game_open = -1;            // CoopSeamless: the game wants the session open (public, every channel open)
+static volatile ULONGLONG g_game_open_at;
+static int (*g_lp_num_fn)(void *, unsigned long long);
+static char g_pt_numpub[16], g_pt_numopen[16];
+static volatile LONG g_pt_lines;
+static int lp_members(unsigned long long lobby) {
+    if (!lobby || !g_lp_mm || !g_lp_num_fn) return -1;
+    return g_lp_num_fn(g_lp_mm, lobby);
+}
+static int lp_numeric(const char *v) {
+    if (!v || (uintptr_t)v < 0x10000 || !readable((uintptr_t)v, 1) || !v[0]) return 0;
+    for (int k = 0; k < 12 && v[k]; k++) if (!(v[k] >= '0' && v[k] <= '9') && !(k == 0 && v[k] == '-')) return 0;
+    return 1;
+}
+// the game's own wish for the session (CoopSeamless, every few seconds): unknown or stale (10 s) counts as "follow the lobby type"
+static int pt_game_open(void) {
+    if (g_game_open < 0 || GetTickCount64() - g_game_open_at > 10000) return -1;
+    return g_game_open ? 1 : 0;
+}
+static void pt_adjust(int i, unsigned long long *a, unsigned long long *b, unsigned long long *c) {
+    LONG maxp = g_max_players;
+    if (maxp <= 2) return;
+    int gopen = pt_game_open();
+    if (i == 6) {                                   // CreateLobby(type, member limit)
+        g_lp_type = (LONG)(int)*a;
+        if ((int)*b == 2) { logf_("party: the game creates its lobby for 2 players -> %ld (max_players)", (long)maxp); *b = (unsigned long long)maxp; }
+    } else if (i == 10) {                           // SetLobbyType(lobby, type)
+        int want = (int)*b;
+        // a session update with the private type while the game itself wants the session open and there is room: the type the
+        // game would give a lobby with free places (the 2-player game turns it private once its one guest is in)
+        if (want != 2 && gopen == 1) {
+            int n = lp_members(*a);
+            if (n >= 2 && n < maxp) {
+                *b = 2; want = 2;
+                if (InterlockedIncrement(&g_pt_lines) <= 40) logf_("party: lobby kept public (%d of %ld players in, the game wants the session open)", n, (long)maxp);
+            }
+        }
+        g_lp_type = want;
+    } else if (i == 9) {                            // SetLobbyMemberLimit(lobby, limit)
+        if ((int)*b == 2) *b = (unsigned long long)maxp;
+    } else if (i == 11) {                           // SetLobbyJoinable(lobby, joinable)
+        if ((*b & 0xFF) == 0 && (g_lp_type == 2 || gopen == 1) && gopen != 0) {
+            int n = lp_members(*a);
+            if (n >= 2 && n < maxp) {
+                *b = 1;
+                if (InterlockedIncrement(&g_pt_lines) <= 40) logf_("party: lobby kept joinable (%d of %ld players in)", n, (long)maxp);
+            }
+        }
+    } else if (i == 8) {                            // SetLobbyData(lobby, key, value)
+        char k[64];
+        lp_key((const char *)(uintptr_t)*b, k, sizeof k);
+        const char *v = (const char *)(uintptr_t)*c;
+        if (strcmp(k, "NUMPUBCONN") == 0 && lp_numeric(v)) {
+            snprintf(g_pt_numpub, sizeof g_pt_numpub, "%ld", (long)maxp);
+            *c = (unsigned long long)(uintptr_t)g_pt_numpub;
+        } else if (strcmp(k, "NUMOPENPUBCONN") == 0 && lp_numeric(v) && g_lp_type == 2) {
+            int n = lp_members(*a);
+            if (n >= 1 && n < maxp) {
+                snprintf(g_pt_numopen, sizeof g_pt_numopen, "%ld", (long)(maxp - n));
+                *c = (unsigned long long)(uintptr_t)g_pt_numopen;
+            }
+        }
+    }
+}
 // ---- Private lobby (12-09, owner: strangers joined although a password was set; "we run the game on different matchmaking ...
 // so you don't interfere with others"). The game's distress signal is a public Steam lobby; a searching game filters on four lobby
 // values, one of them CUSTOMSEARCHINT3_i = the game's matchmaking password as a number (99999999 = none, the default of the online
@@ -3934,6 +4022,26 @@ static void lp_key(const char *s, char *out, size_t n) {
 static volatile LONG g_private_lobby, g_lp_log_on;
 static char g_pl_num[16];
 static volatile LONG g_pl_numv;
+// a whole-number setting from seamless_coop_settings.ini ("key = 3"); def when missing or unreadable
+static int settings_int(const char *key, int def) {
+    char path[MAX_PATH + 64], buf[8192] = "";
+    snprintf(path, sizeof path, "%s..\\seamless_coop_settings.ini", g_dir);
+    FILE *f = _fsopen(path, "rb", _SH_DENYNO);
+    if (!f) return def;
+    size_t n = fread(buf, 1, sizeof buf - 1, f); buf[n] = 0; fclose(f);
+    size_t kl = strlen(key);
+    for (const char *p = buf; p && *p; ) {
+        const char *e = strpbrk(p, "\r\n"); size_t len = e ? (size_t)(e - p) : strlen(p);
+        const char *q = p; while (q < p + len && (*q == ' ' || *q == '\t')) q++;
+        if ((size_t)(p + len - q) > kl && _strnicmp(q, key, kl) == 0) {
+            const char *v = q + kl; while (v < p + len && (*v == ' ' || *v == '\t')) v++;
+            if (v < p + len && *v == '=') { v++; while (v < p + len && (*v == ' ' || *v == '\t')) v++;
+                if (v < p + len && *v >= '0' && *v <= '9') return atoi(v); }
+        }
+        p = e ? e + 1 : NULL;
+    }
+    return def;
+}
 static void pl_refresh(void) {
     char path[MAX_PATH + 64], buf[4096] = "";
     snprintf(path, sizeof path, "%s..\\seamless_coop_settings.ini", g_dir);
@@ -3964,6 +4072,7 @@ static void pl_refresh(void) {
     }
 }
 static void lp_adjust(int i, unsigned long long *a, unsigned long long *b, unsigned long long *c) {
+    pt_adjust(i, a, b, c);
     if (!g_private_lobby || !g_pl_numv) return;
     char k[64];
     if (i == 8) {
@@ -4064,6 +4173,8 @@ static DWORD WINAPI lp_thread(LPVOID unused) {
         logf_("lobby probe: %s = slot %d at %p -> %s", g_lp_name[i], s, vt[s], est == MH_OK ? "hooked" : MH_StatusToString(est));
     }
     int s_num = lp_slot(api, "GetNumLobbyMembers"), s_lim = lp_slot(api, "GetLobbyMemberLimit");
+    if (s_num >= 0 && s_num <= 60) g_lp_num_fn = (int (*)(void *, unsigned long long))vt[s_num];
+    if (g_max_players > 2) logf_("party: room for %ld players (max_players): lobby limit, joinable and free places follow it while the game wants the session open", (long)g_max_players);
     logf_("lobby probe: %d of %d hooked; member count slot %d, limit slot %d", ok, LP_N, s_num, s_lim);
     int last_n = -2, last_l = -2; unsigned long long last_lobby = 0;
     for (;;) {
@@ -5420,7 +5531,9 @@ static void detour_server_addexp(void *ctx, void *stack, void *result) {
         char fp_[MAX_PATH + 32];
         snprintf(fp_, sizeof fp_, "%sCoopNative.flavorin", g_dir);
         FILE *ff = fopen(fp_, "a");
-        if (ff) { fprintf(ff, "%d\n", -value - 3000000); fclose(ff); }
+        // (12-10, party framework) with two guests the host must know whose message it is: the component the RPC ran on (his
+        // character's HumanContext) goes with every number; CoopProbe maps it to that guest's controller
+        if (ff) { fprintf(ff, "%d %llX\n", -value - 3000000, (unsigned long long)(uintptr_t)ctx); fclose(ff); }
         return;
     }
     // item 6b: the guest's rest asks the host for an enemy reset with Server_AddExp(-2601) (a value no real exp gain has); swallowed
@@ -6527,6 +6640,9 @@ static int mz_host_char(uintptr_t o) {
     char cn[64]; mz_name(*(uintptr_t *)(o + 0x10), cn, sizeof cn);
     if (strcmp(cn, "BP_Player_C") != 0) return 0;
     uint8_t role = *(uint8_t *)(o + 0x118), remote = *(uint8_t *)(o + 0x8F);
+    // (12-10, party framework) on a guest's PC the host's character and another guest's are both simulated proxies (role 1): once
+    // CoopProbe has told us which one is the host's (CharacterHelper:GetHostActor, "hostchar"), only that one counts
+    if (role == 1 && g_host_char) return o == g_host_char;
     return role == 3 ? remote != 2 : role == 1;
 }
 static void mz_exec(void *ctx, void *stack, void *result) {
@@ -7415,7 +7531,14 @@ static DWORD WINAPI worker(LPVOID unused) {
         CreateThread(NULL, 0, uk_thread, NULL, 0, NULL);   // (12-01) the unstuck key; idle while unstuck_key is off
         g_lp_log_on = strstr(lini, "lobby_probe=1") != NULL;
         g_private_lobby = strstr(lini, "private_lobby=1") != NULL;   // (12-09) our group's lobbies only
-        if (g_lp_log_on || g_private_lobby) CreateThread(NULL, 0, lp_thread, NULL, 0, NULL);   // (12-01) research for a third player
+        {   // (12-10) party framework: max_players from the player settings (host); 2 = the game's own limit
+            int mp = settings_int("max_players", 2);
+            if (mp < 2) mp = 2;
+            if (mp > 4) mp = 4;
+            g_max_players = mp;
+            if (mp > 2) logf_("party: max_players %d (seamless_coop_settings.ini)", mp);
+        }
+        if (g_lp_log_on || g_private_lobby || g_max_players > 2) CreateThread(NULL, 0, lp_thread, NULL, 0, NULL);   // (12-01) research for a third player
         if (strstr(lini, "memory_zone_host=1")) { g_mz_on = 1; CreateThread(NULL, 0, mz_thread, NULL, 0, NULL); }   // (12-01) the host decides
         if (strstr(lini, "guest_save=1")) { g_guest_save_on = 1; CreateThread(NULL, 0, gs_window_thread, NULL, 0, NULL); }   // (12-09) the guest's leave save
         if (strstr(lini, "sound_log=1")) {   // (12-10) sound log during the boss watch

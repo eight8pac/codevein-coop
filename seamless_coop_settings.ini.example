@@ -24,6 +24,10 @@ auto_join = auto
 ; Keep your role and the host's name after a crash or a restart, so auto_host / auto_join carry on (on / off).
 remember_session = on
 
+; How many players a session takes (host only; the guests need the same kit): 2 is the game's own limit (host and one
+; guest), 3 is host and two guests, 4 at most. More than 2 is new: the third player slot is still being tested.
+max_players = 2
+
 [Votes]
 ; Everyone is asked before a Mistle teleport or a trip to Home Base (on).
 ; off = whoever teleports takes everyone along without asking.

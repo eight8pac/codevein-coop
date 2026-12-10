@@ -697,15 +697,27 @@ function noteMistle(pawn, who)
     if fogQuiet then fogQuiet(20) end
 end
 local function respawnGuest(helper, deadPawn, hostPawn, withAppear, atMistle)
+    -- (12-10, party framework) the controller whose player the dead character is (by PlayerState), not just the last remote one
     local pc
+    local dps = valid(deadPawn) and try(function() return deadPawn.PlayerState:GetAddress() end) or nil
     for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
-        if valid(c) and not try(function() return c:IsLocalController() end) then pc = c end
+        if valid(c) and not try(function() return c:IsLocalController() end) then
+            local cps = try(function() return c.PlayerState:GetAddress() end)
+            if dps and cps == dps then pc = c; break end
+            if not dps then pc = c end
+        end
+    end
+    if not valid(pc) and dps then
+        for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+            if valid(c) and not try(function() return c:IsLocalController() end) then pc = c end
+        end
     end
     if not valid(pc) then log("group respawn: no remote PlayerController"); return false end
     local loc = hostPawn:K2_GetActorLocation()
     local rot = hostPawn:K2_GetActorRotation()
     local right = hostPawn:GetActorRightVector()
-    local at = { X = loc.X + right.X * 150, Y = loc.Y + right.Y * 150, Z = loc.Z + 5 }   -- (2026-11-06: +50 left him floating for a moment)
+    local side = ptSide(pc)   -- (12-10) his own side: two guests are not put on one spot
+    local at = { X = loc.X + right.X * 150 * side, Y = loc.Y + right.Y * 150 * side, Z = loc.Z + 5 }   -- (2026-11-06: +50 left him floating for a moment)
     local r = { Pitch = 0, Yaw = rot.Yaw, Roll = 0 }
     if atMistle then at = { X = atMistle.X, Y = atMistle.Y, Z = atMistle.Z + 5 }; r.Yaw = atMistle.Yaw end
     -- InIsSkipAppear = true: without it the guest's controller first got a PlayerSpawner (appear sequence) and he could not move
@@ -888,6 +900,8 @@ pcall(function()
         if text == "CoopHBStart" then hbStart, hbGuestWait, hbTarget, hbEnterAt, hbPlacedAt = true, true, nil, os.clock(), nil; hbFlowAt = os.clock()
         elseif text == "CoopHBLeave" then hbLeaveIn, hbDest = true, nil; hbFlowAt = os.clock()
         elseif text == "CoopHBFree" then hbFreeAt = os.clock(); log("hb: the host let us go")
+        elseif text and text:find("^CoopRoster:") then
+            pcall(ptRosterIn, text)
         elseif text and text:find("^CoopVote:") then
             local fid, pid, fromGuest, vtext = text:match("^CoopVote:(%-?%d+),(%-?%d+),(%d),?(.*)$")
             local mine = voteMineAt and os.clock() - voteMineAt < 40
@@ -988,6 +1002,7 @@ hbDest, hbDestNext, hbLeaveGood, hbArrivedAt, hbFadeOn, hbAfterUntil, hbAfterNex
 function hbAskReset()
     hbAskNext, hbAskPending, hbAskVols, hbAskClearedAt, hbAskLevels, hbAllLevels, hbVolMap = 0, false, nil, nil, nil, {}, {}
     hbDestNext, hbLeaveGood, hbArrivedAt, hbFadeOn, hbToldHost, hbGuestStage = 0, false, nil, false, false, false
+    pcall(ptClear, "hbStage")
     hbLeaveOld = nil
 end
 -- 11-07 08:55: the running driver was never seen in the 3.9 s before arrival, so the target is known at arrival at the earliest. The host sends it to the guests then: he loads the
@@ -1176,6 +1191,7 @@ function hbLeaveStart()
     hbLeave, hbLeaveArrived, hbLeaveOk, hbHostHold, hbRelease = true, false, nil, true, nil
     hbHoldFrom = os.clock() + 1.2
     hbBrought, hbGuestFloor = false, false
+    pcall(ptClear, "hbFloor")
     hbEntryFade, hbEntryOffAt, hbEntryUsed = false, nil, false
     hbAskReset()
     hbDest = nil
@@ -1259,6 +1275,7 @@ function hbWatch()
         hbUntil, hbAt, hbNext, hbForced, hbReady, hbLevels = os.clock() + 45, os.clock(), 0, false, false, nil
         hbLeave, hbLeaveArrived, hbLeaveOk = false, false, nil
         hbBrought, hbGuestFloor = false, false
+        pcall(ptClear, "hbFloor")
         log("hb: teleport to Home Base with the session kept, watching the levels")
         if REC then recSchedule("hb") end
         if not f then
@@ -1772,6 +1789,259 @@ function arrivalHoldTick()
     end
 end
 voteState, voteDialog, voteMineAt = nil, nil, nil
+-- ==== Party framework (12-10, owner: "start the framework around having 3 players in the session. Consider every spot where it could
+-- be problematic and design workarounds that make sense and are universal around them") ====
+-- The mod grew up with one guest: a guest's numbers reached the host without a sender, the host kept one record per message kind
+-- ("the guest"), people were put on one fixed spot beside the host, and a guest's PC took "the other character" for the host.
+-- The universal pieces, used by every feature:
+--   roster    host: every guest controller gets a slot (1, 2, ... in order of arrival, kept while he is connected) and his name;
+--             each guest is told "CoopRoster:<his slot>|<max>|<slot>=<name>;..." whenever it changes (and every 15 s)
+--   sender    CoopNative writes the component each guest number ran on (his character's HumanContext); ptSender() maps it to the
+--             guest, ptFrom is that guest while his message is handled
+--   records   ptPut / ptGet: one record per guest and message kind; ptView turns them back into the old single value as the view
+--             of ALL guests (ready = every guest ready, loading = any guest loading, the most conversations still to hear ...),
+--             so the existing gates wait for everyone without being rewritten; a guest who leaves drops out of every view
+--   host      hostCharacter(): CharacterHelper:GetHostActor, the game's own answer on every PC (with two guests a guest's PC has
+--             two "other" characters); CoopNative gets it too ("hostchar"), for the host-only memory zones
+--   places    ptSide(ctl) / ptMySide(): each guest's own side beside the host (slot 1 right, 2 left, 3 further right, 4 further
+--             left), so two guests are never put on one spot
+-- max_players (seamless_coop_settings.ini [Session], host) opens the lobby for more players (CoopNative). With one guest every
+-- piece gives the answers the mod gave before.
+PT_MAX = 2
+do
+    local f = io.open(WIN64 .. "\\seamless_coop_settings.ini", "r")
+    local t = f and f:read("*a") or ""
+    if f then f:close() end
+    local v = tonumber(("\n" .. t):match("\n%s*max_players%s*=%s*(%d+)") or "")
+    if v then PT_MAX = math.max(2, math.min(4, v)) end
+end
+ptRoster, ptSig, ptAt, ptFrom, ptRep, ptComp, ptSentAt, ptMissLog = {}, "", -1000, nil, {}, {}, -1000, {}
+ptMySlot, ptPeers, ptHostSent, ptHostAt, rrNeedOf = nil, {}, nil, -1000, {}
+function ptKeyOf(c)
+    local a = valid(c) and try(function() return c:GetAddress() end)
+    return a and string.format("%X", a) or nil
+end
+function ptKeyAddr(a) return a and string.format("%X", a) or nil end
+function ptName(key) local e = key and ptRoster[key]; return e and e.name or nil end
+function ptCtl(key) local e = key and ptRoster[key]; return (e and valid(e.ctl)) and e.ctl or nil end
+function ptPawn(key)
+    local c = ptCtl(key)
+    local q = c and try(function() return c.Pawn end) or nil
+    return valid(q) and q or nil
+end
+function ptCount() local n = 0; for _ in pairs(ptRoster) do n = n + 1 end; return n end
+function ptSlotSide(slot) return ({ 1, -1, 2, -2 })[slot or 1] or 1 end
+function ptSide(c) local e = ptRoster[ptKeyOf(c) or ""]; return ptSlotSide(e and e.slot) end
+function ptMySide() return ptSlotSide(ptMySlot) end
+function ptSideChar(q)
+    local ps = valid(q) and try(function() return q.PlayerState:GetAddress() end)
+    if not ps then return 1 end
+    for _, e in pairs(ptRoster) do
+        if valid(e.ctl) and try(function() return e.ctl.PlayerState:GetAddress() end) == ps then return ptSlotSide(e.slot) end
+    end
+    return 1
+end
+-- the guests to wait for: the roster; before it is built (or with an old CoopNative without senders) the reports' own keys
+function ptKeys(kind)
+    local out = {}
+    for k in pairs(ptRoster) do out[#out + 1] = k end
+    if #out == 0 and kind and ptRep[kind] then for k in pairs(ptRep[kind]) do out[#out + 1] = k end end
+    table.sort(out)
+    return out
+end
+function ptGet(kind, key)
+    local t = ptRep[kind]
+    return t and t[key or ptFrom or "?"] or nil
+end
+function ptPut(kind, rec, key)
+    key = key or ptFrom or "?"
+    local t = ptRep[kind]
+    if not t then t = {}; ptRep[kind] = t end
+    t[key] = rec
+    pcall(ptView, kind)
+    return key
+end
+function ptClear(kind, key)
+    local t = ptRep[kind]
+    if t then if key then t[key] = nil else ptRep[kind] = {} end end
+    pcall(ptView, kind)
+end
+-- every guest has a record (that passes pred)
+function ptAll(kind, pred)
+    local keys = ptKeys(kind)
+    if #keys == 0 then return false end
+    for _, k in ipairs(keys) do
+        local r = ptGet(kind, k)
+        if r == nil or (pred and not pred(r, k)) then return false end
+    end
+    return true
+end
+function ptWho(key) return ptName(key) or (key == "?" and "the guest") or ("guest " .. tostring(key)) end
+-- the old single values, recomputed as the view of every guest
+function ptView(kind)
+    local keys = ptKeys(kind)
+    local t = ptRep[kind] or {}
+    local recs, missing = {}, false
+    for _, k in ipairs(keys) do if t[k] ~= nil then recs[#recs + 1] = t[k] else missing = true end end
+    if kind == "arr" then
+        if #recs == 0 then arrGuest = nil; return end
+        local st, kk, at, ready = 9, 1, math.huge, nil
+        for _, r in ipairs(recs) do
+            st = math.min(st, r.s or 0); kk = math.max(kk, r.k or 1); at = math.min(at, r.at or 0)
+            if r.readyAt then ready = math.max(ready or 0, r.readyAt) end
+        end
+        if missing then st = 0 end
+        arrGuest = { s = st, k = kk, at = at, readyAt = st >= 2 and ready or nil }
+    elseif kind == "rr" then
+        if #recs == 0 then rrGuest = nil; return end
+        local done, busy, at = math.huge, false, 0
+        for _, r in ipairs(recs) do done = math.min(done, r.done or 0); busy = busy or r.busy; at = math.max(at, r.at or 0) end
+        rrGuest = { done = done, busy = busy or missing, at = at }
+    elseif kind == "sg" then
+        local n, at = 0, -1000
+        for _, r in ipairs(recs) do if (r.n or 0) > n then n = r.n end; at = math.max(at, r.at or -1000) end
+        sgGuestHoldN, sgGuestHoldAt = n, at
+    elseif kind == "hbFloor" then
+        hbGuestFloor = #recs > 0 and not missing
+    elseif kind == "hbStage" then
+        hbGuestStage = #recs > 0 and not missing
+    elseif kind == "menu" then
+        local at
+        for _, r in ipairs(recs) do if r.at then at = math.max(at or 0, r.at) end end
+        hostGuestMenuAt = at
+    elseif kind == "busy" then
+        local v = 0
+        for _, r in ipairs(recs) do if r.v == 1 then v = 1 elseif r.v == 2 and v == 0 then v = 2 end end
+        vmCmd("otherbusy " .. tostring(v))
+    end
+end
+function ptViewAll() for kind in pairs(ptRep) do pcall(ptView, kind) end end
+-- the guest a number came from (CoopNative's component address); one guest = him, also without a sender
+function ptSender(hex)
+    if not next(ptRoster) then pcall(ptRosterTick, true) end   -- the first message before the first roster round
+    if hex and ptComp[hex] then return ptComp[hex] end
+    if hex then pcall(ptRosterTick, true); if ptComp[hex] then return ptComp[hex] end end
+    local only, n = nil, 0
+    for k in pairs(ptRoster) do only = k; n = n + 1 end
+    if n == 1 then return only end
+    if n == 0 then return "?" end
+    if hex and not ptMissLog[hex] then
+        ptMissLog[hex] = true
+        log("party: a message from component 0x" .. hex .. " matches none of the " .. n .. " guests -> handled as from an unknown guest")
+    end
+    return "?"
+end
+function ptSend(why)
+    local parts, list = {}, {}
+    for k, e in pairs(ptRoster) do list[#list + 1] = e end
+    table.sort(list, function(x, y) return x.slot < y.slot end)
+    for _, e in ipairs(list) do parts[#parts + 1] = e.slot .. "=" .. tostring(e.name or "?"):gsub("[;|=]", "_") end
+    local body = table.concat(parts, ";")
+    for _, e in ipairs(list) do
+        local c = e.ctl
+        if valid(c) then pcall(function() c:ClientMessage("CoopRoster:" .. e.slot .. "|" .. PT_MAX .. "|" .. body, FName("None"), 0) end) end
+    end
+    ptSentAt = os.clock()
+end
+-- host: who is here (every second, at once when a sender is unknown); a guest's PC: the host's character for CoopNative
+function ptRosterTick(force)
+    local now = os.clock()
+    if not force and now - ptAt < 1 then return end
+    ptAt = now
+    local gs = appGS()
+    if not (valid(gs) and try(function() return gs.Role end) == 3) then
+        if next(ptRoster) then ptRoster, ptComp, ptSig = {}, {}, "" end
+        if now - ptHostAt >= 2 then
+            ptHostAt = now
+            local h = hostCharacter()
+            local ha = valid(h) and try(function() return h:GetAddress() end) or nil
+            local hs = ha and string.format("%X", ha) or "0"
+            if hs ~= ptHostSent then ptHostSent = hs; vmCmd("hostchar " .. hs) end
+        end
+        return
+    end
+    local seen, changed, byPs = {}, false, {}
+    for _, c in ipairs(voteGuests()) do
+        local k = ptKeyOf(c)
+        if k then
+            seen[k] = true
+            local e = ptRoster[k]
+            if not e then
+                local used = {}
+                for _, o in pairs(ptRoster) do used[o.slot] = true end
+                local slot = 1
+                while used[slot] do slot = slot + 1 end
+                e = { slot = slot, since = now }
+                ptRoster[k] = e
+                changed = true
+            end
+            e.ctl = c
+            local n = votePlayerName(c)
+            if n and n ~= e.name then e.name = n; changed = true end
+            local ps = try(function() return c.PlayerState:GetAddress() end)
+            if ps then byPs[ps] = k end
+        end
+    end
+    -- the component his numbers run on: his character's HumanContext, found through its PlayerState (also while a seat holds his
+    -- controller's view, and right after a respawn: a new character has a new component)
+    for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
+        local ps = valid(q) and try(function() return q.PlayerState:GetAddress() end)
+        local k = ps and byPs[ps]
+        if k then
+            local hc = try(function() return q.HumanContext end)
+            local ha = valid(hc) and try(function() return hc:GetAddress() end)
+            if ha then ptComp[string.format("%X", ha)] = k end
+        end
+    end
+    for k, e in pairs(ptRoster) do
+        if not seen[k] then
+            ptRoster[k] = nil
+            changed = true
+            for _, t in pairs(ptRep) do t[k] = nil end
+            for ca, ck in pairs(ptComp) do if ck == k then ptComp[ca] = nil end end
+            rrNeedOf[k] = nil
+            log("party: " .. tostring(e.name) .. " (slot " .. e.slot .. ") left -> nothing waits for him any more")
+        end
+    end
+    if changed then
+        local parts = {}
+        for _, e in pairs(ptRoster) do parts[#parts + 1] = e.slot .. " " .. tostring(e.name) end
+        table.sort(parts)
+        ptSig = table.concat(parts, ", ")
+        log("party: " .. ptCount() .. " guest(s) of " .. (PT_MAX - 1) .. " possible: " .. (ptSig ~= "" and ptSig or "none"))
+        ptViewAll()
+        ptSend("change")
+    elseif next(ptRoster) and now - ptSentAt > 15 then
+        ptSend("refresh")
+    end
+end
+-- a guest's PC: the roster the host sends
+function ptRosterIn(text)
+    local slot, mx, body = text:match("^CoopRoster:(%d+)|(%d+)|(.*)$")
+    if not slot then return end
+    local peers = {}
+    for sl, nm in (body or ""):gmatch("(%d+)=([^;]*)") do peers[tonumber(sl)] = nm end
+    local sig = slot .. "|" .. mx .. "|" .. body
+    if sig ~= ptRosterInSig then
+        ptRosterInSig = sig
+        log("party: we are guest " .. slot .. " (room for " .. (tonumber(mx) - 1) .. " guest(s)); guests: " .. (body ~= "" and body or "-"))
+    end
+    ptMySlot, ptPeers = tonumber(slot), peers
+end
+-- the host's character, on any PC (the game's own lookup; with two players also "the one other character")
+function hostCharacter()
+    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local pc = localPC()
+    local ctx = valid(pc) and pc or appGS()
+    local h = (valid(helper) and valid(ctx)) and try(function() return helper:GetHostActor(ctx) end) or nil
+    if valid(h) then return h end
+    local mine = valid(pc) and try(function() return pc.Pawn:GetAddress() end) or nil
+    local other, n = nil, 0
+    for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do
+        if valid(q) and not name(q):find("Default__", 1, true) and try(function() return q:GetAddress() end) ~= mine then other = q; n = n + 1 end
+    end
+    return n == 1 and other or nil
+end
 function voteGuests()
     local out = {}
     for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
@@ -2042,7 +2312,7 @@ function voteStart(fid, pid, fromGuest)
     voteState = { fid = fid, pid = pid, fromGuest = fromGuest, at = os.clock(), yes = 0, need = need }
     log(string.format("teleport vote: %s propose FieldID %d, PointIndex %d; %d answer(s) needed", fromGuest and "the guest" or "we", fid, pid, need))
     if need <= 0 then votePass(); return end
-    local who = fromGuest and votePlayerName(guests[1]) or votePlayerName(localPC())
+    local who = fromGuest and (ptName(voteFrom) or votePlayerName(guests[1])) or votePlayerName(localPC())
     local text, dest = voteText(who, fid, pid)
     voteSendAll(string.format("CoopVote:%d,%d,%d,%s", fid, pid, fromGuest and 1 or 0, text))
     if fromGuest then voteOpenDialog(text)
@@ -2438,6 +2708,23 @@ function restReloadGuestTick(now)
         pcall(fsToHost, 19, v % 16777216)
     end
 end
+function rrAllDone()
+    for k, need in pairs(rrNeedOf) do
+        local r = ptGet("rr", k)
+        if ptRoster[k] or not next(ptRoster) then
+            if not r or (r.done or 0) < need then return false end
+        end
+    end
+    return true
+end
+function rrWhoLoading()
+    local who = {}
+    for k, need in pairs(rrNeedOf) do
+        local r = ptGet("rr", k)
+        if not r or (r.done or 0) < need then who[#who + 1] = ptWho(k) end
+    end
+    return #who > 0 and table.concat(who, ", ") or "?"
+end
 function restReloadTick()
     if not iniHas("rest_reload=1") then return end
     local now = os.clock()
@@ -2471,9 +2758,9 @@ function restReloadTick()
             local g = rrGuest
             if guests == 0 then why = "alone (the game's own rest reset runs)"
             elseif far then why = "a guest is not near (" .. far .. ")"
-            elseif not g then why = "no report from the guest's game yet"
-            elseif rrNeed and g.done < rrNeed then why = "the guest's game is still loading the enemies of the last reset"
-            elseif g.busy then why = "the guest's game is still setting up characters"
+            elseif not g or not ptAll("rr") then why = "no report from every guest's game yet"
+            elseif not rrAllDone() then why = "a guest's game is still loading the enemies of the last reset (" .. rrWhoLoading() .. ")"
+            elseif g.busy then why = "a guest's game is still setting up characters"
             else ok, why = true, guests .. " guest(s) within " .. (RR_NEAR / 100) .. " m, their game ready" end
         end
         if ok ~= rrOk then
@@ -2493,6 +2780,9 @@ function restReloadTick()
         table.sort(names)
         local ea, en = rrEnemies()
         rrNeed = (rrGuest and rrGuest.done or 0) + 1
+        -- (12-10, party framework) each guest must finish one more reset than he had when ours started (two guests' counts differ)
+        rrNeedOf = {}
+        for _, k in ipairs(ptKeys("rr")) do rrNeedOf[k] = ((ptGet("rr", k) or {}).done or 0) + 1 end
         -- (12-10 11:57: the 3rd rest came 3.5 s after the 2nd; the gate was only re-checked once a reload had finished, so it still said
         -- "allowed" from before the 2nd -> the guest's game had to drop enemy levels it was still adding -> stack overflow) the gate
         -- closes the moment a reload starts and opens again only once ours is back and the guest's game has loaded it too
@@ -3372,7 +3662,7 @@ function memVoteStart(sym, fromGuest)
     voteState = { mem = sym, fromGuest = fromGuest, at = os.clock(), yes = 0, need = need }
     log(string.format("memory vote: %s want(s) to watch memory '%s'; %d answer(s) needed", fromGuest and "the guest" or "we", sym, need))
     if need <= 0 then votePass(); return end
-    local who = fromGuest and votePlayerName(guests[1]) or votePlayerName(localPC())
+    local who = fromGuest and (ptName(voteFrom) or votePlayerName(guests[1])) or votePlayerName(localPC())
     local text = (who or "Your partner") .. " restored a vestige and wants to watch its memory together."
     voteSendAll(string.format("CoopVote:-1,-1,%d,%s", fromGuest and 1 or 0, text))
     if fromGuest then voteOpenDialog(text)
@@ -4227,7 +4517,7 @@ end
 function rvStart(addr, fromGuest, confirm)
     local guests = voteGuests()
     voteState = { rvote = true, fromGuest = fromGuest, dlg = addr, at = os.clock(), yes = 0, need = #guests }
-    local who = fromGuest and votePlayerName(guests[1]) or votePlayerName(localPC())
+    local who = fromGuest and (ptName(voteFrom) or votePlayerName(guests[1])) or votePlayerName(localPC())
     local text = (who or "Your partner") .. ((rvConfirm or confirm) and " wants to start a memory." or " wants to restore a vestige and watch its memory together.")
     -- (the restorer's own menu shows the game's "unavailable in multiplayer" notice once while the others are asked)
     log("memory vote: " .. (fromGuest and "the guest wants" or "we want") .. " to restore a vestige; " .. #guests .. " answer(s) needed")
@@ -4269,7 +4559,7 @@ function partnerName(ty) return PARTNER_NAMES[ty] or ("partner " .. tostring(ty)
 function pvStart(ty, fromGuest, story)
     local guests = voteGuests()
     voteState = { pvote = true, ptype = ty, pstory = story, fromGuest = fromGuest, at = os.clock(), yes = 0, need = #guests }
-    local who = fromGuest and votePlayerName(guests[1]) or votePlayerName(localPC())
+    local who = fromGuest and (ptName(voteFrom) or votePlayerName(guests[1])) or votePlayerName(localPC())
     local text = (who or "Your partner") .. " wants " .. partnerName(ty) .. " as the partner."
     log("partner vote: " .. (fromGuest and "the guest wants " or "we want ") .. partnerName(ty) .. " (type " .. ty .. "); " .. #guests .. " answer(s) needed")
     if #guests == 0 then votePass(); return end
@@ -5953,13 +6243,15 @@ function arrRestoreBusy()
     return nil
 end
 function arrGuestPing()
+    -- (12-10, party framework) the slowest guest's ping: the go has to reach every guest
+    local worst = 0
     for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
         if valid(c) and not try(function() return c:IsLocalController() end) then
             local p = try(function() return c.PlayerState.Ping end)
-            if p then return p * 4 end
+            if p and p * 4 > worst then worst = p * 4 end
         end
     end
-    return 0
+    return worst
 end
 -- (11-28 21:35, owner: "she's phasing in and out again in the home base") host, Home Base: for 40 s after Home Base mode went on our
 -- copy of a guest character, log every change of what our screen does with it (hidden, mesh visible, its parts on, movement mode)
@@ -6939,12 +7231,14 @@ function fsStrInMsg(kind, data)
     local now = os.clock()
     if kind == 40 then
         local typ, len = data // 65536, data % 65536
-        local e = fsStrIn
+        fsStrIns = fsStrIns or {}
+        local e = fsStrIns[ptFrom or "?"]
         if e and e.typ == typ and e.len == len and now - e.at < 6 then return end   -- the second copy of the same string
         fsStrIn = { typ = typ, len = len, parts = {}, at = now }
+        fsStrIns[ptFrom or "?"] = fsStrIn
         return
     end
-    local e = fsStrIn
+    local e = (fsStrIns or {})[ptFrom or "?"] or fsStrIn
     if not e or e.done then return end
     if kind == 41 then
         local b = data % 65536
@@ -7244,6 +7538,7 @@ function arrGateTick()
     if goHis and now - (arrGoHisAt or -100) >= 1 then
         arrGoHisAt = now
         fsToGuests("CoopArriveGo"); arrGuest = { s = 3, k = gk, at = now }
+        for _, k in ipairs(ptKeys("arr")) do ptPut("arr", { s = 3, k = gk, at = now }, k) end
     else goHis = false end
     local ping = arrGuestPing()
     if goOwn and now - (arrGoOwnAt or -100) >= 1 then
@@ -7255,6 +7550,19 @@ function arrGateTick()
         arrGoAt = now
         log(string.format("arrival gate: GO for %s (his ping %d ms)", (goOwn and goHis) and "both PCs" or (goOwn and "our PC" or "his PC"), ping))
     end
+end
+-- (12-10, party framework) the guest restore's answers per guest: "levels loaded" and "where is your character" of THAT guest
+function grReadyOf(pc)
+    local r = ptGet("grReady", ptKeyAddr(pc))
+    if r then return r.at end
+    if not next(ptRoster) then return grReadyAt end
+    return nil
+end
+function grWhereOf(pc)
+    local r = ptGet("grWhere", ptKeyAddr(pc))
+    if r then return r end
+    if not next(ptRoster) then return grWhere end
+    return nil
 end
 function guestRestoreTick()
     -- (11-27 round 10) after the story's trip to Home Base ("hbnpc") the character list for CoopNative's v6 lock reset is written as on
@@ -7480,6 +7788,7 @@ function guestRestoreTick()
                 grList[#grList + 1] = { pc = tonumber(pc, 16), old = tonumber(old, 16), at = os.clock(), staged = staged, check = check, memplace = memplace,
                     spot = sx and { X = tonumber(sx), Y = tonumber(sy), Z = tonumber(sz), Yaw = tonumber(syaw) } or nil }
                 grReadyAt = nil
+                pcall(ptClear, "grReady", ptKeyAddr(tonumber(pc, 16)))
                 log("guest restore: " .. (memplace and ("inside the memory: guest controller " .. pc .. " is put beside our character once it is here") or check and ("our move is next to guest controller " .. pc .. " here -> asking his PC where its own character is") or staged and ("our move is far from guest controller " .. pc .. ": his old character is held where it is; his own move follows once our new character is here and his PC has loaded")
                     or ("the game moves guest controller " .. pc .. " with our move; his new character will be held until his PC has loaded")))
             end
@@ -7513,7 +7822,8 @@ function guestRestoreTick()
                 local yaw = try(function() return our:K2_GetActorRotation().Yaw end) or 0
                 local r = { Pitch = 0, Yaw = yaw, Roll = 0 }
                 local placed = "at our own spot"
-                for _, a in ipairs({ 90, -90, 180, 0, 135, -135, 45, -45 }) do
+                local order = ptSide(c) < 0 and { -90, 90, 180, 0, -135, 135, -45, 45 } or { 90, -90, 180, 0, 135, -135, 45, -45 }
+                for _, a in ipairs(order) do
                     local yr = math.rad(yaw + a)
                     pcall(function() p:K2_TeleportTo({ X = ol.X + math.cos(yr) * 90, Y = ol.Y + math.sin(yr) * 90, Z = ol.Z + 5 }, r) end)
                     if grFloorOk(p) then placed = a .. " degrees from our facing, 0.9 m from us"; break end
@@ -7539,11 +7849,12 @@ function guestRestoreTick()
             if not e.checkSent then
                 e.checkSent = os.clock()
                 pcall(function() c:ClientMessage("CoopWhereCheck", FName("None"), 0) end)
-            elseif grWhere and grWhere.at >= e.checkSent then
-                if grWhere.code ~= 0 then
+            elseif grWhereOf(e.pc) and grWhereOf(e.pc).at >= e.checkSent then
+                local gw = grWhereOf(e.pc)
+                if gw.code ~= 0 then
                     e.staged, e.at = true, os.clock()
-                    log("guest restore: his PC says its own character is not with ours (" .. ((grWhere.code % 2 == 1) and "far away" or "") ..
-                        ((grWhere.code >= 2) and " movement None" or "") .. ") -> his move follows")
+                    log("guest restore: his PC says its own character is not with ours (" .. ((gw.code % 2 == 1) and "far away" or "") ..
+                        ((gw.code >= 2) and " movement None" or "") .. ") -> his move follows")
                 else
                     drop = true; log("guest restore: his PC says its own character is with ours -> nothing to do")
                 end
@@ -7568,7 +7879,8 @@ function guestRestoreTick()
                 pcall(function() c:ClientMessage("CoopRestoreWait", FName("None"), 0) end)
                 log("guest restore: our new character " .. name(our) .. " is here -> his PC reports once it has loaded and sees it")
             end
-            local rep = e.askedAt and grReadyAt and grReadyAt >= e.askedAt
+            local gra = grReadyOf(e.pc)
+            local rep = e.askedAt and gra and gra >= e.askedAt
             -- (11-29 09:48 round 14: his own character could not be moved onto the intro place, by his PC or by ours, while our restore held
             -- it at its old spot) memory_intro_early=1: at the memory start his move next to us comes at once, before the screens lift: his
             -- memory loaded (his memory gate ready, kind 2) counts as his report
@@ -7599,7 +7911,8 @@ function guestRestoreTick()
                 local yr = math.rad(yaw)
                 local right = e.spot and { X = -math.sin(yr), Y = math.cos(yr) } or try(function() return our:GetActorRightVector() end)
                 if valid(helper) and loc and right and (e.tries or 0) < 3 then
-                    local at = { X = loc.X + right.X * 120, Y = loc.Y + right.Y * 120, Z = loc.Z + 5 }
+                    local sd = ptSide(c)
+                    local at = { X = loc.X + right.X * 120 * sd, Y = loc.Y + right.Y * 120 * sd, Z = loc.Z + 5 }
                     local r = { Pitch = 0, Yaw = yaw, Roll = 0 }
                     local ok, er = pcall(function() helper:RequestPlayerSpawn(our, c, at, r, r, false, true) end)
                     e.tries, e.triedAt = (e.tries or 0) + 1, os.clock()
@@ -7621,11 +7934,11 @@ function guestRestoreTick()
             pcall(function() c:ClientMessage("CoopRestoreWait", FName("None"), 0) end)
             log("guest restore: his new character " .. name(p) .. " is here -> held until his PC reports its levels loaded")
         end
-        if e.held and valid(gm) and try(function() return gm.MovementMode end) ~= 5 and not (grReadyAt and grReadyAt >= e.heldAt) then
+        if e.held and valid(gm) and try(function() return gm.MovementMode end) ~= 5 and not (grReadyOf(e.pc) and grReadyOf(e.pc) >= e.heldAt) then
             pcall(function() gm:StopMovementImmediately() end); pcall(function() gm:SetMovementMode(5, 0) end)
         end
         local done = false
-        local due = e.held and ((grReadyAt and grReadyAt >= e.heldAt) or os.clock() - e.heldAt > 20)
+        local due = e.held and ((grReadyOf(e.pc) and grReadyOf(e.pc) >= e.heldAt) or os.clock() - e.heldAt > 20)
         if e.held and not due and iniHas("memory_intro_early=1") and arrGuest and arrGuest.k == 2 and os.clock() - e.heldAt > 0.5
             and os.clock() - (arrGuest.readyAt or arrGuest.at or 0) < 25 then due = true end
         if due and valid(e.held) and not grFloorGate(e) then due = false end
@@ -7643,7 +7956,7 @@ function guestRestoreTick()
                 end
             end
             log("guest restore: " .. (valid(e.held) and name(e.held) or "his character") .. " released (" ..
-                ((grReadyAt and grReadyAt >= e.heldAt) and "his PC has the levels" or "no report within 20 s") .. ")")
+                ((grReadyOf(e.pc) and grReadyOf(e.pc) >= e.heldAt) and "his PC has the levels" or "no report within 20 s") .. ")")
             done = true
         elseif e.gaveUp or (not e.held and os.clock() - e.at > 120) then
             if not e.gaveUp then
@@ -7793,6 +8106,7 @@ local function groupTeleport()
     pcall(fallVoiceTick)
     pcall(itemCensusTick)
     pcall(soloTick)
+    pcall(ptRosterTick)
     pcall(voteTick)
     pcall(droppedRpcTick)
     pcall(tgSettleTick)
@@ -8029,7 +8343,8 @@ local function groupTeleport()
         for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
             local g = valid(c) and not try(function() return c:IsLocalController() end) and try(function() return c.Pawn end) or nil
             if valid(g) and hp2 and right2 then
-                local to = { X = hp2.X + right2.X * 150, Y = hp2.Y + right2.Y * 150, Z = hp2.Z + 5 }
+                local sd = ptSide(c)
+                local to = { X = hp2.X + right2.X * 150 * sd, Y = hp2.Y + right2.Y * 150 * sd, Z = hp2.Z + 5 }
                 pcall(function() c:ClientMessage(string.format("CoopHBAt:%.1f,%.1f,%.1f", to.X, to.Y, to.Z), FName("None"), 0) end)
                 local ok, moved = pcall(function() return g:K2_TeleportTo(to, hr2 or { Pitch = 0, Yaw = 0, Roll = 0 }) end)
                 log("hb: " .. name(g) .. " moved next to the host (no new character) -> " .. tostring(ok) .. ", answer " .. tostring(moved))
@@ -8061,7 +8376,8 @@ local function groupTeleport()
                     -- (11-27) un-parked where he is: no new character, no appear effect (he was already with us)
                     if dd > 500 * 500 then
                         local hl, right = try(function() return mine:K2_GetActorLocation() end), try(function() return mine:GetActorRightVector() end)
-                        if hl and right then pcall(function() p:K2_TeleportTo({ X = hl.X + right.X * 150, Y = hl.Y + right.Y * 150, Z = hl.Z + 5 }, mine:K2_GetActorRotation()) end) end
+                        local sd = ptSideChar(p)
+                        if hl and right then pcall(function() p:K2_TeleportTo({ X = hl.X + right.X * 150 * sd, Y = hl.Y + right.Y * 150 * sd, Z = hl.Z + 5 }, mine:K2_GetActorRotation()) end) end
                     end
                     local gm = try(function() return p.CharacterMovement end)
                     if valid(gm) then pcall(function() gm:SetMovementMode(1, 0) end) end
@@ -8093,7 +8409,7 @@ local function groupTeleport()
             if a then tpaWatch.old[a] = true end
         end
     end
-    if hbLeave then hbBrought, hbBroughtAt, hbGuestFloor = true, os.clock(), false end
+    if hbLeave then hbBrought, hbBroughtAt, hbGuestFloor = true, os.clock(), false; pcall(ptClear, "hbFloor") end
     memendBring = false
 end
 -- memory state on the host (set by the scene relay): memHostOn while the memory runs; memFollowAt = a host skip to follow;
@@ -8153,7 +8469,8 @@ local function keepDying(rested)
                     local loc = hostPawn:K2_GetActorLocation()
                     local rot = hostPawn:K2_GetActorRotation()
                     local right = hostPawn:GetActorRightVector()
-                    mine:K2_TeleportTo({ X = loc.X + right.X * 150, Y = loc.Y + right.Y * 150, Z = loc.Z + 50 }, { Pitch = 0, Yaw = rot.Yaw, Roll = 0 })
+                    local sd = ptMySide()   -- (12-10) our own side beside the host (the host's roster slot)
+                    mine:K2_TeleportTo({ X = loc.X + right.X * 150 * sd, Y = loc.Y + right.Y * 150 * sd, Z = loc.Z + 50 }, { Pitch = 0, Yaw = rot.Yaw, Roll = 0 })
                 end)
                 local f = io.open(WIN64 .. "\\plugins\\CoopNative.truedead", "w")
                 if f then f:write("0"); f:close() end
@@ -8165,9 +8482,18 @@ local function keepDying(rested)
     if isHost then
         pcall(fsHostIn)   -- the guest's "menu open" (kind 15) comes this way, also outside Home Base
         if hostGuestMenuAt and os.clock() - hostGuestMenuAt < 600 then
+            -- (12-10, party framework) with sender-known reports: only the characters of guests whose menu is open
+            local openPs = {}
+            for k, r in pairs(ptRep.menu or {}) do
+                local c = ptCtl(k)
+                local ps = c and r.at and os.clock() - r.at < 600 and try(function() return c.PlayerState:GetAddress() end)
+                if ps then openPs[ps] = true end
+            end
+            local anyOpen = next(openPs) ~= nil
             for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
                 local a = valid(p) and p ~= mine and try(function() return p:GetAddress() end)
-                if a and a ~= try(function() return mine:GetAddress() end) then
+                local pps = anyOpen and valid(p) and try(function() return p.PlayerState:GetAddress() end) or nil
+                if a and a ~= try(function() return mine:GetAddress() end) and (not anyOpen or (pps and openPs[pps])) then
                     local s = string.format("%X", a)
                     for i = #list, 1, -1 do if list[i] == s then table.remove(list, i) end end
                     table.insert(list, 1, s)
@@ -8283,7 +8609,8 @@ local function keepDying(rested)
                 local loc = mine:K2_GetActorLocation()
                 local rot = mine:K2_GetActorRotation()
                 local right = mine:GetActorRightVector()
-                p:K2_TeleportTo({ X = loc.X + right.X * 150, Y = loc.Y + right.Y * 150, Z = loc.Z + 50 }, { Pitch = 0, Yaw = rot.Yaw, Roll = 0 })
+                local sd = ptSideChar(p)
+                p:K2_TeleportTo({ X = loc.X + right.X * 150 * sd, Y = loc.Y + right.Y * 150 * sd, Z = loc.Z + 50 }, { Pitch = 0, Yaw = rot.Yaw, Roll = 0 })
             end)
             log("keep dying: host rested -> " .. name(p) .. " set to full health (" .. tostring(max) .. ") " .. (ok and "ok" or "FAILED") .. ", teleport " .. (tp and "ok" or "FAILED"))
             makeVisible(helper, p, "host")
@@ -8477,9 +8804,12 @@ local function guestTeleportFade()
     local mine = valid(pc) and try(function() return pc.Pawn end) or nil
     local mineName = valid(mine) and name(mine) or nil
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
-    local host
-    for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
-        if valid(p) and name(p) ~= mineName then host = p end
+    -- (12-10, party framework) with two guests there are two other characters: the game's own host lookup first
+    local host = hostCharacter()
+    if not valid(host) then
+        for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
+            if valid(p) and name(p) ~= mineName then host = p end
+        end
     end
     local hostName = valid(host) and name(host) or nil
     pcall(arrivalTick, helper)
@@ -9141,7 +9471,7 @@ function visMirrorHost()
         if valid(c) and not try(function() return c:IsLocalController() end) then guests[#guests + 1] = c end
     end
     if #guests == 0 then visGuests = 0; return end
-    if #guests > visGuests then visSent = {} end   -- a new guest: send everything again
+    if #guests > visGuests or ptSig ~= visSig then visSent = {}; visSig = ptSig end   -- a new guest: send everything again
     visGuests = #guests
     local changed, cur = {}, {}
     for _, e in ipairs(visActors()) do
@@ -9688,6 +10018,17 @@ for i, p in ipairs(FS_ANIMS) do FS_INDEX[p:match("([^/]+)$") .. "_C"] = i end
 fsIn, fsAt, fsBaseAt, fsInBase, fsJukeAt, fsHello, fsComp, fsErr = {}, 0, 0, false, 0, false, nil, false
 fsMine = { idx = 0, since = 0, sent = true }
 fsRem = { idx = 0 }
+-- (12-10, party framework) one seat record per guest: the dispatcher points fsRem at the sender's (the first guest keeps the old one)
+fsRems = {}
+function fsRemOf(key)
+    key = key or "?"
+    local r = fsRems[key]
+    if not r then
+        r = next(fsRems) == nil and fsRem or { idx = 0 }
+        fsRems[key] = r
+    end
+    return r
+end
 fsHeadY, fsHeadP, fsHeadX, fsHeadLogs, fsHeadInLogs = 0, 0, false, 0, 0
 fsJukeSeen = {}
 -- Seats for guests (guest_seats=1, see CoopNative): which triggers and seat cameras CoopNative may treat specially, and which character is ours. While sitting the
@@ -9983,9 +10324,14 @@ function fsGuests()
 end
 function fsOther(host)
     if host then
+        local own = ptFrom and ptPawn(ptFrom)   -- (12-10) the guest whose message is being handled
+        if own then return own end
         local g = fsGuests()[1]
         return g and try(function() return g.Pawn end) or nil
     end
+    -- (12-10) a guest's PC: the seat messages come from the host, so "the other player" is the host's character
+    local hc = hostCharacter()
+    if hc then return hc end
     local pc = localPC()
     local mine = valid(fsMyChar) and fsMyChar or (valid(pc) and try(function() return pc.Pawn end) or nil)
     local ma = valid(mine) and try(function() return mine:GetAddress() end)
@@ -10115,8 +10461,13 @@ function fsHostIn()
     local text = f:read("*a") or ""
     f:close(); os.remove(path)
     for line in text:gmatch("[^\r\n]+") do
-        local v = tonumber(line)
+        -- (12-10, party framework) "<number> <component>": the component tells whose message it is (an older CoopNative: number only)
+        local vs, hex = line:match("^(%-?%d+)%s*(%x*)")
+        local v = tonumber(vs or "")
         if v then
+            ptFrom = ptSender(hex ~= "" and hex or nil)
+            voteFrom = ptFrom   -- any vote a guest's message starts is named after him
+            fsRem = fsRemOf(ptFrom)
             local kind, data = v // FS_KIND, v % FS_KIND
             if kind == 1 then fsApplySit(true, data)
             elseif kind == 2 then fsRem.x = data - 8388608
@@ -10129,9 +10480,10 @@ function fsHostIn()
                 fsApplyHead(true, data // 2048 - 512, data % 2048 - 512, px)
             elseif kind == 10 then fsApplyStand(true)
             elseif kind == 15 then
-                hostGuestMenuAt = data == 1 and os.clock() or nil
-                log("level-up: the guest's Mistle menu is " .. (data == 1 and "open (his character goes first on our protect list for the level-up relay)" or "closed"))
+                ptPut("menu", { at = data == 1 and os.clock() or nil })
+                log("level-up: " .. ptWho(ptFrom) .. "'s Mistle menu is " .. (data == 1 and "open (his character goes first on our protect list for the level-up relay)" or "closed"))
             elseif kind == 23 then
+                voteFrom = ptFrom
                 if voteState then voteSendAll("CoopVoteEnd:0,another vote is running")
                 else pcall(rvStart, nil, true, data == 2) end
             elseif kind == 21 or kind == 22 then
@@ -10142,53 +10494,65 @@ function fsHostIn()
                     log("partner vote: off -> the guest's choice " .. partnerName(pty) .. " is applied without asking")
                     pcall(pvApply, pty, pstory)
                 elseif voteState then voteSendAll("CoopVoteEnd:0,another vote is running")
-                else pcall(pvStart, pty, true, pstory) end
+                else voteFrom = ptFrom; pcall(pvStart, pty, true, pstory) end
             elseif kind == 30 then
-                vmCmd("otherbusy " .. tostring(data))
+                ptPut("busy", { v = data, at = os.clock() })
             elseif kind == 32 then
                 grWhere = { at = os.clock(), code = data }
-                log("guest restore: the guest's PC answers where its character is: " .. tostring(data))
+                ptPut("grWhere", { at = os.clock(), code = data })
+                log("guest restore: " .. ptWho(ptFrom) .. "'s PC answers where its character is: " .. tostring(data))
             elseif kind == 33 then
-                local prev = arrGuest and arrGuest.s
+                local mine = ptGet("arr")
+                local prev = mine and mine.s
                 local gst, gk = data % 4, data // 4
-                if prev == 3 and gst == 2 and os.clock() - arrGoAt < 3 then arrGuest.at = os.clock()   -- the go is on its way
+                if prev == 3 and gst == 2 and os.clock() - arrGoAt < 3 then mine.at = os.clock(); pcall(ptView, "arr")   -- the go is on its way
                 else
-                    arrGuest = { s = gst, k = gk, at = os.clock(), readyAt = gst == 2 and os.clock() or nil }
-                    if prev ~= gst then log("arrival gate: the guest's PC is " .. arrStateText(gst) .. (gk == 2 and " (memory)" or "")) end
+                    ptPut("arr", { s = gst, k = gk, at = os.clock(), readyAt = gst == 2 and os.clock() or nil })
+                    if prev ~= gst then log("arrival gate: " .. ptWho(ptFrom) .. "'s PC is " .. arrStateText(gst) .. (gk == 2 and " (memory)" or "")) end
                 end
             elseif kind == 43 then
-                if data ~= sgGuestHoldN then log("story gate: the guest reports " .. data .. " conversation(s) still to hear") end
-                sgGuestHoldN, sgGuestHoldAt = data, os.clock()
+                local was = ptGet("sg")
+                if not was or data ~= was.n then log("story gate: " .. ptWho(ptFrom) .. " reports " .. data .. " conversation(s) still to hear") end
+                ptPut("sg", { n = data, at = os.clock() })
             elseif kind == 40 or kind == 41 or kind == 42 then
                 pcall(fsStrInMsg, kind, data)
             elseif kind == 34 then
-                local oku, eu = pcall(unstuckHost, true)
+                local oku, eu = pcall(unstuckHost, true, ptFrom)
                 if not oku then log("unstuck ERROR " .. tostring(eu):sub(1, 160)) end
             elseif kind == 31 then
                 grReadyAt = os.clock()
-                log("guest restore: the guest's PC reports its levels loaded")
+                ptPut("grReady", { at = os.clock() })
+                log("guest restore: " .. ptWho(ptFrom) .. "'s PC reports its levels loaded")
             elseif kind == 24 or kind == 25 or kind == 26 or kind == 27 or kind == 29 then
                 local okd, ed = pcall(hostDoorIn, kind, data)
                 if not okd then log("door/Mistle relay ERROR " .. tostring(ed):sub(1, 160)) end
             elseif kind == 19 then
-                local prev = rrGuest
-                rrGuest = { done = data // 2, busy = data % 2 == 1, at = os.clock() }
+                local prev = ptGet("rr")
+                local cur = { done = data // 2, busy = data % 2 == 1, at = os.clock() }
                 -- (11-30, Rikka's 11-29 session: after 19:01:47 every rest said "the guest's game is still loading the enemies of the last
                 -- reset") the guest's game had restarted at 19:04, so his count began at 0 again while we waited for 5+: a count that goes
                 -- DOWN is a restart of his game, and a reset we were waiting for can no longer be finished there
-                if prev and rrGuest.done < prev.done then
-                    log(string.format("rest reload: the guest's count went down (%d -> %d): his game restarted -> no longer waiting for an older reset", prev.done, rrGuest.done))
-                    rrNeed = nil
+                if prev and cur.done < prev.done then
+                    log(string.format("rest reload: %s's count went down (%d -> %d): his game restarted -> no longer waiting for an older reset", ptWho(ptFrom), prev.done, cur.done))
+                    rrNeedOf[ptFrom or "?"] = nil
                 end
-                if (not prev or prev.done ~= rrGuest.done or prev.busy ~= rrGuest.busy) and rrLines < 150 then
+                ptPut("rr", cur)
+                if (not prev or prev.done ~= cur.done or prev.busy ~= cur.busy) and rrLines < 150 then
                     rrLines = rrLines + 1
-                    log("rest reload: the guest's game reports " .. rrGuest.done .. " reset(s) done" .. (rrGuest.busy and ", characters still in setup" or ", ready"))
+                    log("rest reload: " .. ptWho(ptFrom) .. "'s game reports " .. cur.done .. " reset(s) done" .. (cur.busy and ", characters still in setup" or ", ready"))
                 end
             elseif kind == 17 then
-                voteAnswer(data == 1, votePlayerName(voteGuests()[1]) or "your partner")
+                -- one answer per guest (the second copy of a number, or a guest answering twice, must not count as another player's yes)
+                local vst = voteState
+                local key = ptFrom or "?"
+                if vst and vst.answered and vst.answered[key] then log("vote: a second answer from " .. ptWho(key) .. " -> ignored")
+                else
+                    if vst then vst.answered = vst.answered or {}; vst.answered[key] = true end
+                    voteAnswer(data == 1, ptName(key) or votePlayerName(voteGuests()[1]) or "your partner")
+                end
             elseif kind == 18 then
-                if voteState then log("teleport vote: the guest proposed while a vote runs, ignored")
-                else voteStart(data // 256, data % 256, true) end
+                if voteState then log("teleport vote: " .. ptWho(ptFrom) .. " proposed while a vote runs, ignored")
+                else voteFrom = ptFrom; voteStart(data // 256, data % 256, true) end
             elseif kind == 16 then
                 local var, num = data // 1000000, data % 1000000
                 local want = "BP_ItemBox" .. (var > 0 and tostring(var) or "") .. "_" .. num
@@ -10209,15 +10573,15 @@ function fsHostIn()
                     log("chest sync: the guest opened " .. want .. " -> " .. (found and ("already state " .. tostring(st)) or "not found here"))
                 end
             elseif kind == 13 then
-                hbGuestFloor = true
-                log("hb: the guest's floor is there")
+                ptPut("hbFloor", true)
+                log("hb: " .. ptWho(ptFrom) .. "'s floor is there" .. (hbGuestFloor and "" or " (waiting for the other guest(s))"))
             elseif kind == 11 then
-                hbGuestStage = true
-                log("hb: leaving, the guest's stage is there")
+                ptPut("hbStage", true)
+                log("hb: leaving, " .. ptWho(ptFrom) .. "'s stage is there" .. (hbGuestStage and "" or " (waiting for the other guest(s))"))
             elseif kind == 7 then fsApplyJuke(data // 4096, (data % 4096) // 2, data % 2 == 1)
             elseif kind == 9 then
                 local ours = fsKitNumber()
-                log("flavor: the guest runs kit " .. data .. ", we run " .. ours .. (data == ours and "" or "  *** DIFFERENT KITS ***"))
+                log("flavor: " .. ptWho(ptFrom) .. " runs kit " .. data .. ", we run " .. ours .. (data == ours and "" or "  *** DIFFERENT KITS ***"))
             elseif kind == 8 then
                 log("flavor: the guest is in Home Base, sending our state")
                 for id, e in ipairs(fsJukes()) do
@@ -10228,6 +10592,7 @@ function fsHostIn()
             end
         end
     end
+    ptFrom = nil
 end
 function fsGuestIn()
     for _, m in ipairs(fsIn) do
@@ -11114,7 +11479,7 @@ function unstuckSeqPlaying()
     end
     return false
 end
-function unstuckHost(fromGuest)
+function unstuckHost(fromGuest, fromKey)
     local our = try(function() return localPC().Pawn end)
     local ourOk = valid(our) and name(our):find("BP_Player_C", 1, true) ~= nil
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
@@ -11123,7 +11488,13 @@ function unstuckHost(fromGuest)
     for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
         if valid(c) and not try(function() return c:IsLocalController() end) then guests[#guests + 1] = c end
     end
-    log("unstuck: " .. (fromGuest and "the guest pressed his unstuck key" or "our unstuck key") .. " | our " .. unstuckState(our) ..
+    -- (12-10, party framework) a guest's press: only that guest
+    if fromGuest and fromKey and ptRoster[fromKey] then
+        local only = {}
+        for _, c in ipairs(guests) do if ptKeyOf(c) == fromKey then only[1] = c end end
+        if #only == 1 then guests = only end
+    end
+    log("unstuck: " .. (fromGuest and (ptWho(fromKey) .. " pressed his unstuck key") or "our unstuck key") .. " | our " .. unstuckState(our) ..
         ", health " .. tostring(hp) .. " | " .. #guests .. " guest(s)")
     if #guests == 0 then hudNotice("No partner in your world", 3); return end
     local code, why
@@ -11160,6 +11531,7 @@ function unstuckHost(fromGuest)
             grList[#grList + 1] = { pc = ca, old = ga, at = os.clock(), staged = not memplace, check = false, memplace = memplace,
                 unstuck = true, keepHp = (type(ghp) == "number" and ghp > 0) and ghp or nil }
             grReadyAt = nil
+            pcall(ptClear, "grReady", ptKeyAddr(ca))
             phaseArm = os.clock()
             pcall(function() c:ClientMessage("CoopUnstuck:1:" .. (memplace and 1 or 0), FName("None"), 0) end)
             hudNotice(fromGuest and "Your partner is stuck: bringing them beside you" or "Bringing your partner beside you", 3)
@@ -11235,9 +11607,11 @@ function unstuckTick(world)
     local pc = localPC()
     local me = valid(pc) and try(function() return pc.Pawn end) or nil
     local ma = valid(me) and try(function() return me:GetAddress() end) or nil
-    local hostP
-    for _, b in ipairs(FindAllOf("BP_Player_C") or {}) do
-        if valid(b) and try(function() return b:GetAddress() end) ~= ma then hostP = b; break end
+    local hostP = hostCharacter()
+    if not valid(hostP) then
+        for _, b in ipairs(FindAllOf("BP_Player_C") or {}) do
+            if valid(b) and try(function() return b:GetAddress() end) ~= ma then hostP = b; break end
+        end
     end
     log("unstuck: our key | our " .. unstuckState(me) .. ", move input ignored " .. tostring(valid(pc) and try(function() return pc:IsMoveInputIgnored() end)) ..
         ", look input ignored " .. tostring(valid(pc) and try(function() return pc:IsLookInputIgnored() end)) ..
