@@ -4089,6 +4089,13 @@ static void lp_adjust(int i, unsigned long long *a, unsigned long long *b, unsig
             static volatile LONG n2; if (InterlockedIncrement(&n2) <= 10) logf_("private lobby: our search looks for the group number only");
         }
     }
+    // (12-10, first test with a friend on his own PC: "no distress signal found") the game's search asks Steam for lobbies at the
+    // default distance (1 = the searcher's region); a friend in another region never sees the host's lobby. With the group number
+    // the search is limited to our group anyway, so it looks worldwide (3)
+    else if (i == 4 && *a < 3) {
+        *a = 3;
+        static volatile LONG n3; if (InterlockedIncrement(&n3) <= 5) logf_("private lobby: our search looks worldwide (the group number keeps it to our group)");
+    }
 }
 static void lp_log(int i, unsigned long long a, unsigned long long b, unsigned long long c, unsigned long long r) {
     char k[64], v[64];
