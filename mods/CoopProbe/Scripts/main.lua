@@ -1968,6 +1968,17 @@ function ptRosterTick(force)
         end
         return
     end
+    -- (12-10, first 3-player test: the third player's connection failed with "Server full." although the Steam lobby took him) the
+    -- game's session caps the players itself: AGameSession::MaxPlayers is set to 2 while hosting, and the engine's login check
+    -- refuses anyone beyond it. With max_players above 2 the host keeps that cap at max_players (checked every second).
+    if PT_MAX > 2 then
+        local gsn = FindFirstOf("AppGameSession")
+        local mp = valid(gsn) and try(function() return gsn.MaxPlayers end) or nil
+        if type(mp) == "number" and mp < PT_MAX then
+            local okm = pcall(function() gsn.MaxPlayers = PT_MAX end)
+            log("party: the game session takes " .. mp .. " players -> " .. PT_MAX .. " (max_players) " .. tostring(okm))
+        end
+    end
     local seen, changed, byPs = {}, false, {}
     for _, c in ipairs(voteGuests()) do
         local k = ptKeyOf(c)
