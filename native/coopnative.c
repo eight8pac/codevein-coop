@@ -335,6 +335,89 @@ static volatile LONG g_vols_pending;
 static void run_volcheck(void);
 static volatile LONG g_lsvon_n;
 static void run_lsvon(void);
+// Death notices (12-10, first 3-player session; owner: "the distress signal isnt actually lost. the message is wrong because it assumes
+// native behavior"). The multiplayer notices come through UIHelper::MultiplayIconShow(context, FName key) (stub 0x1409C7CD0 ->
+// 0x14735E740), the key naming the MultiplayTextTable line. With coop_keep a death no longer ends co-op, so the lines that say it
+// does are wrong: CoopProbe sends "notekeys <from>:<to> ..." (name indices; to 0 = not shown), e.g. 0550 "{guestname} lost their
+// strength... / A distress signal is being sent..." -> the game's own 0551 "{guestname} lost their strength...". Every key shown is
+// logged (the first 60), so a notice still wrong shows up in the log with its key.
+#define ADDR_MPICON_SHOW 0x1409C7CD0ULL
+typedef void (*mpicon_fn)(void *ctx, uint64_t key);
+static mpicon_fn g_orig_mpicon;
+static volatile LONG g_note_n;
+static volatile int32_t g_note_from[16], g_note_to[16];
+static void detour_mpicon(void *ctx, uint64_t key) {
+    int32_t idx = (int32_t)(uint32_t)key, num = (int32_t)(key >> 32);
+    static volatile LONG logged;
+    LONG lg = InterlockedIncrement(&logged);
+    if (g_coop_keep && num == 0) {
+        for (LONG i = 0; i < g_note_n && i < 16; i++) if (g_note_from[i] == idx) {
+            if (!g_note_to[i]) { if (lg <= 60) logf_("notice: multiplayer notice (name #%d) not shown: it says co-op ends, but it goes on (coop_keep)", idx); return; }
+            if (lg <= 60) logf_("notice: multiplayer notice (name #%d) -> the game's own #%d (without the part about co-op ending / the distress signal)", idx, g_note_to[i]);
+            key = (uint64_t)(uint32_t)g_note_to[i];
+            g_orig_mpicon(ctx, key);
+            return;
+        }
+    }
+    if (lg <= 60) logf_("notice: multiplayer notice (name #%d) shown as the game has it", idx);
+    g_orig_mpicon(ctx, key);
+}
+// Own look after a respawn (12-10, first 3-player session: "after respawning, we took on the appearance of the host", on every
+// screen; Rikka's report too). The game sends a character's look with the component's own sender (AvatarCustomizeComponent vtable
+// +0x420, stub 0x140485360 -> 0x145E0FDF0): it builds the RPC's detail from the component's CURRENT look (0x14047BEB0(detail,
+// component + 0x140)) and calls ServerParameterSync (stub 0x140A1D6F0), then the mask flag (0x140A1D780). A character the host spawns
+// for a guest starts with the host's look, so after a respawn the guest's game sent that look back. Weapons, blood codes and stats
+// come with the initial data sync from the guest's own save and were right. Fix on the guest (CoopProbe drives it): "lookcap <comp>"
+// keeps a copy of our look from our first character of the session (the join, look right); while "lookguest 1", the sender sends that
+// copy for every later character instead of the component's look, and "looksend <comp>" sends it once more for a new character. The
+// host applies it and multicasts it to every player, ours included, as at the join.
+#define ADDR_LOOK_SENDER   0x140485360ULL
+#define ADDR_LOOK_RPC      0x140A1D6F0ULL
+#define ADDR_LOOK_DETAIL   0x140479530ULL
+#define ADDR_LOOK_CONVERT  0x14047BEB0ULL
+#define ADDR_LOOK_MASK     0x140A1D780ULL
+#define LOOK_DETAIL_SIZE   0xD00
+typedef void (*look_sender_fn)(void *comp);
+static look_sender_fn g_orig_look_sender;
+static void *volatile g_look_saved;
+static volatile LONG g_look_guest;
+static volatile uintptr_t g_look_cap_comp, g_look_send_comp;
+static volatile LONG g_look_cap_pending, g_look_send_pending;
+static uintptr_t g_look_last_comp;
+static ULONGLONG g_look_last_at;
+static void look_send_saved(uintptr_t comp, const char *why) {
+    void *d = g_look_saved;
+    if (!d || !comp || !readable(comp + 0x140, 0x10)) return;
+    ((void (*)(void *, void *))ADDR_LOOK_RPC)((void *)comp, d);
+    ((void (*)(void *, uint8_t))ADDR_LOOK_MASK)((void *)comp, readable(comp + 0x15F8, 1) ? *(uint8_t *)(comp + 0x15F8) : 0);
+    g_look_last_comp = comp; g_look_last_at = GetTickCount64();
+    static volatile LONG n;
+    if (InterlockedIncrement(&n) <= 60) logf_("look: our own look (kept from our first character of the session) sent for 0x%llX (%s)", (unsigned long long)comp, why);
+}
+static void detour_look_sender(void *comp) {
+    if (g_look_guest && g_look_saved) { look_send_saved((uintptr_t)comp, "the game's own look sync"); return; }
+    g_orig_look_sender(comp);
+}
+static void look_pump(void) {   // game thread
+    if (g_look_cap_pending && InterlockedExchange(&g_look_cap_pending, 0)) {
+        uintptr_t comp = g_look_cap_comp;
+        if (comp && readable(comp + 0x140, 0x13C8)) {
+            uint8_t *d = (uint8_t *)_aligned_malloc(LOOK_DETAIL_SIZE + 0x40, 16);
+            if (d) {
+                memset(d, 0, LOOK_DETAIL_SIZE + 0x40);
+                ((void (*)(void *))ADDR_LOOK_DETAIL)(d);
+                ((void (*)(void *, void *))ADDR_LOOK_CONVERT)(d, (void *)(comp + 0x140));
+                g_look_saved = d;   // an earlier copy stays allocated (a few KB once per session)
+                logf_("look: our own look kept from 0x%llX (our first character of this session)", (unsigned long long)comp);
+            }
+        }
+    }
+    if (g_look_send_pending && InterlockedExchange(&g_look_send_pending, 0)) {
+        uintptr_t comp = g_look_send_comp;
+        if (comp == g_look_last_comp && GetTickCount64() - g_look_last_at < 10000) return;   // the game's own sync just did it
+        if (g_look_guest) look_send_saved(comp, "our new character");
+    }
+}
 static void run_syncall(void) {
     uintptr_t pawn = g_syncall_pawn;
     if (!pawn) return;
@@ -1138,6 +1221,7 @@ static void game_thread_work(void) {
     }
     if (g_levelup_pending && InterlockedExchange(&g_levelup_pending, 0)) run_levelup();
     if (g_syncall_pending && InterlockedExchange(&g_syncall_pending, 0)) run_syncall();
+    if (g_look_cap_pending || g_look_send_pending) look_pump();
     if (g_seatcam_pending && InterlockedExchange(&g_seatcam_pending, 0)) {
         uintptr_t pc = g_seatcam_pc, pw = g_seatcam_pawn;
         if (pc && pw && readable(pc, 8) && readable(pw, 8) && readable(*(uintptr_t *)pc + 0x8B8, 8)) {
@@ -1990,9 +2074,9 @@ static int g_reset_overrides_on;   // rest_reset_overrides=1
 static int g_rest_reload;              // rest_reload=1
 static volatile LONG g_restreload_ok;  // from CoopProbe
 static volatile LONG g_restreload_seq;
-static void rest_reload_begin(const char *why) {
+static void rest_reload_begin_ex(const char *why, int force) {
     if (!g_rest_reload) return;
-    if (!g_restreload_ok) { logf_("rest reload: %s, not now (CoopProbe: not the host with every guest near) -> the game's co-op rest", why); return; }
+    if (!g_restreload_ok && !force) { logf_("rest reload: %s, not now (CoopProbe: not the host with every guest near) -> the game's co-op rest", why); return; }
     InterlockedExchange(&g_field_stream_n, 0);
     InterlockedExchange(&g_field_stream, 1);
     LONG seq = InterlockedIncrement(&g_restreload_seq);
@@ -2002,6 +2086,7 @@ static void rest_reload_begin(const char *why) {
     if (f) { fprintf(f, "%ld\n", seq); fclose(f); }
     logf_("rest reload #%ld: %s -> zone streaming answers 'not multiplayer' (the single-player rest reset) until CoopProbe sees the enemy levels back", seq, why);
 }
+static void rest_reload_begin(const char *why) { rest_reload_begin_ex(why, 0); }
 // Session event 0x16 raised from the Mistle's input function (frame 2 in session 7) = a rest just started.
 static void note_rest_event(void *frame) {
     uintptr_t f = (uintptr_t)frame;
@@ -3253,6 +3338,26 @@ static void run_command(char *buf) {
             }
             logf_("vtdiff %s: %d slot(s) differ", tag, diffs);
         } else logf_("vtdiff: bad arguments or unreadable objects");
+    } else if (strncmp(buf, "notekeys ", 9) == 0) {
+        LONG n = 0; const char *q = buf + 9; int f, t, used;
+        while (n < 16 && sscanf(q, "%d:%d%n", &f, &t, &used) == 2) { g_note_from[n] = f; g_note_to[n] = t; n++; q += used; }
+        if (InterlockedExchange(&g_note_n, n) != n) logf_("notice: %ld death notice rule(s) from CoopProbe", n);
+    } else if (sscanf(buf, "lookcap %llx", &a) == 1) {
+        g_look_cap_comp = (uintptr_t)a; InterlockedExchange(&g_look_cap_pending, 1);
+    } else if (sscanf(buf, "looksend %llx", &a) == 1) {
+        g_look_send_comp = (uintptr_t)a; InterlockedExchange(&g_look_send_pending, 1);
+    } else if (strncmp(buf, "lookguest ", 10) == 0) {
+        LONG on = buf[10] == '1';
+        if (InterlockedExchange(&g_look_guest, on) != on) {
+            if (!on) g_look_saved = NULL;   // the session is over: the next one keeps its own first look
+            logf_("look: %s", on ? "we are a guest: later characters get our kept look" : "not a guest (any more): the game's own look sync, copy forgotten");
+        }
+    } else if (strncmp(buf, "lostfight", 9) == 0) {
+        // (12-10, first 3-player session: everyone died in the boss fight, the host respawned at its Mistle and the fight stayed on - boss
+        // damaged, never reset - until the host killed it alone) alone, a death respawn reloads the area's enemy levels, which rebuilds
+        // the boss area fresh; in co-op the game skips that reload. CoopProbe sends "lostfight" when the host dies in a boss fight with
+        // nobody else alive: the reload the rest gets, at the death respawn (the guests' gate is not asked: nobody is standing anywhere)
+        rest_reload_begin_ex("a lost boss fight (the host died, nobody else alive): the death respawn resets the area as in single player", 1);
     } else if (strncmp(buf, "gameopen ", 9) == 0) {
         LONG v = atoi(buf + 9) ? 1 : 0;
         g_game_open_at = GetTickCount64();
@@ -7663,6 +7768,8 @@ static DWORD WINAPI worker(LPVOID unused) {
             "\xE9\x9B\xB1\xCB\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_exec_multiplay, (void **)&g_orig_exec_multiplay);
     install("IsOnlineMultiplay", ADDR_IS_ONLINE_MULTIPLAY_BODY,
             "\x40\x53\x48\x83\xEC\x20\x48\x89\xCB\xE8\x12\x79\x9A\xF9\x85\xC0", (void *)detour_multiplay, (void **)&g_orig_multiplay);
+    install("MultiplayIconShow", ADDR_MPICON_SHOW, "\xE9\x6B\x6A\x99\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_mpicon, (void **)&g_orig_mpicon);
+    install("LookSender", ADDR_LOOK_SENDER, "\xE9\x8B\xAA\x98\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_look_sender, (void **)&g_orig_look_sender);
     install("MultiPlayersCheck", ADDR_MULTI_PLAYERS_BODY,
             "\x40\x53\x48\x83\xEC\x20\xE8\x25\x88\x9A\xF9\x48\x89\xC3\x48\x85", (void *)detour_multi_players, (void **)&g_orig_multi_players);
     install("PromptBlock1", ADDR_PROMPT_BLOCK1_BODY,

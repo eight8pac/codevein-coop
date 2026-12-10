@@ -281,6 +281,7 @@ local function fieldWindow(gs, helper)
     return (deadMine and aliveOther) or (hostKeep and deadOther and aliveMine)
 end
 postBossUntil = -1000   -- set when the host's memory starts/ends (scene relay); no spectate window until then
+swDeadWorld = nil   -- (12-10) the world our character died for good in (spectateWindow)
 local function spectateWindow()
     if os.clock() - rewardsAt < 60 then hostFieldDead = false; return false end
     -- 2026-11-02: after the memory his BossAreaState still said "fight running" (his story flags) and leftover memory characters
@@ -296,6 +297,19 @@ local function spectateWindow()
         if valid(p) then
             if isDownFinal(helper, p) then dead = true else alive = true end
         end
+    end
+    -- (12-10, first 3-player session: "dead people only see the area with a fixed cam, although for some reason sometimes i saw it")
+    -- a guest's true death in a boss fight removes his character (keep_dying), so his own game saw no dead character any more and closed
+    -- the window 1 s later: the camera stayed where the body had been. It opened only while someone else lay dead. Our character seen
+    -- down for good in this world and our controller without a character since then still counts as dead.
+    local pcs = localPC()
+    local mine = valid(pcs) and try(function() return pcs.Pawn end) or nil
+    local world = name(gs)
+    if valid(mine) and name(mine):find("BP_Player_C", 1, true) then
+        if isDownFinal(helper, mine) then swDeadWorld = world
+        elseif not try(function() return helper:IsDying(mine) end) then swDeadWorld = nil end
+    elseif swDeadWorld == world then
+        dead = true
     end
     return dead and alive
 end
@@ -514,9 +528,17 @@ local function spectateCam(window)
     local mine = try(function() return pc.Pawn end)
     local mineDead = not valid(mine) or isTrueDead(helper, mine)
     if not mineDead then return end
+    -- (12-10, party) with two others the camera goes to one still standing (not one lying down waiting for help) and stays on it
+    -- while it stands
     local target
-    for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
-        if valid(p) and not (valid(mine) and name(p) == name(mine)) and not try(function() return helper:IsDeath(p) end) then target = p; break end
+    for pass = 1, 2 do
+        for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
+            if valid(p) and not (valid(mine) and name(p) == name(mine)) and not try(function() return helper:IsDeath(p) end)
+                and (pass == 2 or not try(function() return helper:IsDying(p) end)) then
+                if not target or name(p) == camTarget then target = p end
+            end
+        end
+        if target then break end
     end
     if not target then return end
     step("overlays", hideOverlays)
@@ -555,7 +577,8 @@ local function restEdge()
     local open = try(function() return sm:ExpectsBeOpenRaw(ENEMYRESET) end)
     local closedNow = lastReset == true and open == false
     lastReset = open
-    return closedNow and try(function() return gs.BossAreaState end) ~= 2
+    -- (12-10) after a lost boss fight (lostFightCheck) the area still says "fight" until it is reset: a rest then counts
+    return closedNow and (try(function() return gs.BossAreaState end) ~= 2 or lostFightArea == true)
 end
 local function groupRest(rested)
     if not rested or not groupRestEnabled() then return end
@@ -606,6 +629,207 @@ local function combatProbe()
     end
 end
 
+-- Own look after a respawn (12-10, first 3-player session: "after respawning, we took on the appearance of the host" on every screen;
+-- Rikka reported it too). A character the host spawns for us starts with the host's look, and the game's look sync sends the
+-- character's current look, so after a respawn ours went back as the host's. Weapons, blood codes and stats were right (they come
+-- from our own save with the initial data sync). Guest only: our look is kept from our first character of the session (the join,
+-- right) and CoopNative sends that copy for every later character (its "look:" lines). look_keep=0 switches it off.
+lkGuest, lkCapped, lkFirstPawn, lkFirstAt, lkPawn, lkPawnAt, lkSentFor = nil, false, nil, nil, nil, nil, nil
+function lookTick()
+    if iniHas("look_keep=0") then return end
+    local gs = appGS()
+    if not valid(gs) then return end   -- loading: no change
+    local guest = try(function() return gs.Role end) ~= 3
+    if guest ~= lkGuest then
+        lkGuest = guest
+        vmCmd("lookguest " .. (guest and 1 or 0))
+        lkCapped, lkFirstPawn, lkFirstAt, lkPawn, lkPawnAt, lkSentFor = false, nil, nil, nil, nil, nil
+        if not guest then return end
+    end
+    if not guest then return end
+    local me = try(function() return localPC().Pawn end)
+    if not (valid(me) and name(me):find("BP_Player_C", 1, true)) then return end
+    local ma = try(function() return me:GetAddress() end)
+    local comp = try(function() return me.AvatarCustomize end)
+    local ca = valid(comp) and try(function() return comp:GetAddress() end) or nil
+    if not (ma and ca) then return end
+    local now = os.clock()
+    if not lkCapped then
+        if lkFirstPawn ~= ma then lkFirstPawn, lkFirstAt = ma, now end
+        if now - lkFirstAt >= 8 and streamSettled(now) then
+            lkCapped, lkPawn, lkSentFor = true, ma, ma
+            vmCmd(string.format("lookcap %X", ca))
+            log("look: our first character of this session " .. name(me) .. " -> its look is kept for our later characters")
+        end
+        return
+    end
+    if ma ~= lkPawn then lkPawn, lkPawnAt = ma, now end
+    if lkSentFor ~= ma and lkPawnAt and now - lkPawnAt >= 4 then
+        lkSentFor = ma
+        vmCmd(string.format("looksend %X", ca))
+        log("look: our new character " .. name(me) .. " -> our kept look sent for it")
+    end
+end
+-- Button probe (12-10, first 3-player session: neither guest could pick up items or climb ladders, and no log line showed why; in
+-- 2-player rounds both worked). Guest only, logging only: for ladders and item triggers (our own copies included) within 3.5 m of our
+-- character, the game's own answer to "may this character press the button" (IsActionButtonActive) with the trigger's state, logged
+-- when it changes; so the next round shows which check refuses. button_probe=0 switches it off.
+bpAt, bpLast, bpLines = -100, {}, 0
+function buttonProbeTick()
+    if iniHas("button_probe=0") then return end
+    local now = os.clock()
+    if now - bpAt < 1.5 then return end
+    bpAt = now
+    local gs = appGS()
+    if not valid(gs) or try(function() return gs.Role end) == 3 then return end
+    local me = try(function() return localPC().Pawn end)
+    if not (valid(me) and name(me):find("BP_Player_C", 1, true)) then return end
+    local ml = try(function() return me:K2_GetActorLocation() end)
+    if not ml then return end
+    local seen = {}
+    for _, cls in ipairs({ "LadderBase", "FieldTriggerItemBase" }) do
+        for _, t in ipairs(FindAllOf(cls) or {}) do
+            local ad = valid(t) and try(function() return t:GetAddress() end)
+            if ad and not seen[ad] then
+                seen[ad] = true
+                local tl = try(function() return t:K2_GetActorLocation() end)
+                local d2 = tl and ((tl.X - ml.X) ^ 2 + (tl.Y - ml.Y) ^ 2 + (tl.Z - ml.Z) ^ 2) or nil
+                if d2 and d2 < 350 * 350 then
+                    local act = try(function() return t:IsActionButtonActive(me) end)
+                    local st = string.format("button %s, hidden %s, state %s, role %s", tostring(act), tostring(try(function() return t.bHidden end)),
+                        tostring(try(function() return t.State end)), tostring(try(function() return t.Role end)))
+                    if bpLast[ad] ~= st and bpLines < 200 then
+                        bpLines = bpLines + 1
+                        local mm = try(function() return me.CharacterMovement.MovementMode end)
+                        log(string.format("button probe: %s%s %.1f m from %s (movement %s, %d players here): %s", name(t), ioCopies[ad] and " (our own copy)" or "",
+                            math.sqrt(d2) / 100, name(me), tostring(mm), #(FindAllOf("BP_Player_C") or {}), st))
+                    end
+                    bpLast[ad] = st
+                end
+            end
+        end
+    end
+    for ad in pairs(bpLast) do if not seen[ad] then bpLast[ad] = nil end end
+end
+-- Revive every guest without a living character (12-10, first 3-player session: dead guests came back neither at the host's rests nor
+-- after the lost boss fight - the rest revive looked for their dead bodies, which the true death removes since November). At the host's
+-- rest and after a lost boss fight, every guest controller whose character is gone or dead gets a new one beside the host, through the
+-- spawn queue (one at a time, on his own side).
+function ptReviveAll(why)
+    local gs = appGS()
+    if not (valid(gs) and try(function() return gs.Role end) == 3) then return end
+    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local pcl = localPC()
+    local hostPawn = valid(pcl) and try(function() return pcl.Pawn end) or nil
+    if not (valid(hostPawn) and name(hostPawn):find("BP_Player", 1, true)) or try(function() return helper:IsDeath(hostPawn) end) == true then return end
+    local loc, rot, right = try(function() return hostPawn:K2_GetActorLocation() end), try(function() return hostPawn:K2_GetActorRotation() end), try(function() return hostPawn:GetActorRightVector() end)
+    if not (loc and rot and right) then return end
+    local n = 0
+    local bossOn = try(function() return gs.BossAreaState end) == 2
+    for _, c in ipairs(voteGuests()) do
+        local q = try(function() return c.Pawn end)
+        -- no character (down for good, removed) or a dead one in a boss area; a dead character in the field is the group respawn's
+        -- (it brings him back after the death screen)
+        local gone = not valid(q) or not name(q):find("BP_Player", 1, true) or (bossOn and try(function() return helper:IsDeath(q) end) == true)
+        -- not a guest still joining (no character yet): his own join brings it
+        local re = ptRoster[ptKeyOf(c) or ""]
+        if gone and (not re or os.clock() - (re.since or 0) < 60) then gone = false end
+        if gone then
+            local sd = ptSide(c)
+            local at = { X = loc.X + right.X * 150 * sd, Y = loc.Y + right.Y * 150 * sd, Z = loc.Z + 5 }
+            psSpawn(hostPawn, c, at, { Pitch = 0, Yaw = rot.Yaw, Roll = 0 }, true, false, why)
+            n = n + 1
+        end
+    end
+    if n > 0 then log("revive: " .. why .. " -> " .. n .. " guest(s) without a living character come back beside us") end
+end
+-- Lost boss fight (12-10, same session: everyone died, the host respawned at its Mistle and the fight stayed on - the boss damaged and
+-- never reset - until the host killed it alone; the rests did not count either, as they never do during a boss fight). Our character dies
+-- in a boss fight with nobody else alive -> CoopNative makes the death respawn reload the area like a rest (single player resets the
+-- boss that way), and once we stand again every guest comes back beside us.
+lostFightAt, lostFightArea, reviveDue, lostFightFor = nil, false, nil, nil
+function lostFightCheck(p, helper)
+    local gs = appGS()
+    if not (valid(gs) and try(function() return gs.Role end) == 3) then return end
+    if try(function() return gs.BossAreaState end) ~= 2 then return end
+    local pa = try(function() return p:GetAddress() end)
+    if not pa or pa == lostFightFor then return end   -- once per death of ours
+    for _, c in ipairs(voteGuests()) do
+        local q = try(function() return c.Pawn end)
+        if valid(q) and name(q):find("BP_Player", 1, true) and try(function() return helper:IsDeath(q) end) ~= true
+            and try(function() return helper:IsDying(q) end) ~= true then return end   -- someone still fights
+    end
+    lostFightAt, lostFightArea, lostFightFor = os.clock(), true, pa
+    vmCmd("lostfight")
+    log("lost boss fight: we died and nobody else is alive -> our respawn resets the area as in single player; the guests come back beside us")
+end
+function lostFightTick()
+    if lostFightArea then
+        local gs = appGS()
+        if valid(gs) and try(function() return gs.BossAreaState end) ~= 2 then lostFightArea = false; log("lost boss fight: the boss area is reset") end
+    end
+    if reviveDue and (not rrState or os.clock() - reviveDue.at > 60) and os.clock() - reviveDue.at > 1 then
+        local why = reviveDue.why
+        reviveDue = nil
+        pcall(ptReviveAll, why)   -- after our area reload (the rest's or the lost fight's) is through
+    end
+    if not lostFightAt then
+        -- (12-10) we died first (a dead host spectates in a boss fight) and the last guest fell later: the fight is lost now
+        local gs = appGS()
+        if os.clock() - (lostFightPollAt or -10) < 1 then return end
+        lostFightPollAt = os.clock()
+        if valid(gs) and try(function() return gs.Role end) == 3 and try(function() return gs.BossAreaState end) == 2 then
+            local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+            local p = try(function() return localPC().Pawn end)
+            if valid(p) and name(p):find("BP_Player", 1, true) and try(function() return h:IsDeath(p) end) == true then pcall(lostFightCheck, p, h) end
+        end
+        return
+    end
+    if os.clock() - lostFightAt > 90 then lostFightAt = nil; return end
+    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local p = try(function() return localPC().Pawn end)
+    if valid(p) and name(p):find("BP_Player", 1, true) and try(function() return helper:IsDeath(p) end) ~= true and os.clock() - lostFightAt > 3 then
+        lostFightAt = nil
+        reviveDue = { why = "after the lost boss fight", at = os.clock() }
+    end
+end
+-- Death notices (12-10, owner: "the distress signal isnt actually lost. the message is wrong because it assumes native behavior"): the
+-- game's multiplayer notices for a death describe the vanilla end of co-op; with coop_keep the player comes back, the session and its
+-- signal stay. CoopNative changes the notice the game asks for (UIHelper::MultiplayIconShow, its "notice:" lines); here the rules by
+-- the MultiplayTextTable keys' name indices (a hook on the Blueprint widget cannot work on this UE4SS build):
+--   0550 "{guestname} lost their strength... / A distress signal is being sent to other revenants." -> the game's own 0551
+--        "{guestname} lost their strength..."
+--   not shown (they say co-op ends; the death screen says the rest): 0510 / 0520 (our own death as host: "Your distress signal has
+--   been canceled / expired"), 0560 / 0570 / 0130 (our own death as guest: "Your time as a guest has come to an end"), 0530 / 0540 /
+--   0140 (the host's death on a guest: "{hostname} lost their strength... Your time as a guest has come to an end")
+DN_RULES = {
+    { "MultiplayText_0550", "MultiplayText_0551" },
+    { "MultiplayText_0510" }, { "MultiplayText_0520" },
+    { "MultiplayText_0560" }, { "MultiplayText_0570" }, { "MultiplayText_0130" },
+    { "MultiplayText_0530" }, { "MultiplayText_0540" }, { "MultiplayText_0140" },
+}
+dnSent, dnSentAt, dnLogged = false, -1000, false
+function dnNameIndex(n)
+    local ok, idx = pcall(function() return FName(n, 1):GetComparisonIndex() end)   -- 1 = FNAME_Add
+    if not (ok and type(idx) == "number" and idx > 0) then ok, idx = pcall(function() return FName(n):GetComparisonIndex() end) end
+    return ok and type(idx) == "number" and idx > 0 and idx or nil
+end
+function dnTick()
+    if os.clock() - dnSentAt < 120 then return end   -- again every 2 min (a CoopNative that started later gets them too)
+    dnSentAt = os.clock()
+    if iniHas("death_notice_fix=0") or not iniHas("coop_keep=1") then return end
+    local parts, desc = {}, {}
+    for _, r in ipairs(DN_RULES) do
+        local f = dnNameIndex(r[1])
+        local t = r[2] and dnNameIndex(r[2]) or 0
+        if f and t then
+            parts[#parts + 1] = f .. ":" .. t
+            desc[#desc + 1] = string.format("%s #%d %s", r[1]:sub(-4), f, r[2] and ("-> " .. r[2]:sub(-4) .. " #" .. t) or "not shown")
+        end
+    end
+    vmCmd("notekeys " .. table.concat(parts, " "))
+    if not dnLogged then dnLogged = true; log("death notice: " .. #parts .. " rule(s) to CoopNative: " .. table.concat(desc, ", ")) end
+end
 -- Spawn queue (12-10, first 3-player session: the boss revive spawned two dead guests in the same moment; the game's RequestPlayerSpawn
 -- starts one PlayerSpawner at a time (the game mode's slot +0x480) and dropped the second, so that guest had no character and the boss
 -- end waited for him: deadlock). Guest spawns by the host go through this queue: one at a time, at least 1.5 s apart; a spawn that gave
@@ -613,7 +837,8 @@ end
 psQueue, psAt = {}, -100
 function psSpawn(ctx, c, at, rot, a6, skip, why)
     for _, e in ipairs(psQueue) do if e.c == c then log("spawn queue: " .. why .. " for " .. name(c) .. " -> already queued"); return true end end
-    psQueue[#psQueue + 1] = { ctx = ctx, c = c, at = at, rot = rot, a6 = a6, skip = skip, why = why, tries = 0 }
+    psQueue[#psQueue + 1] = { ctx = ctx, c = c, at = at, rot = rot, a6 = a6, skip = skip, why = why, tries = 0,
+        queuedPawn = try(function() return c.Pawn:GetAddress() end) }
     pcall(psTick)
     return true
 end
@@ -639,6 +864,16 @@ function psTick()
     end
     if now - psAt < 1.5 then return end
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    if not e.sentAt then
+        -- another move gave him a living character while this one waited: nothing to do (no second spawn on top)
+        local q = try(function() return e.c.Pawn end)
+        local qa = valid(q) and try(function() return q:GetAddress() end) or nil
+        if qa and qa ~= e.queuedPawn and name(q):find("BP_Player", 1, true) and try(function() return helper:IsDeath(q) end) ~= true then
+            log("spawn queue: " .. e.why .. " for " .. name(e.c) .. " dropped (he has a new character already: " .. name(q) .. ")")
+            table.remove(psQueue, 1)
+            return
+        end
+    end
     local ctx = valid(e.ctx) and e.ctx or localPC()
     e.oldPawn = try(function() return e.c.Pawn:GetAddress() end)
     e.tries, e.sentAt, psAt = e.tries + 1, now, now
@@ -2990,7 +3225,12 @@ function restReloadTick()
                 end
             end
             local g = rrGuest
-            if guests == 0 then why = "alone (the game's own rest reset runs)"
+            -- (12-10, first 3-player session 00:55: every guest had died for good, so no guest character existed; the host's rest
+            -- after the lost boss fight was refused as "alone", but the session was still online, so the game's own reset did not run
+            -- either and the boss fight stayed on) guests connected without a character are nowhere: nothing of theirs to wait for
+            local ctlN = #voteGuests()
+            if guests == 0 and ctlN > 0 and g and ptAll("rr") and rrAllDone() then ok, why = true, ctlN .. " guest(s) without a character (all down for good), their game ready"
+            elseif guests == 0 then why = "alone (the game's own rest reset runs)"
             elseif far then why = "a guest is not near (" .. far .. ")"
             elseif not g or not ptAll("rr") then why = "no report from every guest's game yet"
             elseif not rrAllDone() then why = "a guest's game is still loading the enemies of the last reset (" .. rrWhoLoading() .. ")"
@@ -3638,6 +3878,7 @@ end
 -- event), so it stays gone in his world. A copy whose level item unloaded is destroyed. Copies are tracked by address and matched
 -- against a fresh object list each pass (never a kept object reference). Only after his world has settled; every 2 s; logged.
 ioAt, ioLines, ioLast, ioCopies, ioByKey = -1000, 0, nil, {}, {}
+ioWorld, ioNear, ioOwnerPawn = nil, {}, nil
 local function ioLog(s) if ioLines < 120 then ioLines = ioLines + 1; log("items (own save): " .. s) end end
 function itemOwnTick()
     if not iniHas("item_own=1") then return end
@@ -3648,6 +3889,18 @@ function itemOwnTick()
     local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end
     if not igGatedSeen then return end   -- no copies before the host's list of story-gated items
+    -- (12-10, first 3-player session) the guest's game moved from one session into another on the same map: its copies went with the old
+    -- world, the new world's level items had the same keys, and all 27 counted as "picked up by us" -> marked picked up in his save without
+    -- a pickup. A new world (game state) starts the bookkeeping from scratch.
+    local gsa = try(function() return gs:GetAddress() end)
+    if gsa ~= ioWorld then
+        if ioWorld and next(ioByKey) then ioLog("new world -> " .. (function() local n = 0; for _ in pairs(ioByKey) do n = n + 1 end; return n end)() .. " copy record(s) of the old one forgotten (none counts as picked up)") end
+        ioWorld, ioCopies, ioByKey, ioSeenAt, ioNear = gsa, {}, {}, {}, {}
+    end
+    local opc0 = localPC()
+    local me = valid(opc0) and try(function() return opc0.Pawn end) or nil
+    local ml = valid(me) and name(me):find("BP_Player_C", 1, true) and try(function() return me:K2_GetActorLocation() end) or nil
+    local mea = ml and try(function() return me:GetAddress() end) or nil
     local gps = StaticFindObject("/Script/Engine.Default__GameplayStatics")
     local level, objs = {}, {}
     for _, it in ipairs(FindAllOf("FieldTriggerItemBase") or {}) do
@@ -3660,6 +3913,23 @@ function itemOwnTick()
     local spawned, hiddenNow, picked, removed, freeN, pickedN, errs = 0, 0, 0, 0, 0, 0, nil
     local gatedN = 0
     local present = {}
+    -- a pickup takes one copy at a time, with our character at it: several copies gone in one pass, or one gone far from us, went with
+    -- their level (unload, reload, travel) and are made again, never marked as picked up
+    local goneN, notPick = 0, 0
+    for _, it in ipairs(level) do
+        local cad0 = ioByKey[mmKey(it)]
+        if cad0 and not objs[cad0] then goneN = goneN + 1 end
+    end
+    -- (12-10) a copy belongs to the character that was ours when it was made; after a respawn it goes to our new one
+    if mea and ioOwnerPawn ~= mea then
+        local n = 0
+        for cad in pairs(ioCopies) do
+            local c = objs[cad]
+            if c and pcall(function() c:SetOwner(me) end) then n = n + 1 end
+        end
+        if ioOwnerPawn and n > 0 then ioLog(n .. " own copy(ies) handed to our new character " .. name(me)) end
+        ioOwnerPawn = mea
+    end
     for _, it in ipairs(level) do
         local k = mmKey(it)
         present[k] = true
@@ -3677,10 +3947,16 @@ function itemOwnTick()
         end
         local cad = ioByKey[k]
         local copy = cad and objs[cad] or nil
+        local il = ml and try(function() return it:K2_GetActorLocation() end) or nil
+        local nearNow = il and ((il.X - ml.X) ^ 2 + (il.Y - ml.Y) ^ 2 + (il.Z - ml.Z) ^ 2) < 600 * 600 or false
+        local wasNear = ioNear[k] == true
+        ioNear[k] = nearNow
         if cad and not copy then
-            -- his copy is gone while the level item is still here: he picked it up
+            -- his copy is gone while the level item is still here: he picked it up (only one at a time, with us at it)
             ioCopies[cad], ioByKey[k] = nil, nil
-            if not isPicked then
+            if not isPicked and (goneN > 2 or not (nearNow or wasNear)) then
+                notPick = notPick + 1
+            elseif not isPicked then
                 pcall(function() hs:SetBooldata(fname, true, true) end)
                 pcall(function() it:HoldStateEvent_OnNotifySave() end)
                 isPicked = true
@@ -3732,8 +4008,10 @@ function itemOwnTick()
         end
     end
     local sum = string.format("%d level items: his save %d picked up, %d not; %d held back by the host's story", #level, pickedN, freeN, gatedN)
-    if spawned > 0 or picked > 0 or removed > 0 or hiddenNow > 0 or errs or sum ~= ioLast then
-        ioLog(sum .. string.format("; own copies: %d spawned, %d removed; level items hidden: %d", spawned, removed, hiddenNow) .. (errs and (" | ERROR " .. errs) or ""))
+    if spawned > 0 or picked > 0 or removed > 0 or hiddenNow > 0 or errs or notPick > 0 or sum ~= ioLast then
+        ioLog(sum .. string.format("; own copies: %d spawned, %d removed; level items hidden: %d", spawned, removed, hiddenNow)
+            .. (notPick > 0 and string.format("; %d copy(ies) gone without us at them (went with their level, not picked up) -> made again", notPick) or "")
+            .. (errs and (" | ERROR " .. errs) or ""))
     end
     ioLast = sum
 end
@@ -4982,6 +5260,7 @@ function myDeathTick()
         mdLast, mdAt = a, os.clock()
         vmCmd("mydeath")
         log("coop keep: our character died -> the game's death end of co-op is blocked for 60 s")
+        pcall(lostFightCheck, p, h)
     end
 end
 busyAt, busySent, waitShown = -1000, nil, nil
@@ -8149,7 +8428,9 @@ function guestRestoreTick()
             if bcBusy then e.bcSeen = true; e.bcEndAt = nil elseif e.bcSeen and not e.bcEndAt then e.bcEndAt = os.clock() end
             if e.bcEndAt and os.clock() - e.bcEndAt < 3 then bcBusy = true end
             e.bcWait = bcBusy   -- (11-28) the arrival gate does not wait for a move that waits for the blood code scene
-            if e.askedAt and ourOk and not bcBusy and (rep or os.clock() - e.askedAt > 20) and (not e.triedAt or os.clock() - e.triedAt > 5) then
+            -- (12-10, party) the game starts one spawn at a time: not while the spawn queue or another move is in its first 1.5 s
+            local slotFree = not (psQueue and psQueue[1]) and os.clock() - (psAt or -100) >= 1.5
+            if e.askedAt and ourOk and not bcBusy and slotFree and (rep or os.clock() - e.askedAt > 20) and (not e.triedAt or os.clock() - e.triedAt > 5) then
                 local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
                 -- (11-27 21:26) the game's target for our move, not our live place (the post-memory cutscene had us on its stage at
                 -- 0,0,40000 and he was put into the air there)
@@ -8163,6 +8444,7 @@ function guestRestoreTick()
                     local r = { Pitch = 0, Yaw = yaw, Roll = 0 }
                     local ok, er = pcall(function() helper:RequestPlayerSpawn(our, c, at, r, r, false, true) end)
                     e.tries, e.triedAt = (e.tries or 0) + 1, os.clock()
+                    psAt = os.clock()
                     log(string.format("guest restore: his move now (%s, try %d) -> RequestPlayerSpawn(%s) next to us without the appear effect -> %s",
                         rep and "his PC has loaded" or "no report within 20 s", e.tries, name(c), ok and "called" or ("ERROR " .. tostring(er):sub(1, 120))))
                 elseif (e.tries or 0) >= 3 and not e.gaveUp then
@@ -8355,6 +8637,10 @@ local function groupTeleport()
     pcall(soloTick)
     pcall(ptRosterTick)
     pcall(psTick)
+    pcall(lostFightTick)
+    pcall(dnTick)
+    if not coopLoading then pcall(buttonProbeTick) end
+    pcall(lookTick)
     pcall(pbTick)
     pcall(voteTick)
     pcall(droppedRpcTick)
@@ -14274,8 +14560,8 @@ local function probeCommands()
                     local yr = math.rad(yaw)
                     local at = { X = loc.X - math.sin(yr) * 120 * k, Y = loc.Y + math.cos(yr) * 120 * k, Z = loc.Z + 5 }
                     local r = { Pitch = 0, Yaw = yaw, Roll = 0 }
-                    local ok, e = pcall(function() helper:RequestPlayerSpawn(our, cb, at, r, r, false, true) end)
-                    log(string.format("bringspawn: %s -> %.0f %.0f %.0f %s", name(cb), at.X, at.Y, at.Z, ok and "called" or ("ERROR " .. tostring(e):sub(1, 100))))
+                    psSpawn(our, cb, at, r, false, true, "bringspawn")
+                    log(string.format("bringspawn: %s -> %.0f %.0f %.0f queued", name(cb), at.X, at.Y, at.Z))
                 end
             end
             if k == 0 then log("bringspawn: no guest") end
@@ -14619,6 +14905,7 @@ coopLoopGT(200, function()
         if not coopLoading then pcall(namesTick) end
         if not coopLoading then pcall(enemyStateTick) end
         if not coopLoading then pcall(difficultyTick) end
+        if rested then reviveDue = { why = "the host's rest", at = os.clock() } end
         local ok, e = pcall(groupRest, rested)
         if not ok and not groupRestErr then groupRestErr = true; log("group rest ERROR " .. tostring(e):sub(1, 160)) end
         local okc, ec = true, nil
