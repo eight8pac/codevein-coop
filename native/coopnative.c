@@ -6635,21 +6635,27 @@ static void detour_sortal(void *lv) {
     }
     g_orig_sortal(lv);
 }
-static int mz_host_char(uintptr_t o) {
+static int mz_host_char(uintptr_t o, void *wctx) {
     if (!ac_is_obj(o) || !readable(o + 0x118, 1) || !readable(o + 0x8F, 1)) return 0;
     char cn[64]; mz_name(*(uintptr_t *)(o + 0x10), cn, sizeof cn);
     if (strcmp(cn, "BP_Player_C") != 0) return 0;
     uint8_t role = *(uint8_t *)(o + 0x118), remote = *(uint8_t *)(o + 0x8F);
-    // (12-10, party framework) on a guest's PC the host's character and another guest's are both simulated proxies (role 1): once
-    // CoopProbe has told us which one is the host's (CharacterHelper:GetHostActor, "hostchar"), only that one counts
-    if (role == 1 && g_host_char) return o == g_host_char;
+    // (12-10, party framework) on a guest's PC the host's character and another guest's are both simulated proxies (role 1): only
+    // the host's counts. The game's own lookup at this very moment (CharacterHelper:GetHostActor through our guard, which answers
+    // "none" for a replaced character - memory starts re-create it), else CoopProbe's last report ("hostchar"), else any role 1
+    if (role == 1) {
+        uintptr_t h = wctx ? ((uintptr_t (*)(void *))ADDR_GET_HOST_ACTOR)(wctx) : 0;
+        if (h && ac_is_obj(h)) return o == h;
+        if (g_host_char && !actor_gone(g_host_char)) return o == g_host_char;
+        return 1;
+    }
     return role == 3 ? remote != 2 : role == 1;
 }
 static void mz_exec(void *ctx, void *stack, void *result) {
     uintptr_t st = (uintptr_t)stack, loc = 0, other = 0, node = 0;
     if (st && readable(st + 0x28, 8)) { loc = *(uintptr_t *)(st + 0x28); node = *(uintptr_t *)(st + 0x10); }
     if (loc && readable(loc + 8, 8)) other = *(uintptr_t *)(loc + 8);
-    int host = other ? mz_host_char(other) : 1;
+    int host = other ? mz_host_char(other, ctx) : 1;
     if (InterlockedIncrement(&g_mz_lines) <= 300) {
         char fn[160] = "?", on[96] = "?";
         if (ac_is_obj(node)) mz_name(node, fn, sizeof fn);
