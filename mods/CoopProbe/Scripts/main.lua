@@ -4024,15 +4024,21 @@ function rsReward(mem)
     for id = 0, 31 do
         local arr = try(function() return comp:GetAllRestorableBloodCodePieceInfoList(id) end)
         local cnt = 0
+        -- (12-10 10:55: ForEach found 0 - the list comes back as a Lua table here; 10:44 its entries did not match) both forms; each
+        -- entry logged with the kinds of its parts
+        local function each(fn)
+            if type(arr) == "table" then for _, e in ipairs(arr) do fn(e) end
+            elseif arr ~= nil then pcall(function() arr:ForEach(function(_, el) fn(el:get()) end) end) end
+        end
         if arr ~= nil then
-            pcall(function() arr:ForEach(function(_, el)
+            pcall(each, function(e)
                 cnt = cnt + 1; n = n + 1
                 if vest then return end
-                local e = el:get()
                 local info = try(function() return e.BloodCodePieceInfo end)
                 local v = info and try(function() return info.Vestige end)
-                local m = valid(v) and try(function() return comp:GetMemoryResidueName(v):ToString() end) or nil
-                if #seen < 8 then seen[#seen + 1] = string.format("%d:%s=%s", id, valid(v) and name(v) or tostring(v), tostring(m)) end
+                local vn = valid(v) and name(v) or nil
+                local m = vn and try(function() return comp:GetMemoryResidueName(v):ToString() end) or nil
+                if #seen < 8 then seen[#seen + 1] = string.format("%d:%s/%s/%s %s=%s", id, type(e), type(info), type(v), tostring(vn), tostring(m)) end
                 if m == mem then
                     -- the parts data is part of this temporary list: checked and used right here
                     vest = v
@@ -4045,7 +4051,7 @@ function rsReward(mem)
                     okg, rg = pcall(function() return comp:GainItem(v, 1) end)
                     outcome = "given"
                 end
-            end) end)
+            end)
         end
         if cnt > 0 then ids[#ids + 1] = id .. ":" .. cnt end
         if vest then break end
@@ -4057,14 +4063,13 @@ function rsReward(mem)
     local sym, nsym = {}, 0
     local asm = StaticFindObject("/Script/Extensions.Default__AppSaveManager")
     local syms = try(function() return comp:GetMemoryResidueAdditionSymbols(vest) end)
-    if syms ~= nil then
-        pcall(function() syms:ForEach(function(_, el)
-            local x = el:get()
-            nsym = nsym + 1
-            local oks = valid(asm) and pcall(function() asm:SetGameProgress(x, pc, true) end)
-            sym[#sym + 1] = tostring(try(function() return x:ToString() end) or x) .. (oks and "" or " (failed)")
-        end) end)
+    local function setSym(x)
+        nsym = nsym + 1
+        local oks = valid(asm) and pcall(function() asm:SetGameProgress(x, pc, true) end)
+        sym[#sym + 1] = tostring(try(function() return x:ToString() end) or x) .. (oks and "" or " (failed)")
     end
+    if type(syms) == "table" then for _, x in ipairs(syms) do setSym(x) end
+    elseif syms ~= nil then pcall(function() syms:ForEach(function(_, el) setSym(el:get()) end) end) end
     pcall(function() comp:UpdateAllBloodCodeStatus() end)
     log(string.format("rewards: %s -> we had the parts and watched: parts used %s, %s gained %s, %d memory symbol(s) set (%s)", mem,
         okc and tostring(rc) or ("ERROR " .. tostring(rc):sub(1, 60)), name(vest), okg and tostring(rg) or ("ERROR " .. tostring(rg):sub(1, 60)),

@@ -7458,6 +7458,12 @@ static DWORD WINAPI worker(LPVOID unused) {
     { char hini[8192]; if (read_small_file("CoopNative.ini", hini, sizeof hini) && strstr(hini, "restore_sync=1"))
         install("HostPlayingCheck", ADDR_HOST_PLAYING, "\xE9\xFB\xAF\x75\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC",
                 (void *)detour_hostplay, (void **)&g_orig_hostplay); }
+    // (12-10 10:53 round: installed with the 42 late hooks at the restoration gate, this one was in only 5 s later, after the guest's
+    // memory had already asked and started its intro -> his gate never reported ready) with arrival_sync=1 it goes in at start; it
+    // only passes the game's answer through while no gate holds it
+    { char pini[8192]; if (read_small_file("CoopNative.ini", pini, sizeof pini) && strstr(pini, "arrival_sync=1"))
+        install("MuseumUtilityActor:IsPlayerPlayable", ADDR_EXEC_PLAYER_PLAYABLE,
+                "\xE9\x1B\xA1\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_playable, (void **)&g_orig_playable); }
     install("AssertFatal", 0x1494F9D20ULL,
             "\x4C\x89\x4C\x24\x20\x53\x55\x56\x41\x56\xB8\x68\x29\x00\x00\xE8", (void *)detour_assert_fatal, (void **)&g_orig_assert_fatal);
     install("AppearFinish", 0x1405B07B0ULL,
@@ -7799,7 +7805,7 @@ static DWORD WINAPI worker(LPVOID unused) {
             logf_("late scenario trace: installing %d hooks (%s)", LATE_N, g_memgate_at ? "restoration memory gate" : g_bosskill_at ? "after the boss kill" : g_memory_at ? "memory start" :
                   (g_talk_answers > 0 && !g_vest_menu_at && !g_restore_seen_at) ? "a talk with an NPC" : "restoration chosen in a talk menu");
             for (int i = 0; i < LATE_N; i++) install(g_late_name[i], g_late_addr[i], g_late_expect[i], g_late_det[i], (void **)&g_late_orig[i]);
-            if (g_diag_hooks || g_arr_on) install("MuseumUtilityActor:IsPlayerPlayable", ADDR_EXEC_PLAYER_PLAYABLE,
+            if ((g_diag_hooks || g_arr_on) && !g_orig_playable) install("MuseumUtilityActor:IsPlayerPlayable", ADDR_EXEC_PLAYER_PLAYABLE,
                     "\xE9\x1B\xA1\xCF\x07\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_playable, (void **)&g_orig_playable);
         }
         // museum field dump every 3 s for 3 minutes after it began (raw reads on the worker)
