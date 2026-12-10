@@ -3607,14 +3607,14 @@ end
 -- the game's RestoreItem runs. Both screens stay until both PCs are READY and his move is done (arrGateTick: rsync), then both lift
 -- and the memory's intro starts on both PCs with the go.
 rsync = nil
-function rsyncHostStart(mem)
+function rsyncHostStart(mem, vestPath)
     local pc = localPC()
     local a = valid(pc) and try(function() return pc:GetAddress() end)
     if not a then log("restoration sync: no controller of ours -> not armed") return end
     rsync = { at = os.clock() }
     rsModeHost = { at = os.clock() }
-    rsHostMemName = mem
-    fsToGuests("CoopRestoreSync" .. (mem and (":" .. mem) or ""))
+    rsHostMemName = mem and (mem .. "|" .. (vestPath or "")) or nil
+    fsToGuests("CoopRestoreSync" .. (mem and (":" .. mem .. "|" .. (vestPath or "")) or ""))
     vmCmd(string.format("memgate %X 0", a))
     log("restoration sync: our gate armed, the guests are told to enter their loading screen -> the memory starts when both PCs are ready")
 end
@@ -3979,7 +3979,7 @@ function gmGuestRequest()
     if afterPath then afterPath = afterPath:match("^%S+%s+(.+)$") or afterPath end
     if not mem or mem == "" or mem == "None" then vmLog("guest memory: this vestige has no memory -> no request"); return end
     local okc, ec = pcall(function() w:StartClosing(false, false) end)
-    local n = fsStrSend(3, mem .. "|" .. (afterPath or ""))
+    local n = fsStrSend(3, mem .. "|" .. (afterPath or "") .. "|" .. (rsVestPath(vest) or ""))
     vmLog("guest memory: " .. mem .. " (scene after it " .. tostring(afterPath and afterPath:match("%.([^%.]+)$")) .. ") sent to the host (" .. tostring(n) ..
           " message(s)); our list closed (" .. (okc and "ok" or tostring(ec):sub(1, 60)) .. "); the host's game starts it as its own restoration, nothing restored here")
 end
@@ -3996,7 +3996,12 @@ function rsMemOfList(w)
     local info = piece and try(function() return piece.BloodCodePieceInfo end)
     local vest = info and try(function() return info.Vestige end)
     local comp = try(function() return w.CallerComponent end)
-    return (valid(comp) and vest) and try(function() return comp:GetMemoryResidueName(vest):ToString() end) or nil
+    local mem = (valid(comp) and vest) and try(function() return comp:GetMemoryResidueName(vest):ToString() end) or nil
+    return mem, rsVestPath(vest)
+end
+function rsVestPath(v)
+    local p = valid(v) and try(function() return v:GetFullName() end) or nil
+    return p and (p:match("^%S+%s+(.+)$") or p) or nil
 end
 function rsArr(a)
     local out = {}
@@ -4005,7 +4010,9 @@ function rsArr(a)
     pcall(function() a:ForEach(function(_, el) out[#out + 1] = el:get() end) end)
     return out
 end
-function rsReward(mem)
+function rsReward(memv)
+    local mem, vestPath = tostring(memv):match("^([^|]*)|?(.*)$")
+    mem = mem or memv
     local pc = localPC()
     local me = valid(pc) and try(function() return pc.Pawn end) or nil
     local cls = StaticFindObject(GM_COMP_CLASS)
@@ -4057,9 +4064,23 @@ function rsReward(mem)
         if vest then break end
     end
     log("rewards: " .. mem .. " -> restorable pieces seen: " .. table.concat(seen, ", "))
-    if not vest then log("rewards: " .. mem .. " -> no vestige with this memory among our " .. n .. " restorable piece(s) (lists " .. table.concat(ids, " ") .. ")") return end
+    -- (12-10 owner: "a small notice pops up on the top left when the guest or host finished watching a memory restoration they had no
+    -- parts for") not in our list: owned already (nothing to say) or no parts (the notice)
+    if not vest then
+        local vo = (vestPath and vestPath ~= "") and StaticFindObject(vestPath) or nil
+        local hlp0 = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+        local owned = valid(vo) and valid(hlp0) and (try(function() return hlp0:GetItemCount(me, vo) end) or 0) > 0
+        log("rewards: " .. mem .. " -> no vestige with this memory among our " .. n .. " restorable piece(s) (lists " .. table.concat(ids, " ") .. ")" ..
+            (owned and "; we already have it" or " -> no parts here"))
+        if not owned then pcall(hudNotice, "You had no parts for this vestige - the memory was not restored for you", 7) end
+        return
+    end
     if outcome == "owned" then log("rewards: " .. mem .. " -> we already have " .. name(vest) .. " (restored before) -> nothing") return end
-    if outcome == "noparts" then log("rewards: " .. mem .. " -> we do not have the parts for " .. name(vest) .. " -> nothing") return end
+    if outcome == "noparts" then
+        log("rewards: " .. mem .. " -> we do not have the parts for " .. name(vest) .. " -> nothing")
+        pcall(hudNotice, "You had no parts for this vestige - the memory was not restored for you", 7)
+        return
+    end
     local sym, nsym = {}, 0
     local asm = StaticFindObject("/Script/Extensions.Default__AppSaveManager")
     local syms = try(function() return comp:GetMemoryResidueAdditionSymbols(vest) end)
@@ -4093,7 +4114,7 @@ function rsRewardTick()
     pcall(rsReward, w.mem)
 end
 function gmHostTrip(str)
-    local mem, afterPath = str:match("^([^|]*)|?(.*)$")
+    local mem, afterPath, vestPath = str:match("^([^|]*)|?([^|]*)|?(.*)$")
     mem = mem or str
     if not iniHas("guest_memory=1") then log("guest memory: the guest restored a vestige with memory " .. mem .. ", guest_memory=1 is not set here -> no trip") return end
     local pc = localPC()
@@ -4115,7 +4136,7 @@ function gmHostTrip(str)
     if not ca then log("guest memory: " .. mem .. " -> the restoration component could not be made (" .. tostring(comp):sub(1, 120) .. "), no trip"); return end
     vmCmd(string.format("rootobj %X", ca))
     gmComp = { c = comp, a = ca, at = os.clock() }
-    if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncHostStart, mem) end
+    if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then pcall(rsyncHostStart, mem, vestPath ~= "" and vestPath or nil) end
     local okj, ej = pcall(function() comp:JumpToMemory(FName(mem, 1)) end)
     log(string.format("guest memory: the guest's memory %s -> our trip with the restoration screen's own JumpToMemory on %s: %s (the scene after it, %s: %s)",
         mem, name(comp), okj and "started" or ("ERROR " .. tostring(ej):sub(1, 120)), tostring(afterPath ~= "" and afterPath:match("%.([^%.]+)$") or "-"),
@@ -4141,7 +4162,9 @@ function rvDecide(addr, yes, why)
         if yes then
             if iniHas("restore_sync=1") and iniHas("arrival_sync=1") then
                 local lw = rvList()
-                pcall(rsyncHostStart, valid(lw) and rsMemOfList(lw) or nil)
+                local lm, lv = nil, nil
+                if valid(lw) then lm, lv = rsMemOfList(lw) end
+                pcall(rsyncHostStart, lm, lv)
             end
             -- the restoration list is still open with the chosen vestige: the game's own restoration runs now (parts, vestige, flags, memory)
             local w = rvList()

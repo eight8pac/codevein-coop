@@ -1,6 +1,6 @@
 # Code Vein seamless co-op (work in progress)
 
-**Current kit: v0.397** (2026-12-10). The version is 0.<number of kits so far>; it goes up by one with every new kit, and the first number is kept for releases.
+**Current kit: v0.398** (2026-12-10). The version is 0.<number of kits so far>; it goes up by one with every new kit, and the first number is kept for releases.
 
 Mods that turn Code Vein (2019) co-op into one continuous session. The guest stays with the host through the deaths and boss
 kills that end a vanilla session: a dead guest spectates and comes back at the host's rest, the group teleports together, both
