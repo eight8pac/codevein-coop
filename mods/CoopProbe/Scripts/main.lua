@@ -606,6 +606,45 @@ local function combatProbe()
     end
 end
 
+-- Spawn queue (12-10, first 3-player session: the boss revive spawned two dead guests in the same moment; the game's RequestPlayerSpawn
+-- starts one PlayerSpawner at a time (the game mode's slot +0x480) and dropped the second, so that guest had no character and the boss
+-- end waited for him: deadlock). Guest spawns by the host go through this queue: one at a time, at least 1.5 s apart; a spawn that gave
+-- the controller no new character within 3 s is sent again (3 tries).
+psQueue, psAt = {}, -100
+function psSpawn(ctx, c, at, rot, a6, skip, why)
+    for _, e in ipairs(psQueue) do if e.c == c then log("spawn queue: " .. why .. " for " .. name(c) .. " -> already queued"); return true end end
+    psQueue[#psQueue + 1] = { ctx = ctx, c = c, at = at, rot = rot, a6 = a6, skip = skip, why = why, tries = 0 }
+    pcall(psTick)
+    return true
+end
+function psTick()
+    local e = psQueue[1]
+    if not e then return end
+    local now = os.clock()
+    if not valid(e.c) then table.remove(psQueue, 1); return end
+    if e.sentAt then
+        local q = try(function() return e.c.Pawn end)
+        local qa = valid(q) and try(function() return q:GetAddress() end) or nil
+        if qa and qa ~= e.oldPawn and name(q):find("BP_Player", 1, true) then
+            log("spawn queue: " .. e.why .. " for " .. name(e.c) .. " done (" .. name(q) .. ")")
+            table.remove(psQueue, 1); psAt = now
+            return
+        end
+        if now - e.sentAt < 3 then return end
+        if e.tries >= 3 then
+            log("spawn queue: " .. e.why .. " for " .. name(e.c) .. " gave no new character after 3 tries -> given up")
+            table.remove(psQueue, 1)
+            return
+        end
+    end
+    if now - psAt < 1.5 then return end
+    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local ctx = valid(e.ctx) and e.ctx or localPC()
+    e.oldPawn = try(function() return e.c.Pawn:GetAddress() end)
+    e.tries, e.sentAt, psAt = e.tries + 1, now, now
+    local ok, er = pcall(function() helper:RequestPlayerSpawn(ctx, e.c, e.at, e.rot, e.rot, e.a6, e.skip) end)
+    log("spawn queue: " .. e.why .. " -> RequestPlayerSpawn(" .. name(e.c) .. ", try " .. e.tries .. ") " .. (ok and "called" or ("ERROR " .. tostring(er):sub(1, 120))))
+end
 -- Group respawn (R5 v1, host side, group_respawn=1). A guest who died for good is held by the veto (fieldWindow). Decided at the
 -- moment of death: in combat -> he spectates until the host rests at a Mistle; out of combat -> back after RESPAWN_DELAY s.
 -- He comes back through CharacterHelper:RequestPlayerSpawn for his PlayerController, next to the host, as a respawn.
@@ -641,8 +680,8 @@ function bossKillRevive()
             n = n + 1
             local at = { X = loc.X + right.X * 150 * n, Y = loc.Y + right.Y * 150 * n, Z = loc.Z + 5 }
             local r = { Pitch = 0, Yaw = rot.Yaw, Roll = 0 }
-            local ok, e = pcall(function() helper:RequestPlayerSpawn(alive, c, at, r, r, true, false) end)
-            log("boss revive: " .. name(c) .. " next to " .. name(alive) .. " -> " .. (ok and "called" or ("ERROR " .. tostring(e):sub(1, 120))))
+            local ok = psSpawn(alive, c, at, r, true, false, "boss revive")
+            log("boss revive: " .. name(c) .. " next to " .. name(alive) .. " -> queued " .. tostring(ok))
         end
     end
     log("boss revive: " .. n .. " player(s) brought back")
@@ -721,7 +760,7 @@ local function respawnGuest(helper, deadPawn, hostPawn, withAppear, atMistle)
     local r = { Pitch = 0, Yaw = rot.Yaw, Roll = 0 }
     if atMistle then at = { X = atMistle.X, Y = atMistle.Y, Z = atMistle.Z + 5 }; r.Yaw = atMistle.Yaw end
     -- InIsSkipAppear = true: without it the guest's controller first got a PlayerSpawner (appear sequence) and he could not move
-    local ok, e = pcall(function() helper:RequestPlayerSpawn(hostPawn, pc, at, r, r, true, not withAppear) end)
+    local ok, e = psSpawn(hostPawn, pc, at, r, true, not withAppear, "group respawn"), nil
     log("group respawn: RequestPlayerSpawn(" .. name(pc) .. ") " .. (atMistle and "at the last Mistle" or "next to the host") .. (withAppear and " with the appear effect" or "") ..
         " -> " .. (ok and "called" or ("ERROR " .. tostring(e):sub(1, 120))) .. (valid(deadPawn) and (", old character's health " ..
         tostring(try(function() return helper:GetHealth(deadPawn) end)) .. " of " .. tostring(try(function() return helper:GetMaxHealth(deadPawn) end))) or ""))
@@ -8315,6 +8354,7 @@ local function groupTeleport()
     pcall(itemCensusTick)
     pcall(soloTick)
     pcall(ptRosterTick)
+    pcall(psTick)
     pcall(pbTick)
     pcall(voteTick)
     pcall(droppedRpcTick)

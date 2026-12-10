@@ -3396,7 +3396,9 @@ static void run_command(char *buf) {
 }
 
 static void read_settings(void) {
-    char buf[4096];   // the ini outgrew 256 bytes on 2026-10-30 (and 2048 would be close for the prototype's one ini)
+    // (12-10, first test with a friend) the kit's ini has grown to ~5.3 KB with its notes: a 4 KB read missed every switch after
+    // byte 4095 (guest_save, crash_watch, save_identity_guard, net_rate_boost, unstuck_key ...). Read once at start: a static buffer.
+    static char buf[32768];
     int have_ini = read_small_file("CoopNative.ini", buf, sizeof buf);
     // Prototype (2026-11-25): ONE ini for both players. The host-only switches act only while we are not a guest in a session, the
     // guest-only ones only while we are (CoopNative.role, written by CoopProbe) - the same as the two tested inis.
@@ -4108,6 +4110,13 @@ static void pl_refresh(void) {
 static void lp_adjust(int i, unsigned long long *a, unsigned long long *b, unsigned long long *c) {
     pt_adjust(i, a, b, c);
     if (!g_private_lobby || !g_pl_numv) return;
+    // (12-10, the friend's log: his searches carried the group number, but the game never set a distance filter for them, so Steam used
+    // its default - the searcher's region - and a host on another continent stayed invisible) right before each search of ours,
+    // the worldwide distance filter is added (the group number keeps the results to our group)
+    if (i == 0 && g_lp_mm && g_lp_orig[4]) {
+        g_lp_orig[4](g_lp_mm, 3, 0, 0);
+        static volatile LONG n0; if (InterlockedIncrement(&n0) <= 5) logf_("private lobby: our search looks worldwide (filter added before the search)");
+    }
     char k[64];
     if (i == 8) {
         lp_key((const char *)(uintptr_t)*b, k, sizeof k);
@@ -6423,7 +6432,7 @@ static void cl_snapshot(void);
 // PC), copies the zip there. Nothing goes to the internet.
 static const char *g_exit_ps =
     "param([int]$GamePid, [string]$Plugins, [string]$Share)\n"
-    "Start-Transcript -Path (Join-Path (Join-Path $Plugins 'CoopLogs') 'collect.log') -Force | Out-Null\n"
+    "Start-Transcript -Path (Join-Path $env:TEMP 'codevein-coop-logs.log') -Force | Out-Null\n"
     "$start = Get-Date\n"
     "try { Wait-Process -Id $GamePid -ErrorAction Stop } catch {}\n"
     "Start-Sleep -Seconds 8\n"
@@ -6457,11 +6466,19 @@ static const char *g_exit_ps =
     "      Write-Output ('auto update: ' + $cur + ' -> ' + $latest)\n"
     "    } else { Write-Output ('auto update: up to date (' + $cur + ')') }\n"
     "  } catch { Write-Output ('auto update failed: ' + $_) }\n"
-    "}\n";
+    "}\n"
+    "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n";
 static void start_exit_package(void) {
-    char root[MAX_PATH], ps1[MAX_PATH], share[600] = "", ini[2048], sysdir[MAX_PATH] = "C:\\Windows\\System32", cmd[2048], plugins[MAX_PATH];
+    char root[MAX_PATH], ps1[MAX_PATH], share[600] = "", sysdir[MAX_PATH] = "C:\\Windows\\System32", cmd[2048], plugins[MAX_PATH];
+    static char ini[32768];
     snprintf(root, sizeof root, "%sCoopLogs", g_dir); CreateDirectoryA(root, NULL);
-    snprintf(ps1, sizeof ps1, "%s\\collect.ps1", root);
+    // (12-10, owner: "get rid of the collect script from the cooplogs folder. people will misunderstand") the script and its own log
+    // live in Windows' temp folder and the script deletes itself when done; CoopLogs holds only the log zips. Old copies are removed.
+    { char old[MAX_PATH + 32]; snprintf(old, sizeof old, "%s\\collect.ps1", root); DeleteFileA(old);
+      snprintf(old, sizeof old, "%s\\collect.log", root); DeleteFileA(old); }
+    { char tmpd[MAX_PATH] = ""; DWORD tl = GetTempPathA(sizeof tmpd, tmpd);
+      if (!tl || tl >= sizeof tmpd) snprintf(tmpd, sizeof tmpd, "%s\\", root);
+      snprintf(ps1, sizeof ps1, "%scodevein-coop-logs-%lu.ps1", tmpd, (unsigned long)GetCurrentProcessId()); }
     FILE *f = _fsopen(ps1, "w", _SH_DENYNO);
     if (!f) { logf_("log package: could not write collect.ps1"); return; }
     fputs(g_exit_ps, f); fclose(f);
@@ -7447,7 +7464,7 @@ static void live_copy(const char *local, const char *remote, long long *off, int
 }
 static DWORD WINAPI live_thread(LPVOID unused) {
     (void)unused;
-    static char ini[4096];
+    static char ini[32768];   // (12-10) the kit ini is larger than 4 KB
     char share[600], dir[700], a[MAX_PATH], b[800], c[MAX_PATH], d[800];
     long long o1 = 0, o2 = 0;
     int s1 = 0, s2 = 0, said = 0;
@@ -7544,7 +7561,7 @@ static DWORD WINAPI worker(LPVOID unused) {
     install("GetRescueSignalState", ADDR_EXEC_GET_RESCUE_SIGNAL_STATE,
             "\xE9\x1B\x56\xCB\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_get_state, (void **)&g_orig_get_state);
     {
-        char ini[4096];
+        static char ini[32768];   // (12-10) the kit's ini is larger than 4 KB
         if (read_small_file("CoopNative.ini", ini, sizeof ini) && strstr(ini, "guest_seats=1")) {
             g_seats_on = 1;
             install("SeatButtonBase", ADDR_BTN_BASE, "\xE9\xDB\xEA\x3E\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_btn_base, (void **)&g_orig_btn_base);
@@ -7574,7 +7591,7 @@ static DWORD WINAPI worker(LPVOID unused) {
         }
     }
     {
-        char lini[4096] = "";
+        static char lini[32768];
         if (read_small_file("CoopNative.ini", lini, sizeof lini) && strstr(lini, "live_logs=1")) CreateThread(NULL, 0, live_thread, NULL, 0, NULL);
         CreateThread(NULL, 0, uk_thread, NULL, 0, NULL);   // (12-01) the unstuck key; idle while unstuck_key is off
         g_lp_log_on = strstr(lini, "lobby_probe=1") != NULL;
@@ -7653,7 +7670,7 @@ static DWORD WINAPI worker(LPVOID unused) {
     install("EndCooperativeMode", ADDR_END_COOP_BODY,
             "\x40\x53\x48\x83\xEC\x20\x48\x89\xCB\xE8\x82\x03\x99\xF9\x48\x85", (void *)detour_end_coop, (void **)&g_orig_end_coop);
     {
-        char ini[4096];
+        static char ini[32768];   // (12-10) the kit's ini is larger than 4 KB
         if (read_small_file("CoopNative.ini", ini, sizeof ini) && strstr(ini, "trace_death=1"))
             for (int i = 0; i < TRACE_N; i++)
                 install(g_trace_name[i], g_trace_addr[i], g_trace_expect[i], g_trace_det[i], (void **)&g_trace_orig[i]);
@@ -7661,7 +7678,7 @@ static DWORD WINAPI worker(LPVOID unused) {
     {
         // Session 9: with these traced, entering a boss area hung both PCs in the intro (WaitForPreparePolyFinished); the cutscene
         // and deferred-teleport ones are installed only with scenario_trace=1 now
-        char ini[4096];
+        static char ini[32768];   // (12-10) the kit's ini is larger than 4 KB
         int scen = read_small_file("CoopNative.ini", ini, sizeof ini) && strstr(ini, "scenario_trace=1");
         for (int i = 0; i < GIFT_N; i++) {
             const char *n = g_gift_name[i];
@@ -7700,7 +7717,7 @@ static DWORD WINAPI worker(LPVOID unused) {
     // mirror that for the guest?") fade_trace=1: the fade trace alone (all five UIHelper fade functions with usage and caller), log only
     int fade_trace = 0;
     {
-        char ini[4096];
+        static char ini[32768];   // (12-10) the kit's ini is larger than 4 KB
         int have = read_small_file("CoopNative.ini", ini, sizeof ini);
         g_diag_hooks = have && strstr(ini, "diag_hooks=1");
         fade_trace = have && strstr(ini, "fade_trace=1") != NULL;
