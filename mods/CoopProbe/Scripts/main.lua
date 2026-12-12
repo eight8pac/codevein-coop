@@ -8400,7 +8400,14 @@ function guestRestoreTick()
                 goto grnext
             end
         end
-        if e.staged and not e.movedAt and pa == e.old then
+        -- (12-12, third 3-player session: one guest's held old character vanished while we loaded Home Base; his controller had no
+        -- character, this step never ran and he was never brought, floating with nothing to control) without a character his move
+        -- comes the same way: the game's move works from the controller alone
+        if e.staged and not e.movedAt and not valid(p) and e.old and not e.goneLogged then
+            e.goneLogged = true
+            log("guest restore: his old character is gone (his controller has none) -> his move still comes, from the controller alone")
+        end
+        if e.staged and not e.movedAt and (pa == e.old or not valid(p)) then
             -- staged (11-27): his old character waits where it is (held, visible); his move comes after ours
             if valid(gm) and try(function() return gm.MovementMode end) ~= 5 then
                 pcall(function() gm:StopMovementImmediately() end); pcall(function() gm:SetMovementMode(5, 0) end)

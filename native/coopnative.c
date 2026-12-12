@@ -2390,8 +2390,14 @@ static uint8_t detour_multiplay(void *ctx) {
                   (unsigned long long)*(uintptr_t *)ctx, readable((uintptr_t)ctx + 0xB9C, 4) ? *(int *)((uintptr_t)ctx + 0xB9C) : -1);
         return 0;
     }
+    // (12-12, third 3-player session: everyone on the loading screen after the memory skip) the window opens for 5 min whenever
+    // Home Base levels come, also at a guest's join; on the friend's PC the host's post-memory cutscene characters (copies, Role 1,
+    // this vtable) were set up inside it: they took the solo setup, a copy sends no report then, and the host's 11 characters waited
+    // for that report for good (reports 1 of 2; the other guest's PC, outside its window, did report). As for every other character
+    // above, on a guest's PC only characters that exist there alone (Role 3) take it; the host's own are unchanged.
     if (r && caller == 0x145DA0630ULL && ((g_hb_at && GetTickCount64() - g_hb_at < 300000) || (g_hb_npc_at && GetTickCount64() - g_hb_npc_at < 300000)) &&
-        ctx && readable((uintptr_t)ctx, 8) && *(uint64_t *)ctx == 0x142D8C268ULL) {
+        ctx && readable((uintptr_t)ctx, 0x120) && *(uint64_t *)ctx == 0x142D8C268ULL &&
+        (g_host_pc || *(uint8_t *)((uintptr_t)ctx + 0x118) == 3)) {
         static volatile LONG npc_solo;
         if (InterlockedIncrement(&npc_solo) <= 60)
             logf_("hb: NPC 0x%llX takes the solo setup (reports %d)", (unsigned long long)(uintptr_t)ctx, readable((uintptr_t)ctx + 0xB9C, 4) ? *(int *)((uintptr_t)ctx + 0xB9C) : -1);
