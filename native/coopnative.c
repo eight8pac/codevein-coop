@@ -2556,9 +2556,14 @@ static check_fn g_orig_multi_players, g_orig_prompt_block1;
 // player (party_guest_check=0 switches it off); the host (+0x1C1 set) is never changed. Values logged when they change.
 #define ADDR_GET_SESSION_MGR 0x140823720ULL
 static volatile LONG g_party_guest_check = 1;
-static uint8_t party_guest_cap(uint8_t r) {
-    if (!r || !g_party_guest_check) return r;
-    uintptr_t sm = ((uintptr_t (*)(void))ADDR_GET_SESSION_MGR)();
+// (12-12 04:28 crash, v0.414/0.415: the owner's copy as host crashed the moment the guest instance got in, AV in the getter
+// 0x146E73760 reading -1) the getter takes the world-context object the check itself was called with (rcx, passed on untouched by
+// the check's body) - called without it, it read a random register. Now with the check's own argument, and only on a guest's PC.
+static int ac_is_obj(uintptr_t p);
+static uint8_t party_guest_cap(uint8_t r, void *wctx) {
+    if (!r || !g_party_guest_check || !wctx || g_host_pc) return r;
+    if (!ac_is_obj((uintptr_t)wctx)) return r;
+    uintptr_t sm = ((uintptr_t (*)(void *))ADDR_GET_SESSION_MGR)(wctx);
     if (!sm || !readable(sm + 0x100, 0xC8)) return r;
     int a = *(int *)(sm + 0x100), b = *(int *)(sm + 0x12C), c = *(int *)(sm + 0x1B8);
     uint8_t host = *(uint8_t *)(sm + 0x1C1);
@@ -2574,7 +2579,7 @@ static uint8_t party_guest_cap(uint8_t r) {
     return out;
 }
 static uint8_t detour_multi_players(void *a) {
-    uint8_t r = party_guest_cap(g_orig_multi_players(a));
+    uint8_t r = party_guest_cap(g_orig_multi_players(a), a);
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     note_rest_caller(1, caller, r);
     if (r && from_warp(caller)) return 0;
