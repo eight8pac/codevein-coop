@@ -12666,6 +12666,34 @@ end
 -- logged once per session on both PCs; net_rate_boost=1: the host raises both caps to 100000 and the guest asks for 100000 (the game's
 -- own console command, which the host clamps to its cap)
 netRateSession, netRateAt = false, -1000
+-- (12-12, second 3-player session: both guests "Connection TIMED OUT ... Elapsed: 5.01 ... Threshold: 5.00" at the memory end, the
+-- host's game thread busy for 7.4 s loading the field back (CoopProbe silent 11:08:30.3 - 37.7 host time), and both were sent home;
+-- the 04:01:47 drop in the same session was one too) the game's connections give up after 5 s without a packet, so any long load on one
+-- PC (the host's field after a memory, a slow disk) ends the session for the others. In a session every net driver here waits 30 s
+-- (the engine's ConnectionTimeout; a real disconnect is noticed later, the rejoin then works as before). net_timeout=0 switches it off.
+NET_TIMEOUT = 30
+ntSet = {}
+function netTimeoutTick()
+    if iniHas("net_timeout=0") then return end
+    local seen, all = {}, {}
+    for _, cls in ipairs({ "SteamNetDriver", "IpNetDriver", "NetDriver" }) do
+        for _, d in ipairs(FindAllOf(cls) or {}) do
+            local a = valid(d) and try(function() return d:GetAddress() end)
+            if a and not seen[a] then seen[a] = true; all[#all + 1] = d end
+        end
+    end
+    for _, d in ipairs(all) do
+        local a = try(function() return d:GetAddress() end)
+        local t = a and try(function() return d.ConnectionTimeout end)
+        if type(t) == "number" and t > 0 and t < NET_TIMEOUT then
+            local ok = pcall(function() d.ConnectionTimeout = NET_TIMEOUT end)
+            if ntSet[a] ~= true then
+                ntSet[a] = true
+                log(string.format("net timeout: %s gave up after %.0f s without a packet -> %d s (%s)", name(d), t, NET_TIMEOUT, tostring(ok)))
+            end
+        end
+    end
+end
 function netRateTick()
     if os.clock() - netRateAt < 3 then return end
     netRateAt = os.clock()
@@ -12673,6 +12701,7 @@ function netRateTick()
     local sm = FindFirstOf("AppSessionManager")
     local multi = valid(sm) and valid(gs) and try(function() return sm:IsOnlineMultiplay(gs) end)
     if not multi then netRateSession, netRateAgainAt = false, nil; return end
+    pcall(netTimeoutTick)
     if netRateAgainAt and os.clock() >= netRateAgainAt and iniHas("net_rate_boost=1") and grRoleNow() ~= 3 then
         -- the host raises its caps at its own session start; asked again 10 s later in case ours came first
         netRateAgainAt = nil
