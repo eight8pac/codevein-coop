@@ -281,6 +281,7 @@ local function fieldWindow(gs, helper)
     return (deadMine and aliveOther) or (hostKeep and deadOther and aliveMine)
 end
 postBossUntil = -1000   -- set when the host's memory starts/ends (scene relay); no spectate window until then
+memStartRelayAt = nil   -- (12-12) when the host's memory start relay came (guest; unlockInput keeps the screen for the memory gate)
 swDeadWorld = nil   -- (12-10) the world our character died for good in (spectateWindow)
 local function spectateWindow()
     if os.clock() - rewardsAt < 60 then hostFieldDead = false; return false end
@@ -459,7 +460,11 @@ local function unlockInput()
         -- (11-29 09:18) not during a memory start (our memory gate, kind 2, or our intro): this unfade also took down the memory's
         -- loading screen on the guest 1 s before the host's lifted, and he saw the world being built
         local ast, akind = arrRead()
-        local memHeld = giIntro ~= nil or (ast ~= 0 and akind == 2)
+        -- (12-12, third 3-player session: the friend "didnt see the flash of light and was floating in emptiness for a few seconds at the
+        -- start") the host's memory start came, our input unlock lifted the screen 0.3 s before our own memory gate had started; his memory
+        -- intro level came 3 s later, so he saw the empty memory space and his intro began 3 s in (the flash missed). The first 15 s after
+        -- the host's memory start the memory gate decides when the screen lifts.
+        local memHeld = giIntro ~= nil or (ast ~= 0 and akind == 2) or (memStartRelayAt ~= nil and os.clock() - memStartRelayAt < 15)
         if memHeld then e = "memory start: no unfade" end
         if addr and not iniHas("keep_dying=1") and not memHeld then   -- with keep_dying no death fade ever starts: nothing to end
             local c = io.open(WIN64 .. "\\plugins\\CoopNative.cmd", "a")
@@ -9848,7 +9853,7 @@ local function sceneRelay()
     for _, text in ipairs(relayIn) do
         if text == "CoopMemoryStart" or text == "CoopMemoryEnd" then
             postBossUntil = os.clock() + 300
-            if text == "CoopMemoryStart" then memBaseLogUntil = os.clock() + 60 end
+            if text == "CoopMemoryStart" then memBaseLogUntil = os.clock() + 60; memStartRelayAt = os.clock() end
             -- 2026-10-31: his own memory never started (his game was still in its outro when the host's memory pulled him in), so
             -- the memory window comes from the host now: guestMemoryControl unlocks his input on every new character
             local mf = io.open(WIN64 .. "\\plugins\\CoopNative.guestmem", "w")
@@ -13028,8 +13033,11 @@ function chestSyncGuest()
 end
 -- Cutscene sync trace (2026-11-05, log only): CoopNative samples the scenario manager's ready flags, it only needs the address.
 sceneMgrAt, sceneMgrSent = -1000, nil
+-- (12-12, third 3-player session: every cutscene start held the host 15 s, "PLAY after 15.0 s held (15 s without a go)") the arrival
+-- gate's "ready apart from the host's start" on a guest's PC reads the manager's ready flags through this address, which was sent
+-- only with the trace switch on: the test copies had it, a kit guest never reported READY for a cutscene. Sent with the gate too.
 function sceneMgrSend()
-    if not iniHas("scene_trace=1") or os.clock() - sceneMgrAt < 5 then return end
+    if not (iniHas("scene_trace=1") or iniHas("arrival_sync=1")) or os.clock() - sceneMgrAt < 5 then return end
     sceneMgrAt = os.clock()
     local m = FindFirstOf("ScenarioManager")
     local ad = valid(m) and try(function() return m:GetAddress() end)
