@@ -2238,7 +2238,8 @@ function ptRosterTick(force)
             local h = ptMulti() and hostCharacter() or nil
             local ha = valid(h) and try(function() return h:GetAddress() end) or nil
             local hs = ha and string.format("%X", ha) or "0"
-            if hs ~= ptHostSent then ptHostSent = hs; vmCmd("hostchar " .. hs) end
+            -- (12-12) its own command: "hostchar" (below, the scene wait's) was taken by CoopNative's older handler of that name
+            if hs ~= ptHostSent then ptHostSent = hs; vmCmd("partyhost " .. hs) end
         end
         return
     end
@@ -8134,10 +8135,17 @@ function guestRestoreTick()
             local me0 = try(function() return localPC().Pawn end)
             local ma0 = valid(me0) and try(function() return me0:GetAddress() end) or nil
             local hc = 0
-            for _, x in ipairs(FindAllOf("BP_Player_C") or {}) do
-                if valid(x) and not name(x):find("Default__", 1, true) then
-                    local xa = try(function() return x:GetAddress() end)
-                    if xa and xa ~= ma0 then hc = xa end
+            if ptMulti() then
+                -- (12-12, second 3-player session: "the other character" was any other player, so the value flipped between the host's and
+                -- the other guest's character every few seconds) with two or more guests: the game's own host character
+                local h = hostCharacter()
+                hc = valid(h) and try(function() return h:GetAddress() end) or 0
+            else
+                for _, x in ipairs(FindAllOf("BP_Player_C") or {}) do
+                    if valid(x) and not name(x):find("Default__", 1, true) then
+                        local xa = try(function() return x:GetAddress() end)
+                        if xa and xa ~= ma0 then hc = xa end
+                    end
                 end
             end
             if hc ~= ghLast then ghLast = hc; vmCmd(string.format("hostchar %X", hc)) end

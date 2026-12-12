@@ -2548,8 +2548,33 @@ static uint8_t detour_multiplay(void *ctx) {
 typedef uint8_t (*check_fn)(void *a);
 static check_fn g_orig_multi_players, g_orig_prompt_block1;
 
+// (12-12, second 3-player session: guests still could not pick up items; the button probe: our own item copy, visible and active,
+// answered IsActionButtonActive false) the field triggers' button checks (base 0x146AD6150, items 0x146AD6990) refuse while
+// "more than one player" (this function) && !host (session +0x1C1). Its first test is session +0x100 - +0x12C > 1, which a guest's
+// PC meets only with two or more other players; with one (every two-player round) it falls to +0x1B8 > 0 and answers no, and the
+// guest uses items, ladders and the rest. On a guest's PC with more players the answer is the one the same PC gives with one other
+// player (party_guest_check=0 switches it off); the host (+0x1C1 set) is never changed. Values logged when they change.
+#define ADDR_GET_SESSION_MGR 0x140823720ULL
+static volatile LONG g_party_guest_check = 1;
+static uint8_t party_guest_cap(uint8_t r) {
+    if (!r || !g_party_guest_check) return r;
+    uintptr_t sm = ((uintptr_t (*)(void))ADDR_GET_SESSION_MGR)();
+    if (!sm || !readable(sm + 0x100, 0xC8)) return r;
+    int a = *(int *)(sm + 0x100), b = *(int *)(sm + 0x12C), c = *(int *)(sm + 0x1B8);
+    uint8_t host = *(uint8_t *)(sm + 0x1C1);
+    if (host) return r;
+    uint8_t out = a - b < 2 ? r : (uint8_t)(c > 0);
+    static int la = -99, lb = -99, lc = -99;
+    static volatile LONG n;
+    if ((a != la || b != lb || c != lc) && InterlockedIncrement(&n) <= 30) {
+        la = a; lb = b; lc = c;
+        logf_("party: \"more than one player?\" on a guest's PC: session counts %d - %d, other %d -> the game says yes, %s", a, b, c,
+              a - b < 2 ? "left as it is (not the count of players)" : out ? "kept (as with one other player)" : "no (as with one other player)");
+    }
+    return out;
+}
 static uint8_t detour_multi_players(void *a) {
-    uint8_t r = g_orig_multi_players(a);
+    uint8_t r = party_guest_cap(g_orig_multi_players(a));
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     note_rest_caller(1, caller, r);
     if (r && from_warp(caller)) return 0;
@@ -3363,8 +3388,11 @@ static void run_command(char *buf) {
         g_game_open_at = GetTickCount64();
         if (InterlockedExchange(&g_game_open, v) != v && g_max_players > 2)
             logf_("party: the game %s the session (CoopSeamless)", v ? "wants to keep open" : "closes");
-    } else if (strncmp(buf, "hostchar ", 9) == 0) {
-        uintptr_t h = (uintptr_t)strtoull(buf + 9, NULL, 16);
+    } else if (strncmp(buf, "partyhost ", 10) == 0) {
+        // (12-12, second 3-player session) was "hostchar", which the older handler of the same name above took first: g_host_char
+        // stayed 0, so on a guest's PC every other player's character counted as the host's (memory zones: the other guest reached
+        // the memory's end zone first and ended the memory on this PC 6 s before the host)
+        uintptr_t h = (uintptr_t)strtoull(buf + 10, NULL, 16);
         if (h != g_host_char) { g_host_char = h; logf_("party: the host's character on our PC is 0x%llX", (unsigned long long)h); }
     } else if (strncmp(buf, "otherbusy ", 10) == 0) {
         int b = atoi(buf + 10);
@@ -3601,6 +3629,8 @@ static void read_settings(void) {
     if (InterlockedExchange(&g_rsync_on, rsy) != rsy) logf_("setting restore_sync = %ld", rsy);
     LONG vvc = have_ini && strstr(buf, "vestige_vote_confirm=1") != NULL;
     if (InterlockedExchange(&g_vest_vote_confirm, vvc) != vvc) logf_("setting vestige_vote_confirm = %ld", vvc);
+    LONG pgc = !(have_ini && strstr(buf, "party_guest_check=0") != NULL);
+    if (InterlockedExchange(&g_party_guest_check, pgc) != pgc) logf_("setting party_guest_check = %ld", pgc);
     LONG gtalk = have_ini && as_guest && strstr(buf, "guest_talk_prompt=1") != NULL;
     if (InterlockedExchange(&g_guest_talk_prompt, gtalk) != gtalk) logf_("setting guest_talk_prompt = %ld", gtalk);
     LONG rest = have_ini && strstr(buf, "rest_in_coop=1") != NULL;
