@@ -235,6 +235,15 @@ local function fieldWindow(gs, helper)
     -- 2026-11-06 (owner: host death must not end the session; outside a boss fight he just respawns as usual): the same veto for a
     -- dead host, on both PCs (each ends co-op on its own side). hostFieldDead keeps the host's camera out of spectating.
     local hostKeep = not iniHas("host_death_keep=0")
+    -- (12-13 one-guest audit) on a guest's PC with two or more guests "another player dead" was taken for "the host dead": the
+    -- other guest's death opened our window as if the host had died. There the host's own character decides.
+    if not isHost and ptMulti() then
+        local h = hostCharacter()
+        if valid(h) then
+            local hd = isTrueDead(helper, h)
+            deadOther, aliveOther = hd == true, hd ~= true
+        end
+    end
     if isHost then
         local was = hostFieldDead
         hostFieldDead = hostKeep and deadMine and aliveOther
@@ -715,6 +724,59 @@ function buttonProbeTick()
         end
     end
     for ad in pairs(bpLast) do if not seen[ad] then bpLast[ad] = nil end end
+end
+-- Join check, the stranger lock-out's second lock (12-13; owner 12-09: strangers joined despite the password; first lock = the
+-- private lobby, found only by a search with the password's number). join_check=1 (off by default: it sends players away, untested):
+-- every guest's game sends a short number made from its cooperative_password every 10 s (kind 50); the host compares it with its own.
+-- A guest whose number is wrong, or who sent none within 60 s of joining (a player without the mod), is sent back to his title screen
+-- with the engine's own ClientReturnToMainMenu. Without a password on the host nothing is checked. Logged either way.
+jcSentAt, jcDone, jcLogged = -100, {}, {}
+function jcPassword()
+    local f = io.open(WIN64 .. "\\seamless_coop_settings.ini", "r")
+    if not f then return nil end
+    local pw
+    for line in f:lines() do
+        local v = line:match("^%s*cooperative_password%s*=%s*(.-)%s*$")
+        if v and v ~= "" then pw = v end
+    end
+    f:close()
+    return pw
+end
+function jcHash(pw)
+    local h = 2166136261
+    for i = 1, #pw do h = ((h ~ pw:byte(i)) * 16777619) % 4294967296 end
+    return h % 16777216
+end
+function joinCheckTick()
+    if not iniHas("join_check=1") then return end
+    local gs = appGS()
+    if not valid(gs) then return end
+    local now = os.clock()
+    if try(function() return gs.Role end) ~= 3 then
+        if now - jcSentAt < 10 then return end
+        jcSentAt = now
+        local pw = jcPassword()
+        if pw then pcall(fsToHost, 50, jcHash(pw)) end
+        return
+    end
+    local pw = jcPassword()
+    if not pw then return end
+    local want = jcHash(pw)
+    for key, e in pairs(ptRoster) do
+        if not jcDone[key] then
+            local r = ptGet("join", key)
+            local c = ptCtl(key)
+            local why
+            if r and r.v ~= want then why = "his password is not ours"
+            elseif not r and e.since and now - e.since > 60 then why = "no answer from the mod within 60 s (a player without it)" end
+            if r and r.v == want and not jcLogged[key] then jcLogged[key] = true; log("join check: " .. ptWho(key) .. " knows our password") end
+            if why and valid(c) then
+                jcDone[key] = true
+                local ok = pcall(function() c:ClientReturnToMainMenu("This session is private.") end)
+                log("join check: " .. ptWho(key) .. " sent away (" .. why .. ") -> " .. tostring(ok))
+            end
+        end
+    end
 end
 -- Revive every guest without a living character (12-10, first 3-player session: dead guests came back neither at the host's rests nor
 -- after the lost boss fight - the rest revive looked for their dead bodies, which the true death removes since November). At the host's
@@ -6344,6 +6406,28 @@ function trigGuestTick()
                     if #missing > 0 then left = "locked (we lack " .. table.concat(missing, ", ") .. ")" end
                 end
                 if left and not tgLeft[n] then tgLeft[n] = true; say("door: " .. n .. " is " .. left .. " -> its prompt stays the game's own for us") end
+                -- (12-13, owner's note from the third 3-player session: the friend opened a door "that was locked" from his side) a door
+                -- opens only from where the game lets a player bind to it, its BindingArea (one-way shortcut doors have it on one side):
+                -- the guest's prompt comes only while his character is inside it, as the host's does. guest_door_side=0 switches it off.
+                if (st == 0 or st == 4) and not left and not iniHas("guest_door_side=0") then
+                    -- the box itself (centre, yaw, scaled extent, 0.5 m slack), not an overlap: a copy's area may not report overlaps here
+                    local ba = try(function() return d.BindingArea end)
+                    local c = valid(ba) and try(function() return ba:K2_GetComponentLocation() end)
+                    local r = valid(ba) and try(function() return ba:K2_GetComponentRotation() end)
+                    local e = valid(ba) and try(function() return ba:GetScaledBoxExtent() end)
+                    local inside = nil
+                    if c and r and e and pl then
+                        local yr = math.rad(-(r.Yaw or 0))
+                        local dx, dy = pl.X - c.X, pl.Y - c.Y
+                        local lx, ly = dx * math.cos(yr) - dy * math.sin(yr), dx * math.sin(yr) + dy * math.cos(yr)
+                        inside = math.abs(lx) <= e.X + 50 and math.abs(ly) <= e.Y + 50 and math.abs(pl.Z - c.Z) <= e.Z + 150
+                    end
+                    if inside == false then
+                        left = "not reachable from where we stand (outside its binding area)"
+                        tgSideNote = tgSideNote or {}
+                        if not tgSideNote[n] then tgSideNote[n] = true; say("door: " .. n .. " can only be opened from inside its binding area -> no prompt for us here") end
+                    end
+                end
                 if (st == 0 or st == 4) and not left then consider(d, true) end
             end
         end
@@ -8182,8 +8266,11 @@ function guestRestoreTick()
             local ml = valid(me) and name(me):find("BP_Player_C", 1, true) and try(function() return me:K2_GetActorLocation() end) or nil
             local ma = valid(me) and try(function() return me:GetAddress() end)
             local best
+            -- (12-13 one-guest audit) "with the host" meant "near any other player": beside the other guest counted as beside the host
+            local hostOnly = ptMulti() and hostCharacter() or nil
             for _, x in ipairs(FindAllOf("BP_Player_C") or {}) do
-                if valid(x) and not name(x):find("Default__", 1, true) and try(function() return x:GetAddress() end) ~= ma then
+                if valid(x) and not name(x):find("Default__", 1, true) and try(function() return x:GetAddress() end) ~= ma
+                    and (not valid(hostOnly) or try(function() return x:GetAddress() end) == try(function() return hostOnly:GetAddress() end)) then
                     local xl = try(function() return x:K2_GetActorLocation() end)
                     if ml and xl then
                         local dd = math.sqrt((ml.X - xl.X) ^ 2 + (ml.Y - xl.Y) ^ 2 + (ml.Z - xl.Z) ^ 2) / 100
@@ -8214,6 +8301,8 @@ function guestRestoreTick()
             for _, x in ipairs(FindAllOf("BP_Player_C") or {}) do
                 if valid(x) and not name(x):find("Default__", 1, true) and try(function() return x:GetAddress() end) ~= ma then other = true end
             end
+            -- (12-13 one-guest audit) with two or more guests the other guest's character is no sign that the host's is here
+            if other and ptMulti() then other = valid(hostCharacter()) end
             -- (11-28 21:58) while our memory start is held (arrival gate) the host's character may not show on our side before the
             -- memory sequence starts, and the host's go for it now waits for this move: the memory level loaded is enough then
             if not other then
@@ -8661,6 +8750,7 @@ local function groupTeleport()
     pcall(dnTick)
     if not coopLoading then pcall(buttonProbeTick) end
     pcall(lookTick)
+    pcall(joinCheckTick)
     pcall(pbTick)
     pcall(voteTick)
     pcall(droppedRpcTick)
@@ -11053,6 +11143,8 @@ function fsHostIn()
                 else pcall(rvStart, nil, true, data == 2) end
             elseif kind == 21 or kind == 22 then
                 pcall(vestigeRelayHostIn, kind, data)
+            elseif kind == 50 then
+                ptPut("join", { v = data, at = os.clock() })   -- join check (join_check=1): his password's number
             elseif kind == 28 then
                 local pty, pstory = data % 256, data >= 256
                 if not iniHas("partner_vote=1") then

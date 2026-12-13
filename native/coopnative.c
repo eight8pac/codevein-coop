@@ -559,7 +559,7 @@ static void detour_lock_release(void *obj) {
 // stayed until he left. While the loading check stays busy, the guest's objects from tpinfo are checked and released this way.
 typedef void (*lockrel2_fn)(void *obj, char also_b85);
 static void release_guest_appear_locks(void) {
-    char buf[600];
+    char buf[4096];   // (12-13) tpinfo grows with every guest
     if (!read_small_file("CoopNative.tpinfo", buf, sizeof buf)) return;
     for (char *p = strtok(buf, "\r\n"); p; p = strtok(NULL, "\r\n")) {
         // only characters have these fields: "gpawn" = the guest's pawn, "hpawn" = the host's (CoopProbe)
@@ -661,7 +661,7 @@ static int clear_holder_flags(void) {
 }
 // only character addresses: "hpawn"/"gpawn" lines of tpinfo (it also lists controllers and drivers) and CoopNative.pawns
 static void clear_player_lock_flags(void) {
-    char buf[600];
+    char buf[4096];   // (12-13) tpinfo grows with every guest
     if (read_small_file("CoopNative.tpinfo", buf, sizeof buf)) {
         for (char *line = strtok(buf, "\r\n"); line; line = strtok(NULL, "\r\n")) {
             unsigned long long a;
@@ -2231,10 +2231,34 @@ static void detour_npc_start(void *self) {
 typedef struct { uintptr_t *data; int num; int max; } rec_ptrs;
 typedef void (*rec_unique_fn)(void *self, rec_ptrs *a);
 static rec_unique_fn g_orig_unique;
+// (12-13, the friend's vanished character, third 3-player session) the game's DoUniqueCharacters (0x14090C6A0) gets every character of
+// one personage and keeps one at random, Destroy on the others. At the Home Base load (04:44:23 host time) it got the two guests' held
+// old characters (both player characters) and destroyed the friend's: his controller had no character, he was never brought. With one
+// guest there is never a second player character. Player characters are left out of that list (unique_keep_players=0 turns it off).
+static volatile LONG g_unique_keep_players = 1;
+static int ac_is_obj(uintptr_t p);
+static int is_player_char(uintptr_t o) {
+    if (!o || !ac_is_obj(o) || !readable(o + 0x10, 8)) return 0;
+    char cn[64]; mz_name(*(uintptr_t *)(o + 0x10), cn, sizeof cn);
+    return strcmp(cn, "BP_Player_C") == 0;
+}
 static void detour_unique(void *self, rec_ptrs *a) {
     uintptr_t c[6]; int n = a && a->data ? a->num : 0;
     if (n > 6) n = 6;
     for (int i = 0; i < n; i++) c[i] = a->data[i];
+    if (g_unique_keep_players && a && a->data && a->num > 1 && a->num < 4096) {
+        int w = 0, np = 0;
+        for (int i = 0; i < a->num; i++) {
+            uintptr_t o = a->data[i];
+            if (is_player_char(o)) np++; else a->data[w++] = o;
+        }
+        if (np) {
+            a->num = w;
+            static volatile LONG ul;
+            if (InterlockedIncrement(&ul) <= 30)
+                logf_("unique characters: %d player character(s) left out of the game's duplicate pass (it keeps one and destroys the rest), %d other(s) go on", np, w);
+        }
+    }
     g_orig_unique(self, a);
     if (!g_rec) return;
     char line[260]; size_t at = 0; line[0] = 0;
@@ -3104,7 +3128,7 @@ static void log_code_at(const char *what, uintptr_t fn) {
 #define TP_MAX 8
 static int g_host_idx[TP_MAX], g_nhost;
 static int tp_read_info(uintptr_t *drivers, int *nd, int *guest_idx, int *ng) {
-    char buf[600];
+    char buf[4096];   // (12-13) tpinfo grows with every guest
     *nd = *ng = 0; g_nhost = 0;
     // 2026-10-31: before joining, the guest hosts his own world and his CoopProbe writes a tpinfo; it is deleted after the join,
     // but g_host_pc stayed set, so his CoopNative kept acting as host (no guest v5). No (fresh) tpinfo = not the host now.
@@ -7721,13 +7745,15 @@ static DWORD WINAPI worker(LPVOID unused) {
             InitializeCriticalSection(&g_pn_cs); InterlockedExchange(&g_pn_cs_ok, 1);
             CreateThread(NULL, 0, pn_thread, NULL, 0, NULL);
         }
+        // (12-13) the duplicate pass hook is always on (player characters are never "duplicates"); its "rec unique" line only with rec=1
+        if (read_small_file("CoopNative.ini", ini, sizeof ini) && strstr(ini, "unique_keep_players=0")) g_unique_keep_players = 0;
+        install("UniqueCharacters", 0x14090C6A0ULL, "\xE9\x4B\x9B\x76\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_unique, (void **)&g_orig_unique);
         if (read_small_file("CoopNative.ini", ini, sizeof ini) && strstr(ini, "rec=1")) {
             g_rec = 1;
             install("RecSetVis", 0x140913E80ULL, "\xE9\x4B\x34\x77\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_setvis, (void **)&g_orig_setvis);
             install("RecHide", 0x140913E90ULL, "\xE9\xFB\x36\x77\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_hide, (void **)&g_orig_hide);
             install("RecOnRep", 0x140B4AE00ULL, "\xE9\x4B\xE5\x28\x08\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_onrep, (void **)&g_orig_onrep);
             install("RecNpcStart", 0x1408E54F0ULL, "\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x48\x8B\xD9\xE8\xBE\xDD", (void *)detour_npc_start, (void **)&g_orig_npc_start);
-            install("RecUnique", 0x14090C6A0ULL, "\xE9\x4B\x9B\x76\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_unique, (void **)&g_orig_unique);
             install("RecExclude", 0x1408F2DA0ULL, "\xE9\x3B\x20\x74\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_exclude, (void **)&g_orig_exclude);
             install("RecRelC", 0x140448000ULL, "\xE9\xBB\xB5\x93\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_relc, (void **)&g_orig_relc);
             install("RecRelB", 0x140447ED0ULL, "\xE9\x0B\xB3\x93\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_relb, (void **)&g_orig_relb);
@@ -8151,7 +8177,7 @@ static DWORD WINAPI worker(LPVOID unused) {
             ULONGLONG nowg = GetTickCount64();
             if (g5_mem != g_memory_at) { g5_mem = g_memory_at; g5_count = 0; g5_pawn = 0; }
             if (g_keep_outro && g_memory_at && nowg - g_memory_at < 900000) {
-                char tb[600]; uintptr_t gp = 0;
+                char tb[4096]; uintptr_t gp = 0;
                 if (read_small_file("CoopNative.tpinfo", tb, sizeof tb)) {
                     char *q = strstr(tb, "gpawn ");
                     if (q) gp = (uintptr_t)strtoull(q + 6, NULL, 16);
