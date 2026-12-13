@@ -12098,6 +12098,7 @@ end
 -- (CoopNative) and a message asks to restart the game, which loads the character from the save on disk. Removed when they match again.
 os.remove(WIN64 .. "\\plugins\\CoopNative.saveblock")
 idRec, idSession, idBlocked, idAt, idMsgAt = nil, false, false, -1000, -1000
+idInBlock = false   -- (12-13) saves held during a session while our identity is not ours
 function idRead(me)
     local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     if not valid(h) then return nil end
@@ -12842,7 +12843,29 @@ function idGuardTick()
     local gs = appGS()
     local sm = FindFirstOf("AppSessionManager")
     local multi = valid(sm) and valid(gs) and try(function() return sm:IsOnlineMultiplay(gs) end)
-    if multi then idSession = true; return end
+    if multi then
+        idSession = true
+        -- (12-13, save compare of the 12-10 3-player session: the owner's guest save had the friend's code name, name, voice, mask and
+        -- look) the guest's game also saves during the session (guest_save); a save made while our character carries someone else's
+        -- identity (a character the host made for us after a respawn) would write it. During the session too: saves wait while the
+        -- identity is not the one we had alone, and go on as soon as it is again.
+        if idRec and try(function() return gs.Role end) ~= 3 and not coopLoading and streamSettled(os.clock()) then
+            local me0 = try(function() return localPC().Pawn end)
+            local id0 = valid(me0) and name(me0):find("BP_Player_C", 1, true) and idRead(me0) or nil
+            if id0 and id0 ~= idRec and not idInBlock then
+                idInBlock = true
+                local f = io.open(WIN64 .. "\\plugins\\CoopNative.saveblock", "w")
+                if f then f:write(idRec .. "\n" .. id0 .. "\n"); f:close() end
+                log("save guard: in the session our character is " .. id0 .. ", not ours (" .. idRec .. ") -> our saves wait until it is ours again")
+            elseif id0 and id0 == idRec and idInBlock then
+                idInBlock = false
+                if not idBlocked then os.remove(WIN64 .. "\\plugins\\CoopNative.saveblock") end
+                log("save guard: in the session our character is ours again -> saves go on")
+            end
+        end
+        return
+    end
+    if idInBlock then idInBlock = false; if not idBlocked then os.remove(WIN64 .. "\\plugins\\CoopNative.saveblock") end end
     if coopLoading or not streamSettled(os.clock()) then return end
     local me = try(function() return localPC().Pawn end)
     if not (valid(me) and name(me):find("BP_Player_C", 1, true)) then return end
