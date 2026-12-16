@@ -9,7 +9,7 @@
 -- Both copy every .sav in the game's Saved\SaveGames folder to backups\<time>\ before their first write of a
 -- game run, and write nothing if that copy fails. solo_as_guest=1 runs the guest side in solo play, for tests only.
 -- Output: the UE4SS log, plus one line per event in journal.txt next to config.txt.
--- config.txt (read at load): enabled=1 journal=1 guest_rewards=0 guest_progress=0 host_publish=0 solo_as_guest=0
+-- config.txt (read at load): enabled=1 journal=1 guest_rewards=0 guest_progress=0 host_publish=0 solo_as_guest=0 guest_save=1 progress_save=1
 -- Status 2026-10-28: all of it tested in solo play only (steps 2 and 3 and the position channel with solo_as_guest=1,
 -- the channel as a loopback on one PC). Nothing has run in a two-player session yet.
 local TAG = "[CoopProgress] "
@@ -95,7 +95,7 @@ local function valid(o) return o ~= nil and try(function() return o:IsValid() en
 -- cannot catch. name() checks the object first.
 local function name(o) if not valid(o) then return "?" end return try(function() return o:GetFName():ToString() end) or "?" end
 
-local cfg = {enabled = "1", journal = "1", guest_rewards = "0", guest_progress = "0", host_publish = "0", solo_as_guest = "0"}
+local cfg = {enabled = "1", journal = "1", guest_rewards = "0", guest_progress = "0", host_publish = "0", solo_as_guest = "0", guest_save = "1", progress_save = "1"}
 local f = io.open(MOD_DIR .. "\\config.txt", "r")
 if f then
     for line in f:lines() do
@@ -269,6 +269,33 @@ local function isGuestSide()
     return r == "guest" or (r == "solo" and cfg.solo_as_guest == "1")
 end
 
+-- Guest save (2026-11-28 two-PC session): the guest closed his game 7 min after getting the boss weapon and his story
+-- position, before the game had saved, and both were gone at his next start while ledger.txt still said "given". Every write
+-- below now asks for the game's own save a few seconds later (AppSaveManager:SaveASync on the slot GetContinueSlotIndex
+-- returns, the loaded one; solo test 11-29: the slot file was rewritten in 0.3 s with the changed flag). guest_save=0 switches it off.
+-- Own progress (2026-11-29 session): the guest played 10 min alone in Home Base (position 23 -> 27, talks with Louis and the
+-- companions), the game wrote nothing in that time, and his game crashed while joining the host: all of it was lost. Any story
+-- flag the game itself changes, in any role, now asks for the same save SAVE_DELAY_OWN seconds after the last change, so the
+-- save is on disk before a join or a crash. progress_save=0 switches it off.
+local SAVE_DELAY, SAVE_DELAY_OWN = 3, 10
+local saveAt, saveWhy = nil, {}
+local function requestSave(why, delay, key)
+    if cfg[key or "guest_save"] == "0" then return end
+    saveAt = os.time() + (delay or SAVE_DELAY)
+    saveWhy[#saveWhy + 1] = why
+end
+local function saveIfAsked()
+    if not saveAt or os.time() < saveAt then return end
+    local p, sm = localPawn(), saveManager()
+    if not (p and valid(sm)) then return end   -- loading or no character yet: try again on the next pass
+    local slot = try(function() return sm:GetContinueSlotIndex(p) end)
+    local ok, err = false, "no slot"
+    if slot then ok, err = pcall(function() sm:SaveASync(p, slot) end) end
+    journal("SAVE", string.format("after %s: slot %s %s", table.concat(saveWhy, ", "), tostring(slot),
+        ok and "started" or ("FAILED " .. tostring(err):sub(1, 100))))
+    saveAt, saveWhy = nil, {}
+end
+
 -- Step 2: the host's boss items for the guest. Weapons go through UpdateWeaponInventoryInfo, items through GainItem
 -- (each tested on its own from a test-only helper on 2026-10-28).
 local function giveRewards(area, defeat)
@@ -299,7 +326,7 @@ local function giveRewards(area, defeat)
                     ok, err = pcall(function() return h:GainItem(p, e.article, e.count) end)
                 end
                 journal("GUEST", "give " .. art .. " x" .. e.count .. " (" .. cls .. ") " .. (ok and "ok" or ("FAILED " .. tostring(err):sub(1, 100))))
-                if ok then remember(key) end
+                if ok then remember(key); requestSave("reward " .. art) end
             end
         end
     end
@@ -317,6 +344,7 @@ local function moveProgress(symbol)
     local ctx = localPawn() or FindFirstOf("BP_AppGameState_C")
     local ok, err = pcall(function() saveManager():SetGameProgress(symbol, ctx, true) end)
     journal("GUEST", string.format("progress %d -> %s (%d) %s", pos, symbol, target, ok and "ok" or ("FAILED " .. tostring(err):sub(1, 100))))
+    if ok then requestSave("progress " .. symbol) end
 end
 
 -- Story flags outside the main line (2026-11-03, two-PC test): after the host's boss kill and final cutscene, flags such as
@@ -334,7 +362,7 @@ local function setFlag(flag)
     local ctx = localPawn() or FindFirstOf("BP_AppGameState_C")
     local ok, err = pcall(function() saveManager():SetGameProgress(flag, ctx, true) end)
     journal("GUEST", "flag " .. flag .. " -> true " .. (ok and "ok" or ("FAILED " .. tostring(err):sub(1, 100))))
-    if ok then reloadAt = os.time() + 3 end
+    if ok then reloadAt = os.time() + 3; requestSave("flag " .. flag) end
 end
 
 -- Full flag sync (2026-11-03, two-PC test: the flips during the session arrived, but older differences between the two saves
@@ -366,6 +394,7 @@ local function applyFull(entries)
     if n > 0 then
         journal("GUEST", "full sync batch: " .. n .. " of " .. #entries .. " entries applied (" .. fullApplied .. " so far)")
         reloadAt = os.time() + 3   -- after the last batch: reload the story-dependent world once
+        requestSave("full sync")
     end
 end
 -- recording round (11-06): progress_reload=0 keeps this reload out of the picture; flag dumps on request from CoopProbe, for comparing the two PCs
@@ -743,6 +772,7 @@ local function diffFlags()
             journal("LOAD", #changes .. " flag changes at once: new baseline")
         else
             for _, c in ipairs(changes) do journal("FLAG", c) end
+            if #changes > 0 then requestSave(#changes .. " flag change(s)", SAVE_DELAY_OWN, "progress_save") end
             if hostPublishes() then
                 for k, v in pairs(now) do
                     local fl = k:match("^BoolMap:(.+)$")
@@ -823,6 +853,8 @@ coopLoopGT(DIFF_S * 1000, function()
         if not ok then log("position error: " .. tostring(err):sub(1, 120)) end
         ok, err = pcall(reloadWorldProgress)
         if not ok then log("reload error: " .. tostring(err):sub(1, 120)) end
+        ok, err = pcall(saveIfAsked)
+        if not ok then log("save error: " .. tostring(err):sub(1, 120)) end
         ok, err = pcall(flagDump)
         if not ok then log("flag dump error: " .. tostring(err):sub(1, 120)) end
         -- while full-sync batches or flags are queued, publish every DIFF_S instead of every PUBLISH_S
