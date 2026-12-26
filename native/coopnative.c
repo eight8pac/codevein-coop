@@ -2626,9 +2626,34 @@ static uint8_t detour_multi_players(void *a) {
 // conversations he may have is the story gate's job, so with guest_talk_prompt=1 his NPC prompts get "no" here, as his Mistle does.
 #define TALK_PROMPT_BEGIN 0x14705BF60ULL
 #define TALK_PROMPT_END   0x14705BF92ULL
+// (12-26, Levarh's report eight8pac/codevein-coop#6 on v0.405, two PCs: the guest's item orbs - his own copies and enemy drops - and the
+// host's kicked-down sliding ladder had greyed prompts; his CoopNative logged this check returning yes from 0x146AD615E, 0x146AD66F5)
+// the field triggers' own button checks begin with "a guest of a multiplayer session?" (this function: MultiPlayersCheck && !host)
+// and refuse when it says yes; with one guest it says no most of the time (our earlier rounds), not always. For the item checks
+// (FieldTriggerItemBase 0x146AD6990, the drop-aware one 0x146AD66E0) and the sliding ladder's (0x146B55E70), and the base check
+// for ladders, a guest's PC gets "no": items and drops on his PC are his game's own (authority there), and the ladder is climbed by
+// the game's own path. guest_buttons=0 switches it off.
+static volatile LONG g_guest_buttons = 1;
+static void ac_name(uintptr_t p, char *out, size_t n);
+static int btn_check_caller(uintptr_t caller, void *a) {
+    if (caller == 0x146AD69A5ULL || caller == 0x146AD69B1ULL || caller == 0x146AD66F5ULL || caller == 0x146AD6716ULL || caller == 0x146B55E85ULL) return 1;
+    if (caller == 0x146AD615EULL && a && ac_is_obj((uintptr_t)a) && readable((uintptr_t)a + 0x10, 8)) {
+        char cn[64]; mz_name(*(uintptr_t *)((uintptr_t)a + 0x10), cn, sizeof cn);
+        return strstr(cn, "Ladder") != NULL;
+    }
+    return 0;
+}
 static uint8_t detour_prompt_block1(void *a) {
     uint8_t r = g_orig_prompt_block1(a);
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    if (r && g_guest_buttons && btn_check_caller(caller, a)) {
+        static volatile LONG bn;
+        if (InterlockedIncrement(&bn) <= 20) {
+            char nm[96] = "?"; if (a && ac_is_obj((uintptr_t)a)) ac_name((uintptr_t)a, nm, sizeof nm);
+            logf_("guest buttons: %s's button check (0x%llX) asked \"a guest in multiplayer?\" -> \"no\" for us (items, drops, ladders)", nm, (unsigned long long)caller);
+        }
+        return 0;
+    }
     if (r && from_warp(caller)) return 0;
     if (r && g_guest_talk_prompt && caller >= TALK_PROMPT_BEGIN && caller < TALK_PROMPT_END) {
         static volatile LONG tn;
@@ -3664,6 +3689,8 @@ static void read_settings(void) {
     if (InterlockedExchange(&g_rsync_on, rsy) != rsy) logf_("setting restore_sync = %ld", rsy);
     LONG vvc = have_ini && strstr(buf, "vestige_vote_confirm=1") != NULL;
     if (InterlockedExchange(&g_vest_vote_confirm, vvc) != vvc) logf_("setting vestige_vote_confirm = %ld", vvc);
+    LONG gbt = !(have_ini && strstr(buf, "guest_buttons=0") != NULL);
+    if (InterlockedExchange(&g_guest_buttons, gbt) != gbt) logf_("setting guest_buttons = %ld", gbt);
     LONG pgc = !(have_ini && strstr(buf, "party_guest_check=0") != NULL);
     if (InterlockedExchange(&g_party_guest_check, pgc) != pgc) logf_("setting party_guest_check = %ld", pgc);
     LONG gtalk = have_ini && as_guest && strstr(buf, "guest_talk_prompt=1") != NULL;
@@ -4277,6 +4304,7 @@ static void pl_refresh(void) {
         logf_("private lobby: group number derived from cooperative_password (%u characters); lobbies and searches use it", (unsigned)pl);
     }
 }
+static volatile unsigned long long g_pl_stamped;   // (12-26) the last lobby that got our group number
 static void lp_adjust(int i, unsigned long long *a, unsigned long long *b, unsigned long long *c) {
     pt_adjust(i, a, b, c);
     if (!g_private_lobby || !g_pl_numv) return;
@@ -4291,10 +4319,27 @@ static void lp_adjust(int i, unsigned long long *a, unsigned long long *b, unsig
     if (i == 8) {
         lp_key((const char *)(uintptr_t)*b, k, sizeof k);
         const char *val = (const char *)(uintptr_t)*c;
-        if (strcmp(k, "CUSTOMSEARCHINT3_i") == 0 && val && readable((uintptr_t)val, 1) && val[0]) {
+        // (12-26, Levarh's report eight8pac/codevein-coop#6 point 4: with auto_host = always the guest's search never found the host's
+        // lobby until the host sent its distress signal again by hand) the group number went in only where the game itself set its
+        // password key with a value; a lobby the game makes before its password is set (the automatic signal at the world load) never
+        // got one, and a search that asks for the group number cannot see it. Now: the key with an empty value gets the number too, and a
+        // lobby of ours whose data the game sets without that key gets it added once.
+        volatile unsigned long long *stamped_p = &g_pl_stamped;
+        #define stamped (*stamped_p)
+        if (strcmp(k, "CUSTOMSEARCHINT3_i") == 0) {
             *c = (unsigned long long)(uintptr_t)g_pl_num;
-            static volatile LONG n1; if (InterlockedIncrement(&n1) <= 10) logf_("private lobby: our lobby advertises the group number instead of the game's password value");
+            stamped = *a;
+            static volatile LONG n1;
+            if (InterlockedIncrement(&n1) <= 10)
+                logf_("private lobby: our lobby advertises the group number instead of the game's password value%s",
+                      (val && readable((uintptr_t)val, 1) && val[0]) ? "" : " (the game's value was empty)");
+        } else if (*a && *a != stamped && g_lp_orig[8] && g_lp_mm) {
+            stamped = *a;
+            g_lp_orig[8](g_lp_mm, *a, (unsigned long long)(uintptr_t)"CUSTOMSEARCHINT3_i", (unsigned long long)(uintptr_t)g_pl_num);
+            static volatile LONG n4;
+            if (InterlockedIncrement(&n4) <= 10) logf_("private lobby: the game set our lobby's data without its password key -> the group number added (lobby %llu)", *a);
         }
+        #undef stamped
     } else if (i == 2) {
         lp_key((const char *)(uintptr_t)*a, k, sizeof k);
         if (strcmp(k, "CUSTOMSEARCHINT3_i") == 0) {
@@ -4400,6 +4445,14 @@ static DWORD WINAPI lp_thread(LPVOID unused) {
     for (;;) {
         Sleep(5000);
         if (g_private_lobby) pl_refresh();
+        // (12-26) a lobby the game made before these hooks were in place never had its data set through them: every 5 s the current
+        // lobby gets the group number once (Steam refuses it quietly where we are not the owner)
+        if (g_private_lobby && g_pl_numv && g_lp_lobby && g_lp_lobby != g_pl_stamped && g_lp_orig[8]) {
+            unsigned long long lb = g_lp_lobby;
+            unsigned long long okd = g_lp_orig[8](g_lp_mm, lb, (unsigned long long)(uintptr_t)"CUSTOMSEARCHINT3_i", (unsigned long long)(uintptr_t)g_pl_num);
+            g_pl_stamped = lb;
+            if (okd & 0xFF) logf_("private lobby: lobby %llu checked: the group number set (it was missing or kept)", lb);
+        }
         if (!g_lp_log_on) continue;
         unsigned long long lob = g_lp_lobby;
         if (!lob || s_num < 0 || s_lim < 0) continue;
