@@ -3821,17 +3821,22 @@ function testCommand(c)
         local tag, cls, mx = c:match("^t_snap%s+([%w_%-]+)%s+([%w_,]+)%s*(%d*)")
         if not tag then log("test: snap: FAIL usage t_snap <tag> <Class[,Class...]> [max objects]"); return end
         log(tcSnap(tag, cls, tonumber(mx) or 60))
-    elseif c == "t_walkin" then
-        -- our own character walks into the boss arena through the game's own movement (APawn AddMovementInput toward the arena actor,
-        -- every 50 ms on the game thread, tcWalkTick: the movement component climbs steps and replicates like a walk; no key or mouse
-        -- input of any kind). The game counts a player as entered only when he walks through the wall (EBossAreaState All = 2 needs
-        -- everyone; a teleport past it does not count). Each PC walks its own character; until 4 m from the arena actor, at most 30 s
+    elseif c:find("^t_walkin") then
+        -- t_walkin [seconds, 30]: our own character walks into the boss arena through the game's own movement (APawn AddMovementInput
+        -- toward the arena actor, every 50 ms on the game thread, tcWalkTick: the movement component climbs steps and replicates like a
+        -- walk; no key or mouse input of any kind, and no forcing past a move block the game sets). The game counts a player as entered
+        -- only when he walks through the wall (EBossAreaState All = 2 needs everyone; a teleport past it does not count). Each PC walks
+        -- its own character. A guest's own wall blocks him until the host's character is inside the arena (12-26: profile
+        -- GEZ_BossWallAfter on the guest's game while the host's is open; BossWallBase:OnActorHit lets him through after that, 12-09
+        -- study), so a blocked walk keeps walking into it until the time is up, as a player following the host would. Done once our
+        -- character has been inside the arena's AreaActivate volume for 1.5 s, or within 4 m of the arena actor
         if not loc then log("test: walkin: no character"); return end
+        local secs = tonumber(c:match("^t_walkin%s+(%d+)")) or 30
         local area = tcNearest("BossAreaBase", loc, function(x) return not name(x):find("Default__", 1, true) end)
         local al = valid(area) and try(function() return area:K2_GetActorLocation() end)
         if not al then log("test: walkin: FAIL no arena here"); return end
-        tcWalk = { p = me, al = al, t0 = os.clock(), chk = os.clock(), last = loc, stuck = 0, area = name(area) }
-        log(string.format("test: walkin: %s walks into %s (%.0f m)", name(me), name(area), tcDist(loc, al) / 100))
+        tcWalk = { pn = name(me), area = area, al = al, t0 = os.clock(), secs = secs, chk = os.clock(), last = loc, stuck = 0, an = name(area) }
+        log(string.format("test: walkin: %s walks into %s (%.0f m, at most %d s)", name(me), name(area), tcDist(loc, al) / 100, secs))
     elseif c:find("^t_putguest") then
         -- host: the other players' characters onto a spot (the host's game decides where characters stand: a guest's own teleport is
         -- taken back), each 0.5 m apart, 0.6 m above it
@@ -15367,28 +15372,75 @@ function coopLoopGT(ms, body)
     end)
     return false
 end
+-- (12-26) the boss wall nearest to l (its block profile) and who is inside the arena's AreaActivate volume, for t_walkin's log
+function tcWallInfo(l, act)
+    local best, bd
+    for _, w in ipairs(FindAllOf("BossWallBase") or {}) do
+        local wl = valid(w) and try(function() return w:K2_GetActorLocation() end)
+        if wl then local d = tcDist(l, wl); if not bd or d < bd then best, bd = w, d end end
+    end
+    local s = "no boss wall within 15 m"
+    if best and bd < 1500 then
+        local block = try(function() return best.BlockWall end)
+        local bc = valid(block) and try(function() return block.BrushComponent end) or nil
+        s = string.format("%.0f m from %s (block profile %s)", bd / 100, name(best),
+            tostring(valid(bc) and try(function() return bc:GetCollisionProfileName():ToString() end) or "?"))
+    end
+    local ins = {}
+    for _, o in ipairs(FindAllOf("BP_Player_C") or {}) do
+        if valid(o) and valid(act) and try(function() return act:IsOverlappingActor(o) end) then ins[#ins + 1] = name(o) end
+    end
+    return s .. ", inside the arena: " .. (#ins > 0 and table.concat(ins, " ") or "nobody")
+end
 function tcWalkTick()
     local w = tcWalk
-    local l = valid(w.p) and try(function() return w.p:K2_GetActorLocation() end)
     local now = os.clock()
-    local done = not l
-    if l then
+    -- our character now: a story scene can swap it (the host's at the first-area arena: e01700 parks the old one at the world origin
+    -- and gives him a new one), so it is read every tick
+    local pc = localPC()
+    local p = valid(pc) and try(function() return pc.Pawn end) or nil
+    local l = valid(p) and try(function() return p:K2_GetActorLocation() end) or nil
+    if l and math.abs(l.X) + math.abs(l.Y) < 100 then l = nil end
+    local act = valid(w.area) and try(function() return w.area.AreaActivate end) or nil
+    local why
+    if l and name(p) ~= w.pn then
+        if w.inAt then why = "inside the arena, then a story scene took over"
+        else log(string.format("test: walkin: our character is now %s (was %s), walking on", name(p), w.pn)); w.pn, w.last, w.stuck = name(p), l, 0 end
+    end
+    if not l then
+        if w.inAt then why = "inside the arena, then a story scene took over" end
+        w.chk = now
+    elseif not why then
         local dx, dy = w.al.X - l.X, w.al.Y - l.Y
         local d = math.sqrt(dx * dx + dy * dy)
-        if d < 400 then done = true
-        else pcall(function() w.p:AddMovementInput({ X = dx / d, Y = dy / d, Z = 0 }, 1.0, false) end) end
+        local inside = valid(act) and try(function() return act:IsOverlappingActor(p) end) or false
+        if inside then w.inAt = w.inAt or now else w.inAt = nil end
+        if d < 400 then why = "at the arena"
+        elseif w.inAt and now - w.inAt >= 1.5 then why = "inside the arena"
+        else pcall(function() p:AddMovementInput({ X = dx / d, Y = dy / d, Z = 0 }, 1.0, false) end) end
         if now - w.chk >= 1 then
-            if tcDist(l, w.last) < 30 then w.stuck = w.stuck + 1 else w.stuck = 0 end
+            local moved = tcDist(l, w.last)
+            if moved < 30 then w.stuck = w.stuck + 1
+            else
+                if w.blockedAt then
+                    log(string.format("test: walkin: moving again after %.1f s blocked (%.1f m in the last second), %s", now - w.blockedAt, moved / 100, tcWallInfo(l, act)))
+                    w.blockedAt = nil
+                end
+                w.stuck = 0
+            end
             w.chk, w.last = now, l
-            if w.stuck >= 3 then done = true end
+            if w.stuck == 3 and not w.blockedAt then
+                w.blockedAt = now - 3
+                log(string.format("test: walkin: blocked at %.0f,%.0f,%.0f, %s -> walking on", l.X, l.Y, l.Z, tcWallInfo(l, act)))
+            end
         end
     end
-    if done or now - w.t0 > 30 then
+    if why or now - w.t0 > w.secs then
         tcWalk = nil
         local gs = appGS()
-        log(string.format("test: walkin: done after %.1f s%s, %s, %.0f m from %s, boss area state %s", now - w.t0, w.stuck >= 3 and " (blocked)" or "",
-            l and string.format("at %.0f,%.0f,%.0f", l.X, l.Y, l.Z) or "gone", l and tcDist(l, w.al) / 100 or -1, w.area,
-            tostring(valid(gs) and try(function() return gs.BossAreaState end))))
+        log(string.format("test: walkin: done after %.1f s (%s), %s, %.0f m from %s, %s, boss area state %s", now - w.t0,
+            why or (w.blockedAt and "time up, blocked" or "time up"), l and string.format("at %.0f,%.0f,%.0f", l.X, l.Y, l.Z) or "no character",
+            l and tcDist(l, w.al) / 100 or -1, w.an, l and tcWallInfo(l, act) or "-", tostring(valid(gs) and try(function() return gs.BossAreaState end))))
     end
 end
 coopLoopGT(50, function() if tcWalk then tcWalkTick() end end)

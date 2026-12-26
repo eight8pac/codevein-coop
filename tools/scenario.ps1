@@ -51,6 +51,21 @@ function Step($who, [string]$cmd, [string]$expect, [int]$timeout = 20, [string]$
     Say "[$who]   (nothing matching '$expect' within $timeout s)"
     return $null
 }
+# wait for a line matching $expect written since byte $from of that PC's log (lines already there count), at most $timeout seconds
+function Since($who, [long]$from, [string]$expect, [int]$timeout = 20) {
+    $t0 = Get-Date
+    do {
+        $hit = NewLines $who $from | Where-Object { $_ -match $expect } | Select-Object -First 1
+        if ($hit) {
+            $text = $hit -replace '^\[[^\]]*\]\s*', ''
+            Say "[$who]   $text"
+            return $text
+        }
+        Start-Sleep -Milliseconds 700
+    } while (((Get-Date) - $t0).TotalSeconds -lt $timeout)
+    Say "[$who]   (nothing matching '$expect' within $timeout s)"
+    return $null
+}
 function Check([string]$name, [bool]$ok, [string]$detail) {
     $r = if ($ok) { 'PASS' } else { 'FAIL' }
     [void]$results.Add("$r  $name  ($detail)")
@@ -152,17 +167,24 @@ function Wipe-Steps {
     Step 'host' 'bringspawn' 'spawn queue: bringspawn for .* done' 25 | Out-Null
     Start-Sleep -Seconds 4
     # the game counts a player as inside (EBossAreaState All = 2 once everyone is) when he walks through the boss wall, not when he is
-    # teleported past it: t_walkin on each PC walks its own character through it in sweep steps
+    # teleported past it: t_walkin on each PC walks its own character through it with the game's own movement. Host first: a guest's
+    # own wall blocks him until the host's character is inside the arena (12-26: profile GEZ_BossWallAfter on the guest's game while
+    # the host's is open; BossWallBase:OnActorHit lets him through after that). Entering plays the area's story scene (about 50 s);
+    # the guest keeps walking into the wall meanwhile, as a player following the host would, up to 150 s
     $from = LogLen 'host'
     $gfrom = LogLen 'guest'
-    Send 'guest' 't_walkin'
-    $wk = Step 'host' 't_walkin' 'test: walkin: (done|FAIL)' 40
-    Start-Sleep -Seconds 3
-    $gw = NewLines 'guest' $gfrom | Where-Object { $_ -match 'test: walkin: (done|FAIL)' } | Select-Object -Last 1
+    $wk = Step 'host' 't_walkin 40' 'test: walkin: (done|FAIL)' 60
+    $gw = Step 'guest' 't_walkin 150' 'test: walkin: (done|FAIL)' 170
     Say "walk-in: host $wk / guest $gw"
-    # entering the arena plays the area's story scenes first (no skip without a button press: about 50 s + the next scene), then
-    # the fight; up to 5 minutes, the story scenes met on the way are logged
-    $fight = Step 'host' '' 'STATE role=3 .*boss=2|boss wall: .*enable true \| arena \S+ active true phase [1-9]' 300 'fight'
+    NewLines 'guest' $gfrom | Where-Object { $_ -match 'test: walkin: (blocked|moving again|our character is now)' } |
+        ForEach-Object { Say ("  guest walk: " + ($_ -replace '^\[[^\]]*\]\s*', '')) }
+    Check 'host walked into the arena' ($wk -match '\((inside the arena|at the arena)') "$wk"
+    Check 'guest walked into the arena after the host' ($gw -match '\((inside the arena|at the arena)') "$gw"
+    # then the fight (lines since the walk-in count: it may have started while the guest walked); with the wall watch on, the fight
+    # is the arena's phase 1+, else BossAreaState All; up to 5 minutes, the story scenes met on the way are logged
+    $wallWatch = (Get-Content (Join-Path $PC['host'].Win64 'plugins\CoopNative.ini') -Raw) -match '(?m)^boss_wall_watch=1'
+    $fightRe = if ($wallWatch) { 'boss wall: .*enable true \| arena \S+ active true phase [1-9]' } else { 'STATE role=3 .*boss=2' }
+    $fight = Since 'host' $from $fightRe 300
     $scenes = NewLines 'host' $from | Where-Object { $_ -match 'story scene: our game started (\S+)' } | ForEach-Object { $Matches[1] }
     Say "story scenes on the way: $($scenes -join ', ')"
     if (-not $fight) {
@@ -170,20 +192,21 @@ function Wipe-Steps {
         Check 'boss fight started' $false "no boss=2 within 5 minutes; last: $st"; return
     }
     Check 'boss fight started' $true "$fight"
-    # EBossAreaState: None 0 / Partial 1 (some players inside) / All 2 (all inside). A guest brought in by a teleport or a new
-    # character after the story scene is not counted until he enters the arena's volume: the host moves him onto his own spot
-    $all = NewLines 'host' $from | Where-Object { $_ -match 'CoopProbe\] .*STATE role=3 .*boss=2' } | Select-Object -First 1
-    if (-not $all) { $all = Step 'host' '' 'STATE role=3 .*boss=2' 20 }
+    # EBossAreaState: None 0 / Partial 1 (some players inside) / All 2 (all inside). A guest brought in by a teleport is not
+    # counted; one who walked in through the wall should be
+    $all = Since 'host' $from 'CoopProbe\] .*STATE role=3 .*boss=2' 20
     Check 'both players count as inside the arena (BossAreaState All)' ([bool]$all) "$all"
     $from = LogLen 'host'
     $w = Step 'host' 't_wipe' 'test: wipe:' 15
     Say "wipe: $w"
+    # counted from the wipe (the death screen takes about 33 s before the lost fight is noticed, 12-26); "alive" needs boss=0 so a
+    # line from before the deaths cannot count
     if ($all) {
-        $lost = Step 'host' '' 'lost boss fight: we died and nobody else is alive' 30
+        $lost = Since 'host' $from 'lost boss fight: we died and nobody else is alive' 90
         Check 'wipe noticed as a lost fight' ([bool]$lost) "$lost"
     }
-    $reset = Step 'host' '' 'lost boss fight: the boss area is reset|STATE role=3 .*boss=0' 120
-    $alive = Step 'host' '' 'STATE role=3 .*players=\[[^\]:]*:ok,[^\]:]*:ok\]' 150
+    $reset = Since 'host' $from 'lost boss fight: the boss area is reset|STATE role=3 .*boss=0' 120
+    $alive = Since 'host' $from 'STATE role=3 .*boss=0 .*players=\[[^\]:]*:ok,[^\]:]*:ok\]' 150
     $back = NewLines 'host' $from | Where-Object { $_ -match 'revive: after the lost boss fight|group respawn for .* done|spawn queue: .* done' } | Select-Object -Last 1
     Check 'boss area reset after the respawn' ([bool]$reset) "$reset"
     Check 'both players alive again (no softlock)' ([bool]$alive) "$alive"
