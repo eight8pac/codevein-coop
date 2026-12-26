@@ -1,0 +1,205 @@
+# Scripted in-game tests (12-26, owner: "go ahead with the scripted in-game tests").
+# Drives the two test copies on this PC (host = game, guest = game2 in the Sandboxie box) only through CoopProbe's own command
+# files (plugins\CoopProbe.cmd, test_commands=1): no keyboard or mouse input. Each step writes one command to one PC and waits for
+# a line in that PC's UE4SS.log (written after the step started). The result of every check is PASS or FAIL, and the whole run is
+# written to local\scenario-<name>-<time>.txt next to the log excerpts.
+#
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\scenario.ps1 <scenario>      (join | items | ladder | wipe | all)
+#
+# The games must be running and the guest must have joined (the script checks that first).
+param([string]$Scenario = 'all')
+$ErrorActionPreference = 'Stop'
+$Root = Split-Path $PSScriptRoot   # the test folder (this script sits in its tools folder)
+$PC = @{
+    host  = @{ Win64 = "$Root\game\CodeVein\Binaries\Win64" }
+    guest = @{ Win64 = "$Root\game2\CodeVein\Binaries\Win64" }
+}
+$stamp = Get-Date -Format 'MMdd-HHmmss'
+$Out = "$Root\local\scenario-$Scenario-$stamp.txt"
+$results = New-Object System.Collections.ArrayList
+
+function Say([string]$s) { $line = (Get-Date -Format 'HH:mm:ss') + ' ' + $s; Write-Host $line; Add-Content -Path $Out -Value $line -Encoding utf8 }
+function LogPath($who) { Join-Path $PC[$who].Win64 'ue4ss\UE4SS.log' }
+function LogLen($who) { (Get-Item (LogPath $who)).Length }
+function NewLines($who, [long]$from) {
+    $p = LogPath $who
+    $fs = [System.IO.File]::Open($p, 'Open', 'Read', 'ReadWrite')
+    try {
+        if ($from -gt $fs.Length) { $from = 0 }
+        $fs.Seek($from, 'Begin') | Out-Null
+        $sr = New-Object System.IO.StreamReader($fs)
+        return $sr.ReadToEnd() -split "`r?`n"
+    } finally { $fs.Close() }
+}
+function Send($who, [string]$cmd) {
+    Add-Content -Path (Join-Path $PC[$who].Win64 'plugins\CoopProbe.cmd') -Value $cmd -Encoding ascii
+}
+# one step: send a command (or none), wait for a line matching $expect on that PC, at most $timeout seconds
+function Step($who, [string]$cmd, [string]$expect, [int]$timeout = 20, [string]$label = '') {
+    $from = LogLen $who
+    if ($cmd) { Send $who $cmd; Say "[$who] > $cmd" }
+    $t0 = Get-Date
+    while (((Get-Date) - $t0).TotalSeconds -lt $timeout) {
+        Start-Sleep -Milliseconds 700
+        $hit = NewLines $who $from | Where-Object { $_ -match $expect } | Select-Object -First 1
+        if ($hit) {
+            $text = $hit -replace '^\[[^\]]*\]\s*', ''
+            Say "[$who]   $text"
+            return $text
+        }
+    }
+    Say "[$who]   (nothing matching '$expect' within $timeout s)"
+    return $null
+}
+function Check([string]$name, [bool]$ok, [string]$detail) {
+    $r = if ($ok) { 'PASS' } else { 'FAIL' }
+    [void]$results.Add("$r  $name  ($detail)")
+    Say "$r  $name  ($detail)"
+}
+
+# ---- preflight: both games running, the guest in the session ----
+$running = @(Get-Process CodeVein-Win64-Shipping -ErrorAction SilentlyContinue)
+if ($running.Count -lt 2) { Say "both games must be running ($($running.Count) found)"; exit 1 }
+$g = Step 'guest' 't_state' 'test: state:' 15
+if (-not $g -or $g -notmatch 'role 1') { Say 'the guest instance is not in the host''s session (role 1) -> stop'; exit 1 }
+$h = Step 'host' 't_state' 'test: state:' 15
+Say "scenario $Scenario starts"
+
+function AllLines($who, [string]$file = 'ue4ss\UE4SS.log') {
+    $p = Join-Path $PC[$who].Win64 $file
+    if (-not (Test-Path $p)) { return @() }
+    $fs = [System.IO.File]::Open($p, 'Open', 'Read', 'ReadWrite')
+    try { return (New-Object System.IO.StreamReader($fs)).ReadToEnd() -split "`r?`n" } finally { $fs.Close() }
+}
+function Scenario-Join {
+    # what the logs since the games' start say about the join: both PCs see two players, the guest's look went out, his own item
+    # copies are placed, the host's lobby is private and its group number is set, no crash lines
+    $g = Step 'guest' 't_state' 'test: state:' 15
+    $h = Step 'host' 't_state' 'test: state:' 15
+    $gs = AllLines 'guest' | Where-Object { $_ -match 'CoopProbe\] .*STATE role=1 ' } | Select-Object -Last 1
+    $hs = AllLines 'host' | Where-Object { $_ -match 'CoopProbe\] .*STATE role=3 ' } | Select-Object -Last 1
+    Check 'join: the guest is in the session (role 1, two players)' ($gs -match 'players=\[[^\]]*,[^\]]*\]') "$gs"
+    Check 'join: the host sees two players' ($hs -match 'players=\[[^\]]*,[^\]]*\]') "$hs"
+    $look = AllLines 'guest' | Where-Object { $_ -match 'look: our (first|new) character' } | Select-Object -Last 1
+    Check 'join: the guest''s own look was sent' ([bool]$look) "$look"
+    $items = AllLines 'guest' | Where-Object { $_ -match 'items \(own save\): .*own copies: [1-9]\d* spawned|own copy\(ies\) handed' } | Select-Object -Last 1
+    Check 'join: the guest''s own item copies are placed' ([bool]$items) "$items"
+    $lobby = AllLines 'host' 'plugins\CoopNative.log' | Where-Object { $_ -match 'private lobby' } | Select-Object -Last 1
+    Check 'join: the host''s lobby carries the group number' ([bool]$lobby) "$lobby"
+    foreach ($who in 'host', 'guest') {
+        $cr = AllLines $who 'plugins\CoopNative.log' | Where-Object { $_ -cmatch 'CRASH\? exception|ASSERT ctx' } | Select-Object -First 1
+        Check "join: no crash lines on the $who" (-not $cr) "$cr"
+    }
+}
+function Scenario-Items {
+    # the guest names the nearest item orb of his world, the host goes there and brings him; he presses it
+    $loc = Step 'guest' 't_itemloc' 'test: itemloc:' 15
+    if ($loc -notmatch 'itemloc: (-?\d+) (-?\d+) (-?\d+)') { Check 'guest item' $false "no item orb in his world: $loc"; return }
+    $ix, $iy, $iz = $Matches[1], $Matches[2], $Matches[3]
+    Step 'host' ("t_gotoxy {0} {1} {2}" -f $Matches[1], $Matches[2], $Matches[3]) 'test: gotoxy:' 15 | Out-Null
+    Start-Sleep -Seconds 2
+    Step 'host' 'bringspawn' 'spawn queue: bringspawn for .* done' 25 | Out-Null
+    Start-Sleep -Seconds 6   # the guest's copies come every 2 s once his world has settled
+    # the host's game decides where characters stand: the host puts him onto the orb (his own teleport is taken back)
+    $pg = Step 'host' ("t_putguest {0} {1} {2}" -f $ix, $iy, $iz) 'test: putguest: \d+ of' 15
+    Start-Sleep -Seconds 2
+    $mv = Step 'guest' 't_item' 'test: item: (moving|FAIL)' 15
+    $p = Step 'guest' '' 'test: item: .*button' 10
+    $res = Step 'guest' '' 'test: item result:' 15
+    Say "guest move: $mv"
+    Check 'guest item: the game lets him press it' ($p -match 'button true') "$p"
+    Check 'guest item: his press picks it up' ($res -match '-> PASS') "$res"
+    Check 'host placed him on the orb' ($pg -match ' 1 of 1 placed') "$pg"
+    $nat = NewLines 'guest' 0 | Where-Object { $_ -match 'guest buttons:' } | Select-Object -Last 1
+    Say "guest native: $nat"
+}
+function Scenario-Ladder {
+    # the host kicks the sliding ladder down from its top (the press from the top binding area), then puts the guest into the
+    # ladder's bottom binding area; the guest presses the ladder (the climb: Levarh's greyed prompt on the kicked-down ladder)
+    Step 'host' 't_goto SlidingLadderBase' 'test: goto:' 15 | Out-Null
+    Start-Sleep -Seconds 1
+    $top = Step 'host' 't_ladder top' 'test: ladder top:|test: ladder: FAIL' 15
+    $hk = Step 'host' '' 'test: ladder:' 10
+    $hr = Step 'host' '' 'test: ladder result:' 15
+    Start-Sleep -Seconds 4   # the slide
+    $bot = Step 'host' 't_ladderloc bottom' 'test: ladderloc:' 10
+    Step 'host' 'bringspawn' 'spawn queue: bringspawn for .* done' 25 | Out-Null
+    Start-Sleep -Seconds 5
+    if ($bot -match 'ladderloc: (-?\d+) (-?\d+) (-?\d+)') {
+        $pg = Step 'host' ("t_putguest {0} {1} {2}" -f $Matches[1], $Matches[2], $Matches[3]) 'test: putguest: \d+ of' 15
+        Start-Sleep -Seconds 2
+    }
+    $gp = Step 'guest' 't_ladder' 'test: ladder:' 15
+    $gr = Step 'guest' '' 'test: ladder result:' 15
+    Say "host at the top: $top / ladder bottom: $bot / guest placed: $pg"
+    Check 'host ladder: the game lets him kick it' ($hk -match 'button true') "$hk"
+    Check 'host ladder: the kick slides it down' ($hr -match '-> PASS') "$hr"
+    Check 'guest ladder: the game lets him press it' ($gp -match '-> PASS') "$gp"
+    Check 'guest ladder: his press puts him on it' ($gr -match '-> PASS') "$gr"
+}
+function Scenario-Wipe {
+    # host to the boss mark, guest beside it, the fight starts (walk-in), both die; then: the respawn, the area reset, the guest back
+    # the test switch auto_boss_hp1 (boss at 1 health) ends the fight in seconds: off for this scenario (CoopProbe reads the ini at
+    # every check), the file put back afterwards
+    $hini = Join-Path $PC.host.Win64 'plugins\CoopNative.ini'
+    $iniOrig = [System.IO.File]::ReadAllText($hini)
+    if ($iniOrig -match 'auto_boss_hp1=1') { [System.IO.File]::WriteAllText($hini, ($iniOrig -replace 'auto_boss_hp1=1', 'auto_boss_hp1=0')); Say 'auto_boss_hp1 off for the wipe' }
+    try { Wipe-Steps } finally { [System.IO.File]::WriteAllText($hini, $iniOrig) }
+}
+function Wipe-Steps {
+    Step 'host' 'tp' 'tp \(' 15 | Out-Null
+    Start-Sleep -Seconds 3
+    Step 'host' 'bringspawn' 'spawn queue: bringspawn for .* done' 25 | Out-Null
+    Start-Sleep -Seconds 4
+    # the game counts a player as inside (EBossAreaState All = 2 once everyone is) when he walks through the boss wall, not when he is
+    # teleported past it: t_walkin on each PC walks its own character through it in sweep steps
+    $from = LogLen 'host'
+    $gfrom = LogLen 'guest'
+    Send 'guest' 't_walkin'
+    $wk = Step 'host' 't_walkin' 'test: walkin: (done|FAIL)' 40
+    Start-Sleep -Seconds 3
+    $gw = NewLines 'guest' $gfrom | Where-Object { $_ -match 'test: walkin: (done|FAIL)' } | Select-Object -Last 1
+    Say "walk-in: host $wk / guest $gw"
+    # entering the arena plays the area's story scenes first (no skip without a button press: about 50 s + the next scene), then
+    # the fight; up to 5 minutes, the story scenes met on the way are logged
+    $fight = Step 'host' '' 'STATE role=3 .*boss=2|boss wall: .*enable true \| arena \S+ active true phase [1-9]' 300 'fight'
+    $scenes = NewLines 'host' $from | Where-Object { $_ -match 'story scene: our game started (\S+)' } | ForEach-Object { $Matches[1] }
+    Say "story scenes on the way: $($scenes -join ', ')"
+    if (-not $fight) {
+        $st = NewLines 'host' $from | Where-Object { $_ -match 'CoopProbe\] .*STATE role=3' } | Select-Object -Last 1
+        Check 'boss fight started' $false "no boss=2 within 5 minutes; last: $st"; return
+    }
+    Check 'boss fight started' $true "$fight"
+    # EBossAreaState: None 0 / Partial 1 (some players inside) / All 2 (all inside). A guest brought in by a teleport or a new
+    # character after the story scene is not counted until he enters the arena's volume: the host moves him onto his own spot
+    $all = NewLines 'host' $from | Where-Object { $_ -match 'CoopProbe\] .*STATE role=3 .*boss=2' } | Select-Object -First 1
+    if (-not $all) { $all = Step 'host' '' 'STATE role=3 .*boss=2' 20 }
+    Check 'both players count as inside the arena (BossAreaState All)' ([bool]$all) "$all"
+    $from = LogLen 'host'
+    $w = Step 'host' 't_wipe' 'test: wipe:' 15
+    Say "wipe: $w"
+    if ($all) {
+        $lost = Step 'host' '' 'lost boss fight: we died and nobody else is alive' 30
+        Check 'wipe noticed as a lost fight' ([bool]$lost) "$lost"
+    }
+    $reset = Step 'host' '' 'lost boss fight: the boss area is reset|STATE role=3 .*boss=0' 120
+    $alive = Step 'host' '' 'STATE role=3 .*players=\[[^\]:]*:ok,[^\]:]*:ok\]' 150
+    $back = NewLines 'host' $from | Where-Object { $_ -match 'revive: after the lost boss fight|group respawn for .* done|spawn queue: .* done' } | Select-Object -Last 1
+    Check 'boss area reset after the respawn' ([bool]$reset) "$reset"
+    Check 'both players alive again (no softlock)' ([bool]$alive) "$alive"
+    Say "the guest came back through: $back"
+    Step 'host' 't_state' 'test: state:' 15 | Out-Null
+    Step 'guest' 't_state' 'test: state:' 15 | Out-Null
+}
+
+switch ($Scenario) {
+    'join'   { Scenario-Join }
+    'items'  { Scenario-Items }
+    'ladder' { Scenario-Ladder }
+    'wipe'   { Scenario-Wipe }
+    'all'    { Scenario-Join; Scenario-Items; Scenario-Ladder; Scenario-Wipe }
+    default  { Say "unknown scenario $Scenario"; exit 1 }
+}
+Say '---- results ----'
+$results | ForEach-Object { Say $_ }
+Say "written to $Out"

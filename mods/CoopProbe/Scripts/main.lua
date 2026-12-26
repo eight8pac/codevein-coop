@@ -3565,6 +3565,102 @@ local function tcMe()
     return me, loc
 end
 local function tcDist(a, b) return math.sqrt((a.X - b.X) ^ 2 + (a.Y - b.Y) ^ 2 + (a.Z - b.Z) ^ 2) end
+-- (12-26) our character next to a spot: K2_TeleportTo refuses a spot inside geometry (returns false, the Lua call itself is fine), so
+-- eight directions at 1.2 m and three heights are tried until it answers true; returns where we stand afterwards
+function tcTeleportNear(me, at)
+    for _, dz in ipairs({ 60, 120, 200 }) do
+        for k = 0, 7 do
+            local a = math.rad(k * 45)
+            local spot = { X = at.X + math.cos(a) * 120, Y = at.Y + math.sin(a) * 120, Z = at.Z + dz }
+            local ok, r = pcall(function() return me:K2_TeleportTo(spot, { Pitch = 0, Yaw = (k * 45 + 180) % 360, Roll = 0 }) end)
+            if ok and r == true then
+                local l = try(function() return me:K2_GetActorLocation() end)
+                if l and tcDist(l, at) < 400 then return true, l end
+            end
+        end
+    end
+    return false, try(function() return me:K2_GetActorLocation() end)
+end
+-- one value as text for the snapshot: objects by name, arrays by count and their first elements, the common structs by fields
+function tcSnapVal(v, depth)
+    if type(v) ~= "userdata" then return tostring(v) end
+    if valid(v) then return name(v) end
+    local n = try(function() return v:GetArrayNum() end)
+    if n then
+        local parts = {}
+        if (depth or 0) < 1 then
+            for i = 1, math.min(n, 8) do parts[#parts + 1] = tcSnapVal(try(function() return v[i] end), 1) end
+        end
+        return "array " .. n .. (#parts > 0 and (" [" .. table.concat(parts, ", ") .. (n > 8 and ", ..." or "") .. "]") or "")
+    end
+    local x = try(function() return v.X end)
+    if type(x) == "number" then
+        local y, z = try(function() return v.Y end), try(function() return v.Z end)
+        return string.format("(%.1f, %s, %s)", x, type(y) == "number" and string.format("%.1f", y) or "?", type(z) == "number" and string.format("%.1f", z) or "-")
+    end
+    local yaw = try(function() return v.Yaw end)
+    if type(yaw) == "number" then return string.format("(P %.1f, Y %.1f, R %.1f)", try(function() return v.Pitch end) or 0, yaw, try(function() return v.Roll end) or 0) end
+    local str = try(function() return v:ToString() end)
+    if type(str) == "string" then return '"' .. str .. '"' end
+    return "struct"
+end
+function tcSnap(tag, classes, maxObjs)
+    local t0 = os.clock()
+    local path = WIN64 .. "\\plugins\\snap-" .. tag .. ".txt"
+    local f = io.open(path, "w")
+    if not f then return "test: snap: FAIL cannot write " .. path end
+    f:write("# snapshot " .. tag .. " at " .. os.date("%H:%M:%S") .. " classes " .. classes .. "\n")
+    local nObj, nProp = 0, 0
+    for cn in classes:gmatch("[^,]+") do
+        local list = FindAllOf(cn) or {}
+        for _, o in ipairs(list) do
+            if nObj >= maxObjs then break end
+            if valid(o) and not name(o):find("Default__", 1, true) then
+                nObj = nObj + 1
+                local on = name(o)
+                local cls, guard = try(function() return o:GetClass() end), 0
+                while valid(cls) and guard < 10 do
+                    guard = guard + 1
+                    local ccn = name(cls)
+                    if ccn == "Actor" or ccn == "ActorComponent" or ccn == "Object" or ccn == "SceneComponent" then break end
+                    pcall(function()
+                        cls:ForEachProperty(function(p)
+                            local pn = try(function() return p:GetFName():ToString() end) or "?"
+                            local val = tcSnapVal(try(function() return o[pn] end))
+                            f:write(on .. "\t" .. ccn .. "." .. pn .. "\t" .. val:gsub("[\r\n\t]", " ") .. "\n")
+                            nProp = nProp + 1
+                        end)
+                    end)
+                    cls = try(function() return cls:GetSuperStruct() end)
+                end
+                local l = try(function() return o:K2_GetActorLocation() end)
+                if l then f:write(on .. "\t(location)\t" .. tcSnapVal(l) .. "\n") end
+            end
+        end
+    end
+    f:close()
+    return string.format("test: snap: %s -> %d objects, %d properties in %.0f ms -> plugins\\snap-%s.txt", tag, nObj, nProp, (os.clock() - t0) * 1000, tag)
+end
+function tcLadderNear(loc)
+    local best, bd = nil, nil
+    for _, o in ipairs(FindAllOf("LadderBase") or {}) do
+        if valid(o) and not name(o):find("Default__", 1, true) then
+            for _, part in ipairs({ "origin", "BindingAreaTop", "BindingAreaBottom" }) do
+                local l
+                if part == "origin" then l = try(function() return o:K2_GetActorLocation() end)
+                else
+                    local b = try(function() return o[part] end)
+                    l = valid(b) and try(function() return b:K2_GetComponentLocation() end)
+                end
+                if l then
+                    local d = tcDist(loc, l)
+                    if not bd or d < bd then best, bd = o, d end
+                end
+            end
+        end
+    end
+    return best, bd
+end
 local function tcNearest(cls, loc, filter)
     local best, bd = nil, nil
     for _, o in ipairs(FindAllOf(cls) or {}) do
@@ -3698,6 +3794,181 @@ function testCommand(c)
         local pcx = localPC()
         local ok = cmd and valid(ksl) and valid(pcx) and pcall(function() ksl:ExecuteConsoleCommand(pcx, cmd, pcx) end)
         log("test: console command '" .. tostring(cmd) .. "' -> " .. tostring(ok))
+    -- (12-26, owner: "go ahead with the scripted in-game tests") commands for tools/scenario.ps1; every result line starts with "test:"
+    -- and the ones a script checks carry PASS / FAIL
+    elseif c:find("^t_goto ") then
+        -- host: our character next to the nearest object of a class (e.g. t_goto SlidingLadderBase), 1.5 m in front of it
+        local cls = c:match("^t_goto%s+(%S+)")
+        if not loc then log("test: goto: no character"); return end
+        local o, d = tcNearest(cls, loc, function(x) return not name(x):find("Default__", 1, true) end)
+        local ol = valid(o) and try(function() return o:K2_GetActorLocation() end)
+        if not ol then log("test: goto: no " .. tostring(cls)); return end
+        local ok, now = tcTeleportNear(me, ol)
+        log(string.format("test: goto: %s (%.0f m away) -> %s, we stand at %s", name(o), d / 100, ok and "PASS" or "FAIL",
+            now and string.format("%.0f,%.0f,%.0f", now.X, now.Y, now.Z) or "?"))
+    elseif c:find("^t_gotoxy ") then
+        -- host: our character to a spot another PC reported (t_itemloc), 1.5 m off it
+        local x, y, z = c:match("^t_gotoxy%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)")
+        x, y, z = tonumber(x), tonumber(y), tonumber(z)
+        if not (x and valid(me)) then log("test: gotoxy: FAIL usage t_gotoxy x y z (or no character)"); return end
+        local ok, now = tcTeleportNear(me, { X = x, Y = y, Z = z })
+        log(string.format("test: gotoxy: %.0f,%.0f,%.0f -> %s, we stand at %s", x, y, z, ok and "PASS" or "FAIL",
+            now and string.format("%.0f,%.0f,%.0f", now.X, now.Y, now.Z) or "?"))
+    elseif c:find("^t_snap") then
+        -- t_snap <tag> <Class[,Class...]> [max objects]: every reflected property of every live object of those classes (up the class
+        -- chain to Actor / ActorComponent / Object) into plugins\snap-<tag>.txt, one "object<TAB>Class.property<TAB>value" line each;
+        -- tools/snapdiff.py compares two snapshots (owner 12-26: "state differential analysis")
+        local tag, cls, mx = c:match("^t_snap%s+([%w_%-]+)%s+([%w_,]+)%s*(%d*)")
+        if not tag then log("test: snap: FAIL usage t_snap <tag> <Class[,Class...]> [max objects]"); return end
+        log(tcSnap(tag, cls, tonumber(mx) or 60))
+    elseif c == "t_walkin" then
+        -- our own character walks into the boss arena through the game's own movement (APawn AddMovementInput toward the arena actor,
+        -- every 50 ms on the game thread, tcWalkTick: the movement component climbs steps and replicates like a walk; no key or mouse
+        -- input of any kind). The game counts a player as entered only when he walks through the wall (EBossAreaState All = 2 needs
+        -- everyone; a teleport past it does not count). Each PC walks its own character; until 4 m from the arena actor, at most 30 s
+        if not loc then log("test: walkin: no character"); return end
+        local area = tcNearest("BossAreaBase", loc, function(x) return not name(x):find("Default__", 1, true) end)
+        local al = valid(area) and try(function() return area:K2_GetActorLocation() end)
+        if not al then log("test: walkin: FAIL no arena here"); return end
+        tcWalk = { p = me, al = al, t0 = os.clock(), chk = os.clock(), last = loc, stuck = 0, area = name(area) }
+        log(string.format("test: walkin: %s walks into %s (%.0f m)", name(me), name(area), tcDist(loc, al) / 100))
+    elseif c:find("^t_putguest") then
+        -- host: the other players' characters onto a spot (the host's game decides where characters stand: a guest's own teleport is
+        -- taken back), each 0.5 m apart, 0.6 m above it
+        local x, y, z = c:match("^t_putguest%s+(%-?[%d.]+)%s+(%-?[%d.]+)%s+(%-?[%d.]+)")
+        x, y, z = tonumber(x), tonumber(y), tonumber(z)
+        if not x then log("test: putguest: FAIL usage t_putguest x y z"); return end
+        local n, okn = 0, 0
+        for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
+            if valid(p) and p ~= me and not name(p):find("Default__", 1, true) and valid(try(function() return p.Controller end)) then
+                n = n + 1
+                -- K2_TeleportTo refuses a spot where the capsule would stick in something: a small ring of spots at three heights
+                -- first, then the plain move without that check (K2_SetActorLocation, no sweep, teleport)
+                local how, d = "refused", 99999
+                for _, dz in ipairs({ 90, 130, 180 }) do
+                    for k = 0, 8 do
+                        local a, rr = math.rad(k * 45), (k == 0 and 0 or 60) + (n - 1) * 50
+                        local spot = { X = x + math.cos(a) * rr, Y = y + math.sin(a) * rr, Z = z + dz }
+                        local okt, r = pcall(function() return p:K2_TeleportTo(spot, { Pitch = 0, Yaw = 0, Roll = 0 }) end)
+                        local nl = okt and r == true and try(function() return p:K2_GetActorLocation() end)
+                        if nl then d = math.sqrt((nl.X - x) ^ 2 + (nl.Y - y) ^ 2) end
+                        if nl and d < 120 then how = "teleport"; break end
+                    end
+                    if how ~= "refused" then break end
+                end
+                if how == "refused" then
+                    pcall(function() p:K2_SetActorLocation({ X = x, Y = y, Z = z + 100 }, false, {}, true) end)
+                    local nl = try(function() return p:K2_GetActorLocation() end)
+                    d = nl and math.sqrt((nl.X - x) ^ 2 + (nl.Y - y) ^ 2) or 99999
+                    how = "set location"
+                end
+                if d < 120 then okn = okn + 1 end
+                log(string.format("test: putguest: %s -> %s, now %.1f m from the spot", name(p), how, d / 100))
+            end
+        end
+        log(string.format("test: putguest: %d of %d placed -> %s", okn, n, (n > 0 and okn == n) and "PASS" or "FAIL"))
+    elseif c == "t_itemloc" then
+        -- where the nearest visible item orb of our world lies (for the host's t_gotoxy)
+        if not loc then log("test: itemloc: no character"); return end
+        local it, d = tcNearest("FieldTriggerItemBase", loc, function(x)
+            return name(x):find("FieldTriggerItem", 1, true) ~= nil and try(function() return x.bHidden end) == false
+                and try(function() return x.State end) ~= 0 and valid(try(function() return x.ItemArticle end))
+        end)
+        local il = valid(it) and try(function() return it:K2_GetActorLocation() end)
+        if not il then log("test: itemloc: none"); return end
+        log(string.format("test: itemloc: %.0f %.0f %.0f %s (%.0f m)", il.X, il.Y, il.Z, name(it), d / 100))
+    elseif c == "t_item" then
+        -- the nearest item orb we see (visible, active) within 25 m: the game's own "may we press it" answer, then the press; the item's
+        -- count in our inventory is checked 3 s later
+        if not loc then log("test: item: no character"); return end
+        local it, d = tcNearest("FieldTriggerItemBase", loc, function(x)
+            return name(x):find("FieldTriggerItem", 1, true) ~= nil and try(function() return x.bHidden end) == false
+                and try(function() return x.State end) ~= 0 and valid(try(function() return x.ItemArticle end))
+        end)
+        if not it or d > 2500 then log("test: item: FAIL no visible item orb within 25 m (" .. (d and string.format("%.0f m", d / 100) or "none") .. ")"); return end
+        -- first onto the orb itself (the game's own overlap makes it our character's current trigger; calling UpdateCurrentTrigger
+        -- from here crashed the guest 12-26 21:31), the press 1.5 s later in tcDelayedChecks
+        local il = try(function() return it:K2_GetActorLocation() end)
+        local moved = math.sqrt((loc.X - il.X) ^ 2 + (loc.Y - il.Y) ^ 2) < 150
+        for _, dz in ipairs(moved and {} or { 60, 120, 200 }) do
+            local okt, r = pcall(function() return me:K2_TeleportTo({ X = il.X, Y = il.Y, Z = il.Z + dz }, { Pitch = 0, Yaw = 0, Roll = 0 }) end)
+            local nl = okt and r == true and try(function() return me:K2_GetActorLocation() end)
+            if nl and math.sqrt((nl.X - il.X) ^ 2 + (nl.Y - il.Y) ^ 2) < 150 then moved = true; break end
+        end
+        log(string.format("test: item: moving onto %s (%.1f m away): %s", name(it), d / 100, moved and "on it" or "could not, pressing from here"))
+        tcItemCheck = { press = os.clock() + 1.5, it = it, d = d, n = name(it) }
+    elseif c:find("^t_ladderloc") then
+        -- where the nearest ladder's top or bottom binding area is (the box a player stands in to use it), for t_putguest
+        local which = c:match("^t_ladderloc%s+(%a+)") or "bottom"
+        if not loc then log("test: ladderloc: no character"); return end
+        local ld = tcNearest("LadderBase", loc, function(x) return not name(x):find("Default__", 1, true) end)
+        local box = valid(ld) and try(function() return which == "top" and ld.BindingAreaTop or ld.BindingAreaBottom end)
+        local bl = valid(box) and try(function() return box:K2_GetComponentLocation() end)
+        if not bl then log("test: ladderloc: none"); return end
+        log(string.format("test: ladderloc: %.0f %.0f %.0f %s %s (state %s)", bl.X, bl.Y, bl.Z, name(ld), which, tostring(try(function() return ld.SlidingLadderState end))))
+    elseif c == "t_ladder top" then
+        -- host: onto the nearest ladder's top binding area (a sliding ladder is kicked down from up there), the press 1.5 s later
+        if not loc then log("test: ladder: no character"); return end
+        local ld = tcNearest("LadderBase", loc, function(x) return not name(x):find("Default__", 1, true) end)
+        local box = valid(ld) and try(function() return ld.BindingAreaTop end)
+        local bl = valid(box) and try(function() return box:K2_GetComponentLocation() end)
+        if not bl then log("test: ladder: FAIL no ladder top here"); return end
+        local okt, r = pcall(function() return me:K2_TeleportTo({ X = bl.X, Y = bl.Y, Z = bl.Z + 20 }, { Pitch = 0, Yaw = 0, Roll = 0 }) end)
+        if not (okt and r == true) then pcall(function() me:K2_SetActorLocation({ X = bl.X, Y = bl.Y, Z = bl.Z + 60 }, false, {}, true) end) end
+        local nl = try(function() return me:K2_GetActorLocation() end)
+        local ext = try(function() return box.BoxExtent end)
+        log(string.format("test: ladder top: %s -> we stand %.1f m from its top binding area (box half size %s)", name(ld), nl and tcDist(nl, bl) / 100 or -1,
+            ext and string.format("%.0f x %.0f x %.0f cm", ext.X, ext.Y, ext.Z) or "?"))
+        tcLadderAt = os.clock() + 1.5
+    elseif c == "t_ladder" then
+        -- the nearest ladder within 8 m: the game's own "may we press it" answer, then the press (three ways, tcPressTick)
+        if not loc then log("test: ladder: no character"); return end
+        local ld, d = tcLadderNear(loc)
+        if not ld or d > 800 then log("test: ladder: FAIL no ladder within 8 m (" .. (d and string.format("%.0f m", d / 100) or "none") .. ")"); return end
+        local btn = try(function() return ld:IsActionButtonActive(me) end)
+        local st = try(function() return ld.SlidingLadderState end)
+        log(string.format("test: ladder: %s (%.1f m, state %s): button %s -> %s; pressing", name(ld), d / 100, tostring(st), tostring(btn),
+            btn == true and "PASS" or "FAIL"))
+        local z0 = loc.Z
+        local mm0 = try(function() return me.CharacterMovement.MovementMode end)
+        tcPressStart(ld, "ladder", name(ld), btn, function()
+            local s2 = try(function() return ld.SlidingLadderState end)
+            if s2 ~= st then return "ladder state " .. tostring(st) .. " -> " .. tostring(s2) end
+            local l2 = valid(me) and try(function() return me:K2_GetActorLocation() end)
+            if l2 and math.abs(l2.Z - z0) > 100 then return string.format("we moved %.0f cm up/down", l2.Z - z0) end
+            local mm = valid(me) and try(function() return me.CharacterMovement.MovementMode end)
+            if mm ~= mm0 then return "our movement mode " .. tostring(mm0) .. " -> " .. tostring(mm) .. " (on the ladder)" end
+            return nil
+        end)
+    elseif c == "t_wipe" then
+        -- host: every player character dies through the game's own death path (a full wipe), ours last
+        local list, mine = {}, nil
+        for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
+            if valid(p) and not name(p):find("Default__", 1, true) and try(function() return helper:IsDeath(p) end) ~= true then
+                if p == me or (valid(me) and name(p) == name(me)) then mine = p else list[#list + 1] = p end
+            end
+        end
+        if mine then list[#list + 1] = mine end
+        local done = {}
+        for _, p in ipairs(list) do
+            local ok = pcall(function() helper:RequestTryExecuteDeath(p, p, 0, false, true) end)
+            done[#done + 1] = name(p) .. (ok and "" or " (ERROR)")
+        end
+        log("test: wipe: " .. #done .. " player character(s) sent to their death: " .. table.concat(done, ", ") ..
+            " | boss area state " .. tostring(try(function() return appGS().BossAreaState end)))
+    elseif c == "t_state" then
+        -- one line a script can check: role, boss area state, our character, every player's health
+        local hp = {}
+        for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
+            if valid(p) and not name(p):find("Default__", 1, true) then
+                hp[#hp + 1] = name(p) .. "=" .. tostring(try(function() return math.floor(helper:GetHealth(p)) end)) ..
+                    (try(function() return helper:IsDeath(p) end) == true and "(dead)" or "")
+            end
+        end
+        local gs = appGS()
+        log(string.format("test: state: role %s, boss %s, us %s at %s, players %s", tostring(valid(gs) and try(function() return gs.Role end)),
+            tostring(valid(gs) and try(function() return gs.BossAreaState end)), valid(me) and name(me) or "none",
+            loc and string.format("%.0f,%.0f,%.0f", loc.X, loc.Y, loc.Z) or "?", table.concat(hp, " ")))
     elseif c:find("^t_call ") then
         local cls, fn = c:match("^t_call%s+(%S+)%s+(%S+)")
         local o = cls and FindFirstOf(cls)
@@ -3707,6 +3978,87 @@ function testCommand(c)
     else
         log("test: unknown command " .. c)
     end
+end
+tcItemCheck, tcLadderCheck = nil, nil
+function tcDelayedChecks()
+    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local me = try(function() return localPC().Pawn end)
+    local r = tcItemCheck
+    if r and r.press and os.clock() >= r.press then
+        r.press = nil
+        tcItemCheck = nil
+        local it = r.it
+        if not (valid(it) and valid(me)) then log("test: item: FAIL the orb or our character is gone before the press"); return end
+        local art = try(function() return it.ItemArticle end)
+        local btn = try(function() return it:IsActionButtonActive(me) end)
+        local before = try(function() return helper:GetItemCount(me, art) end)
+        local st0 = try(function() return it.State end)
+        log(string.format("test: item: %s (%s): button %s, count before %s, orb state %s -> pressing", r.n, name(art), tostring(btn),
+            tostring(before), tostring(st0)))
+        tcPressStart(it, "item", r.n, btn, function()
+            local after = valid(me) and try(function() return helper:GetItemCount(me, art) end)
+            if type(after) == "number" and type(before) == "number" and after > before then return "count " .. before .. " -> " .. after end
+            if not valid(it) then return "the orb is gone" end
+            local st = try(function() return it.State end)
+            if st ~= st0 then return "orb state " .. tostring(st0) .. " -> " .. tostring(st) .. ", count " .. tostring(after) end
+            return nil
+        end)
+    end
+    if tcLadderAt and os.clock() >= tcLadderAt then tcLadderAt = nil; testCommand("t_ladder") end
+    tcPressTick(me)
+end
+-- The test press, in three ways one after another until one has an effect: (1) our character's FieldTriggerAction component
+-- (OnInputActionButton press/release: the way a real button press goes, it needs the game's own overlap to have made the object
+-- our current trigger), (2) the object's ProcessInputButtonEvent (PressDecide/ReleaseDecide) directly, (3) the same with
+-- EFieldTriggerInputType Force (4). The result line says which way had the effect, so a PASS through (2) or (3) is no proof that a
+-- player's press works, only that the object does its job for us once pressed.
+tcPress = nil
+function tcPressStart(obj, what, n, btn, effect)
+    tcPress = { obj = obj, what = what, n = n, btn = btn, effect = effect, way = 0, at = 0 }
+end
+TC_WAYS = { "component press", "direct call", "Force input" }
+function tcPressTick(me)
+    local p = tcPress
+    if not p then return end
+    local now = os.clock()
+    if now < p.at then return end
+    if p.way > 0 and p.rel then
+        p.rel = nil
+        local fta = valid(me) and try(function() return me.FieldTriggerAction end)
+        if p.way == 1 and valid(fta) then pcall(function() fta:OnInputActionButton(1) end)
+        elseif p.way == 2 and valid(p.obj) then pcall(function() p.obj:ProcessInputButtonEvent(1, me, false) end) end
+        p.at = now + 2.3
+        return
+    end
+    if p.way > 0 then
+        local eff = p.effect()
+        if eff then
+            tcPress = nil
+            log(string.format("test: %s result: %s: %s after the %s, button was %s -> %s", p.what, p.n, eff, TC_WAYS[p.way], tostring(p.btn),
+                (p.btn == true and p.way == 1) and "PASS" or (p.way == 1 and "PASS (the game said no to the button, the press still worked)")
+                or ("FAIL (only the " .. TC_WAYS[p.way] .. " had an effect, the component press did not)")))
+            return
+        end
+        if p.way >= #TC_WAYS then
+            tcPress = nil
+            log(string.format("test: %s result: %s: no effect after any of the three ways, button was %s -> FAIL", p.what, p.n, tostring(p.btn)))
+            return
+        end
+    end
+    p.way = p.way + 1
+    if not (valid(p.obj) and valid(me)) then tcPress = nil; log("test: " .. p.what .. " result: " .. p.n .. ": gone before the press -> FAIL"); return end
+    local ok
+    if p.way == 1 then
+        local fta = try(function() return me.FieldTriggerAction end)
+        ok = valid(fta) and pcall(function() fta:OnInputActionButton(0) end)
+    elseif p.way == 2 then
+        ok = pcall(function() p.obj:ProcessInputButtonEvent(0, me, false) end)
+    else
+        ok = pcall(function() p.obj:ProcessInputButtonEvent(4, me, false) end)
+    end
+    log("test: " .. p.what .. " press: " .. TC_WAYS[p.way] .. " " .. (ok and "sent" or "ERROR"))
+    p.rel = p.way < 3 or nil
+    p.at = now + (p.rel and 0.2 or 2.5)
 end
 -- Auto continue (auto_continue=1, both PCs; owner 2026-11-22: "put on a few hooks to see what exactly happens on boot up and when i
 -- press on continue. then we can work on calling only the continue function from the getgo"). The boot trace of 11-22 22:19: the logo
@@ -14551,6 +14903,7 @@ local function probeCommands()
             if l ~= "" then probeQueue[#probeQueue + 1] = l end
         end
     end
+    pcall(tcDelayedChecks)
     if #probeQueue == 0 then return end
     local c = table.remove(probeQueue, 1)
     if c == "uidump" or c:find("^t_") then
@@ -15014,6 +15367,31 @@ function coopLoopGT(ms, body)
     end)
     return false
 end
+function tcWalkTick()
+    local w = tcWalk
+    local l = valid(w.p) and try(function() return w.p:K2_GetActorLocation() end)
+    local now = os.clock()
+    local done = not l
+    if l then
+        local dx, dy = w.al.X - l.X, w.al.Y - l.Y
+        local d = math.sqrt(dx * dx + dy * dy)
+        if d < 400 then done = true
+        else pcall(function() w.p:AddMovementInput({ X = dx / d, Y = dy / d, Z = 0 }, 1.0, false) end) end
+        if now - w.chk >= 1 then
+            if tcDist(l, w.last) < 30 then w.stuck = w.stuck + 1 else w.stuck = 0 end
+            w.chk, w.last = now, l
+            if w.stuck >= 3 then done = true end
+        end
+    end
+    if done or now - w.t0 > 30 then
+        tcWalk = nil
+        local gs = appGS()
+        log(string.format("test: walkin: done after %.1f s%s, %s, %.0f m from %s, boss area state %s", now - w.t0, w.stuck >= 3 and " (blocked)" or "",
+            l and string.format("at %.0f,%.0f,%.0f", l.X, l.Y, l.Z) or "gone", l and tcDist(l, w.al) / 100 or -1, w.area,
+            tostring(valid(gs) and try(function() return gs.BossAreaState end))))
+    end
+end
+coopLoopGT(50, function() if tcWalk then tcWalkTick() end end)
 coopLoopGT(200, function()
         -- (11-29 stability pass) our world still loading = only what must run now (see the skipped ticks below)
         coopLoading = not (try(worldSettled) or false)
