@@ -39,10 +39,11 @@ defeat symbol: no network channel is needed for bosses. On the last boss phase o
 - Before the first write of a game run, every `.sav` under `%LOCALAPPDATA%\CodeVein\Saved\SaveGames` is copied to
   `backups\<time>\`; if that fails, nothing is written.
 - `solo_as_guest=1` runs this in solo play, for tests only (the player then gets the boss item twice).
-- Every write on the guest (reward, story position, host flag, full sync) asks for the game's own save 3 s later
-  (`AppSaveManager:SaveASync` on the slot `GetContinueSlotIndex` returns), so a guest who closes or loses his game keeps
-  what the session gave him; `ledger.txt` already counts a reward as given. `guest_save=0` switches it off. Added after the
-  2026-11-28 two-PC session, where the guest lost the boss weapon and his position this way.
+- Every write on the guest (reward, story position, host flag, full sync) asks for the game's own save 3 s later, so a
+  guest who closes or loses his game keeps what the session gave him; `ledger.txt` already counts a reward as given. The
+  request goes to CoopProbe through `plugins\CoopProgress.saveask`, and CoopProbe makes its guest save (slot -1, once his
+  world has settled, behind `save_identity_guard`). Requests within 3 s share one save. `reward_save=0` switches it off.
+  Added after the 2026-11-28 two-PC session, where the guest lost the boss weapon and his position this way.
 
 Only the guest needs steps 2 and 3 on; the host can keep them off.
 

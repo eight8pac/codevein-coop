@@ -12651,6 +12651,10 @@ end
 -- EndCooperativeMode) or its window is closed, using plugins\CoopNative.savectx: our controller and whether a save is safe now
 -- (the same conditions), rewritten every second while we are a guest. Not safe (memory, loading, dead ...) = his last save stands.
 guestSaveAsk, guestSaveWhy, guestSaveFrom, gsCtxAt, gsHooked, gsHookTry = nil, nil, nil, -10, false, -100
+-- (12-27, PR #5) CoopProgress asks for this same save after its writes on the guest (boss reward, story position, host flags,
+-- full sync): plugins\CoopProgress.saveask holds its reason. Read once a second; a request joins a save already waiting.
+gsAskAt = -10
+os.remove(WIN64 .. "\\plugins\\CoopProgress.saveask")   -- a request left by the last run is not for this one
 function guestSaveBlocker(now)
     local why
     local pc = localPC()
@@ -12698,6 +12702,16 @@ function guestSaveCtxTick()
 end
 function guestSaveTick()
     pcall(guestSaveCtxTick)
+    if os.clock() - gsAskAt >= 1 then
+        gsAskAt = os.clock()
+        local rq = io.open(WIN64 .. "\\plugins\\CoopProgress.saveask", "r")
+        if rq then
+            local why = rq:read("l") or "CoopProgress"; rq:close(); os.remove(WIN64 .. "\\plugins\\CoopProgress.saveask")
+            if grRoleNow() ~= 1 then log("guest save: " .. why .. " asked for a save, but we are not a guest -> dropped")
+            elseif guestSaveAsk then log("guest save: " .. why .. " joins the save already waiting")
+            else guestSaveAsk, guestSaveFrom = os.clock(), why; log("guest save: " .. why .. " -> our game saves once our world has settled") end
+        end
+    end
     if not guestSaveAsk then return end
     local now = os.clock()
     if grRoleNow() ~= 1 then log("guest save: we play alone again -> dropped (our game saves on its own)"); guestSaveAsk, guestSaveWhy = nil, nil; return end

@@ -9,7 +9,7 @@
 -- Both copy every .sav in the game's Saved\SaveGames folder to backups\<time>\ before their first write of a
 -- game run, and write nothing if that copy fails. solo_as_guest=1 runs the guest side in solo play, for tests only.
 -- Output: the UE4SS log, plus one line per event in journal.txt next to config.txt.
--- config.txt (read at load): enabled=1 journal=1 guest_rewards=0 guest_progress=0 host_publish=0 solo_as_guest=0 guest_save=1
+-- config.txt (read at load): enabled=1 journal=1 guest_rewards=0 guest_progress=0 host_publish=0 solo_as_guest=0 reward_save=1
 -- Status 2026-10-28: all of it tested in solo play only (steps 2 and 3 and the position channel with solo_as_guest=1,
 -- the channel as a loopback on one PC). Nothing has run in a two-player session yet.
 local TAG = "[CoopProgress] "
@@ -95,7 +95,7 @@ local function valid(o) return o ~= nil and try(function() return o:IsValid() en
 -- cannot catch. name() checks the object first.
 local function name(o) if not valid(o) then return "?" end return try(function() return o:GetFName():ToString() end) or "?" end
 
-local cfg = {enabled = "1", journal = "1", guest_rewards = "0", guest_progress = "0", host_publish = "0", solo_as_guest = "0", guest_save = "1"}
+local cfg = {enabled = "1", journal = "1", guest_rewards = "0", guest_progress = "0", host_publish = "0", solo_as_guest = "0", reward_save = "1"}
 local f = io.open(MOD_DIR .. "\\config.txt", "r")
 if f then
     for line in f:lines() do
@@ -271,24 +271,24 @@ end
 
 -- Guest save (2026-11-28 two-PC session): the guest closed his game 7 min after getting the boss weapon and his story
 -- position, before the game had saved, and both were gone at his next start while ledger.txt still said "given". Every write
--- below now asks for the game's own save a few seconds later (AppSaveManager:SaveASync on the slot GetContinueSlotIndex
--- returns, the loaded one; solo test 11-29: the slot file was rewritten in 0.3 s with the changed flag). guest_save=0 switches it off.
+-- below now asks for the game's own save a few seconds later. (12-27, review of PR #5) The save itself is CoopProbe's guest save,
+-- so there is one save path: this writes plugins\CoopProgress.saveask with the reason, and CoopProbe saves (AppSaveManager.SaveASync,
+-- slot -1, as the game's Mistle menu does) once his world has settled, behind the save identity guard. reward_save=0 switches it off.
+-- The first request sets the deadline; later ones within SAVE_DELAY join it instead of pushing it back.
 local SAVE_DELAY = 3
+local SAVE_ASK = MOD_DIR .. "\\..\\..\\..\\plugins\\CoopProgress.saveask"
 local saveAt, saveWhy = nil, {}
 local function requestSave(why)
-    if cfg.guest_save == "0" then return end
-    saveAt = os.time() + SAVE_DELAY
+    if cfg.reward_save == "0" then return end
+    saveAt = saveAt or os.time() + SAVE_DELAY
     saveWhy[#saveWhy + 1] = why
 end
 local function saveIfAsked()
     if not saveAt or os.time() < saveAt then return end
-    local p, sm = localPawn(), saveManager()
-    if not (p and valid(sm)) then return end   -- loading or no character yet: try again on the next pass
-    local slot = try(function() return sm:GetContinueSlotIndex(p) end)
-    local ok, err = false, "no slot"
-    if slot then ok, err = pcall(function() sm:SaveASync(p, slot) end) end
-    journal("GUEST", string.format("save after %s: slot %s %s", table.concat(saveWhy, ", "), tostring(slot),
-        ok and "started" or ("FAILED " .. tostring(err):sub(1, 100))))
+    local why = table.concat(saveWhy, ", ")
+    local f = io.open(SAVE_ASK, "w")
+    if f then f:write("CoopProgress: ", why, "\n"); f:close() end
+    journal("GUEST", "save asked after " .. why .. (f and ": CoopProbe saves once the world has settled" or ": FAILED to write CoopProgress.saveask"))
     saveAt, saveWhy = nil, {}
 end
 
