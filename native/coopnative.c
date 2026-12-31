@@ -3594,6 +3594,14 @@ static void run_command(char *buf) {
         // damaged, never reset - until the host killed it alone) alone, a death respawn reloads the area's enemy levels, which rebuilds
         // the boss area fresh; in co-op the game skips that reload. CoopProbe sends "lostfight" when the host dies in a boss fight with
         // nobody else alive: the reload the rest gets, at the death respawn (the guests' gate is not asked: nobody is standing anywhere)
+        // (12-31, I-23 = Levarh's softlock) the main level's script object holds the death respawn's reload state at +0x4C4: 0 = reload the
+        // area, then spawn (0x146D41C30 -> 0x140790130), 3 = that reload is done, spawn at once (0x1407B6560). It can still be 3 from the
+        // wipe before; then this respawn reloads nothing and the fight stays on for good (read as 3 in the stuck state, 12:48)
+        uintptr_t lsa = buf[9] == ' ' ? (uintptr_t)strtoull(buf + 10, NULL, 16) : 0;
+        if (lsa && readable(lsa + 0x4C4, 4)) {
+            LONG was = InterlockedCompareExchange((volatile LONG *)(lsa + 0x4C4), 0, 3);
+            logf_("lost boss fight: the main level's reload state is %ld%s", was, was == 3 ? " (left from the reload before) -> 0, so our respawn reloads the area" : "");
+        } else logf_("lost boss fight: the main level's reload state is not known");
         rest_reload_begin_ex("a lost boss fight (the host died, nobody else alive): the death respawn resets the area as in single player", 1);
     } else if (strncmp(buf, "gameopen ", 9) == 0) {
         LONG v = atoi(buf + 9) ? 1 : 0;

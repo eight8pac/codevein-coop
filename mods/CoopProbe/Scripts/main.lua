@@ -302,6 +302,8 @@ local function spectateWindow()
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     if try(function() return gs.BossAreaState end) ~= 2 then return try(function() return fieldWindow(gs, helper) end) or false end
     hostFieldDead = false   -- in a boss fight a dead host spectates (R7)
+    -- (12-31, I-23) the fight is lost: nobody to watch, our own death and respawn go on (the camera went to a downed guest before)
+    if lostFightArea == true and try(function() return gs.Role end) == 3 and not iniHas("lostfight_body=0") then return false end
     local dead, alive = false, false
     for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
         if valid(p) then
@@ -818,7 +820,8 @@ lostFightAt, lostFightArea, reviveDue, lostFightFor, lostFightStoodAt = nil, fal
 function lostFightCheck(p, helper)
     local gs = appGS()
     if not (valid(gs) and try(function() return gs.Role end) == 3) then return end
-    if try(function() return gs.BossAreaState end) ~= 2 then return end
+    -- (12-31) 1 = only some players counted as inside (a guest the arena's story scene brought in is not counted): lost the same way
+    if (try(function() return gs.BossAreaState end) or 0) == 0 then return end
     local pa = try(function() return p:GetAddress() end)
     if not pa or pa == lostFightFor then return end   -- once per death of ours
     for _, c in ipairs(voteGuests()) do
@@ -827,13 +830,17 @@ function lostFightCheck(p, helper)
             and try(function() return helper:IsDying(q) end) ~= true then return end   -- someone still fights
     end
     lostFightAt, lostFightArea, lostFightFor = os.clock(), true, pa
-    vmCmd("lostfight")
+    lostFightStoodAt = nil   -- (12-31) the wipe before left its timer: a false "NOT reset" at once
+    -- (12-31, I-23) with the main level's script object: CoopNative clears a reload state left from the wipe before (lostfight_state=0 = off)
+    local lsa = not iniHas("lostfight_state=0") and FindFirstOf("MainGame_C") or nil
+    local la = valid(lsa) and try(function() return lsa:GetAddress() end) or nil
+    vmCmd("lostfight" .. (la and string.format(" %X", la) or ""))
     log("lost boss fight: we died and nobody else is alive -> our respawn resets the area as in single player; the guests come back beside us")
 end
 function lostFightTick()
     if lostFightArea then
         local gs = appGS()
-        if valid(gs) and try(function() return gs.BossAreaState end) ~= 2 then lostFightArea = false; lostFightStoodAt = nil; log("lost boss fight: the boss area is reset")
+        if valid(gs) and (try(function() return gs.BossAreaState end) or 0) == 0 then lostFightArea = false; lostFightStoodAt = nil; log("lost boss fight: the boss area is reset")
         elseif lostFightStoodAt and os.clock() - lostFightStoodAt > 10 then
             -- (12-31, I-23) the game took the co-op respawn for our death: nothing reloads the area, the fight stays on
             lostFightStoodAt = nil
@@ -852,7 +859,7 @@ function lostFightTick()
         local gs = appGS()
         if os.clock() - (lostFightPollAt or -10) < 1 then return end
         lostFightPollAt = os.clock()
-        if valid(gs) and try(function() return gs.Role end) == 3 and try(function() return gs.BossAreaState end) == 2 then
+        if valid(gs) and try(function() return gs.Role end) == 3 and (try(function() return gs.BossAreaState end) or 0) ~= 0 then
             local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
             local p = try(function() return localPC().Pawn end)
             if valid(p) and name(p):find("BP_Player", 1, true) and try(function() return h:IsDeath(p) end) == true then pcall(lostFightCheck, p, h) end
@@ -9658,10 +9665,26 @@ local function keepDying(rested)
     -- guest whose true death came moments before ours kept his body until we had respawned. The game decides our death's path ~4 s
     -- after it: with his body still there it took the co-op respawn (no area reload: the fight stayed on for good); with nobody else
     -- there it takes the single-player one (coop_keep holds the end of co-op), which reloads the area and resets the boss
+    -- (12-31, I-23 reproduced: 12:23, 12:32, 12:40) our keep-dying block left the guest down but never dead. For the host's respawn the
+    -- game then still counts a player who is not dead: no area reload, the fight stays on for good. Removing his body did not help (12:40);
+    -- with a guest who really died the area was reset (12:19, 12:21). So once the fight is lost, a downed guest dies the game's own way
+    -- (the marker file cannot tell him: it holds one character, and our own never-revive mark replaces his). lostfight_body=0 = off
+    if isHost and lostFightArea == true and lostFightAt and line == "0" and not iniHas("lostfight_body=0")
+        and valid(mine) and try(function() return helper:IsDeath(mine) end) == true then
+        for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
+            if valid(p) and name(p) ~= name(mine) and not name(p):find("Default__", 1, true)
+                and try(function() return helper:IsDying(p) end) == true and try(function() return helper:IsDeath(p) end) ~= true
+                and (lostFightKill ~= name(p) or os.clock() - (lostFightKillAt or 0) > 1) then
+                lostFightKill, lostFightKillAt = name(p), os.clock()
+                local ok = pcall(function() helper:RequestTryExecuteDeath(p, p, 0, false, true) end)
+                log("lost boss fight: " .. name(p) .. " is down too -> dies the game's own way " .. (ok and "ok" or "FAILED") .. ", dead now " .. tostring(try(function() return helper:IsDeath(p) end)))
+            end
+        end
+    end
     local td, tdSrc = trueDeadAddr()
     if not td then tdSeen = {} end
     -- (lostfight_body=0 in CoopNative.ini switches this part off)
-    if isHost and td and (line ~= "0" or (lostFightArea == true and not iniHas("lostfight_body=0"))) then
+    if isHost and td and line ~= "0" then
         for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
             local a = valid(p) and name(p) ~= name(mine) and try(function() return p:GetAddress() end)
             if a and a == td then
