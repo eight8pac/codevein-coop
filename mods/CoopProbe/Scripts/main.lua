@@ -3737,6 +3737,23 @@ function testCommand(c)
         log("test: look: " .. c .. " sent for the host's " .. name(h))
         return
     end
+    if c == "t_run" then pcall(liveRun); return end
+    if c:find("^t_key ") then dkRun(c:sub(7), false); return end
+    if c:find("^t_keyh ") then dkRun(c:sub(8), true); return end
+    if c:find("^t_ok") then
+        -- (12-31) t_ok [option]: answers the open message with the game's own call (DialogBase:DecideSimpleOption; default 0 = OK), as
+        -- the button does: "You acquired a new blood code" waits for it on each PC
+        local opt, n = tonumber(c:match("^t_ok%s+(%d+)")) or 0, 0
+        for _, w in ipairs(FindAllOf("DialogBase") or {}) do
+            if valid(w) and not name(w):find("Default__", 1, true) and try(function() return w:IsVisible() end) == true then
+                n = n + 1
+                local ok, er = pcall(function() w:StartClosing(false, false); w:DecideSimpleOption(opt) end)   -- closing first, as the vote does
+                log("test: ok: " .. name(w) .. " option " .. opt .. " -> " .. (ok and "answered" or ("ERROR " .. tostring(er):sub(1, 100))))
+            end
+        end
+        if n == 0 then log("test: ok: no open message") end
+        return
+    end
     if c == "t_stop" then
         -- (12-31) the scenario's guard stopped the run: our walk-in or move ends now
         local was = (tcWalk and "walk-in" or "") .. (tcMove and " move" or "")
@@ -4079,6 +4096,7 @@ tcItemCheck, tcLadderCheck = nil, nil
 function tcDelayedChecks()
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local me = try(function() return localPC().Pawn end)
+    if dkLater and os.clock() >= dkLater then dkLater = nil; dkCmd("bringspawn") end
     if tcWipeHost and os.clock() >= tcWipeHost.at then
         local w = tcWipeHost
         tcWipeHost = nil
@@ -11636,6 +11654,7 @@ function fsHostIn()
             elseif kind == 34 then
                 local oku, eu = pcall(unstuckHost, true, ptFrom)
                 if not oku then log("unstuck ERROR " .. tostring(eu):sub(1, 160)) end
+            elseif kind == 36 then dkCmd("t_keyh " .. tostring(dkOrder[data]))   -- (12-31) a guest's debug key
             elseif kind == 35 then
                 -- (12-31) a guest's mark key: the same mark here and on the other guests
                 jkMarkWant[#jkMarkWant + 1] = { tag = string.format("%06d-guest", data), from = ptWho(ptFrom) .. "'s mark" }
@@ -12779,7 +12798,8 @@ function solTick()
     local ma = valid(me) and try(function() return me:GetAddress() end) or nil
     local camOff = not ma or not valid(vt) or try(function() return vt:GetAddress() end) ~= ma
     if now - solSeqAt >= 0.5 then solSeqAt = now; solSeq = unstuckSeqPlaying() end
-    local want = solIni and grRoleNow() == 1 and camOff and solSeq
+    -- a memory's own sequences (Memory_*) show both players as themselves: nobody is dressed up there (12-31 11:33: two of her)
+    local want = solIni and grRoleNow() == 1 and camOff and solSeq and not jkSceneName():find("^Memory_")
     if want then
         local h = hostCharacter()
         local comp = solComp(h)
@@ -12809,12 +12829,23 @@ function solTick()
         end
         solRedo = {}
         solOn = true
+        -- our real character standing in the shot would be a second one of us (e02000): hidden on our screen while the scene runs, as the
+        -- game itself does in others; a new one of ours during the scene too
+        local mc = solMineC
+        local mp = valid(mc) and try(function() return mc:GetOwner() end)
+        if next(solComps) and valid(mp) and try(function() return mp.bHidden end) == false then
+            if pcall(function() mp:SetActorHiddenInGame(true) end) then solHid = mp; log("scene look: our own " .. name(mp) .. " hidden on our screen for the scene") end
+        end
     elseif solOn then
         for a, e in pairs(solComps) do
             if valid(e.c) then vmCmd(string.format("lookrestore %X", a)); log("scene look: the host's " .. e.n .. " back to its own look (the scene is over)")
             else log("scene look: the host's " .. e.n .. " is gone (nothing to put back)") end
         end
         solComps, solOn, solRedo = {}, false, {}
+        if solHid then
+            if valid(solHid) then pcall(function() solHid:SetActorHiddenInGame(false) end); log("scene look: our own " .. name(solHid) .. " shown again") end
+            solHid = nil
+        end
     end
 end
 -- Guest saving (12-09, owner priority 3 "check the saving of progress/items/character for the guest"; round 12:52: in a whole
@@ -15649,6 +15680,71 @@ function tcMoveTick()
     pcall(function() p:AddMovementInput({ X = math.cos(y), Y = math.sin(y), Z = 0 }, 1.0, false) end)
 end
 
+-- ---- Debug keys (12-31, owner: "different keys and tools to make debugging easier (restart a session, reset everything ...)") ----
+-- debug_keys in CoopNative.ini names a key per action (test copies); CoopNative turns a press into "t_key <action>". Actions marked host
+-- run on the host's PC: a guest's press goes there (kind 36 with the action's number). dkActions is global, so a live piece of code can
+-- change or add one while the game runs.
+function dkCmd(...) local f = io.open(WIN64 .. "\\plugins\\CoopProbe.cmd", "a"); if f then for _, c in ipairs({ ... }) do f:write(c, "\n") end; f:close() end end
+dkOrder = { "help", "partner", "spot", "bosshp", "restart", "heal", "skip" }
+dkActions = {
+    help = { "keys: F2 partner here, F3 stage spot, F4 boss 1 HP, F5 restart, F6 heal, F7 skip/OK, F8 unstuck, F9 mark", function() end },
+    partner = { "Partner brought to the host", function() dkCmd("bringspawn") end, host = true },
+    spot = { "Both to the stage's spot", function() dkCmd("tp"); dkLater = os.clock() + 3 end, host = true },
+    bosshp = { "Boss at 1 health", function() dkCmd("bosshp1") end, host = true },
+    restart = { "Restarting both games at the stage", function()
+        local f = io.open(WIN64 .. "\\plugins\\CoopDebug.restart", "w"); if f then f:write("1"); f:close() end end, host = true },
+    heal = { "Everyone healed", function()
+        local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+        for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
+            if valid(p) and not name(p):find("Default__", 1, true) and not try(function() return h:IsDeath(p) end) then pcall(function() h:SetHealth(p, h:GetMaxHealth(p)) end) end
+        end end, host = true },
+    skip = { "Skip / OK", function() dkCmd("t_ok", "t_skip") end },
+}
+function dkRun(act, relayed)
+    local a = dkActions[act]
+    if not a then log("debug key: no action '" .. tostring(act) .. "'"); return end
+    if a.host and grRoleNow() == 1 and not relayed then
+        local n = 0; for i, k in ipairs(dkOrder) do if k == act then n = i end end
+        log("debug key: " .. act .. " -> sent to the host's PC (" .. tostring(pcall(fsToHost, 36, n)) .. ")")
+    else
+        local ok, er = pcall(a[2]); log("debug key: " .. act .. (relayed and " (the guest's press)" or "") .. " -> " .. (ok and "done" or ("ERROR " .. tostring(er):sub(1, 120))))
+    end
+    if not relayed then pcall(hudNotice, a[1], act == "help" and 8 or 2) end
+end
+-- ---- Live code (12-31, owner: "working closer to the actual layer of the game code so you can directly enforce your code in it") ----
+-- test_commands=1 only (test copies; no kit has it): tools\\live.sh writes a piece of Lua to plugins\\CoopLive.lua and sends "t_run";
+-- it runs here on the game thread with our helpers in reach, and its returned values and print() lines go to plugins\\CoopLive.out.
+-- Globals it sets stay for the next piece. ncall(address, a, b, c, d) asks CoopNative for a call of the game's own code.
+liveEnv = nil
+function liveRun()
+    if not iniHas("test_commands=1") then return end
+    local base, out = WIN64 .. "\\plugins\\CoopLive", {}
+    local f = io.open(base .. ".lua", "r")
+    if not f then return end
+    local code = f:read("*a"); f:close(); os.remove(base .. ".lua")
+    liveEnv = liveEnv or setmetatable({ valid = valid, name = name, try = try, localPC = localPC, log = log, WIN64 = WIN64,
+        me = function() return try(function() return localPC().Pawn end) end,
+        ncall = function(a, ...)
+            local t = {}
+            for i, v in ipairs({ ... }) do t[i] = string.format("%X", type(v) == "number" and v or v:GetAddress()) end
+            vmCmd(string.format("ncall %X %s", a, table.concat(t, " ")))
+        end }, { __index = _G, __newindex = _G })
+    -- rawset: a plain assignment would go to the real globals and silence the mod's own log (12-31 11:46)
+    rawset(liveEnv, "print", function(...) local t = {}; for i = 1, select("#", ...) do t[i] = tostring((select(i, ...))) end; out[#out + 1] = table.concat(t, "\t") end)
+    local function show(v)
+        if type(v) == "userdata" then return try(function() return v:GetFullName() end) or try(function() return v:ToString() end) or tostring(v) end
+        if type(v) ~= "table" then return tostring(v) end
+        local t = {}; for k, x in pairs(v) do t[#t + 1] = tostring(k) .. "=" .. (type(x) == "userdata" and (try(function() return x:GetFullName() end) or "?") or tostring(x)) end
+        return "{" .. table.concat(t, ", ") .. "}"
+    end
+    local fn, er = load("return " .. code, "live", "t", liveEnv)
+    if not fn then fn, er = load(code, "live", "t", liveEnv) end
+    local r = fn and table.pack(pcall(fn)) or { false, er, n = 2 }
+    for i = 2, r.n do out[#out + 1] = show(r[i]) end
+    local o = io.open(base .. ".tmp", "w")
+    if o then o:write(r[1] and "ok\n" or "ERROR\n", table.concat(out, "\n"), "\n"); o:close(); os.remove(base .. ".out"); os.rename(base .. ".tmp", base .. ".out") end
+    log("live: " .. (r[1] and "ok" or "ERROR") .. " | " .. code:sub(1, 120):gsub("%s+", " "))
+end
 -- ---- Jank watch and marks (12-31, owner: "go ahead with the jank measuring and the mark key") ----
 -- jank_watch=1 (test copies; log only, nothing on the screen). Every 50 ms on the game thread, every player character this PC shows:
 -- its spot, movement mode, hidden state and the floor under it (CharacterMovement:K2_FindFloor). It logs "jank:" lines:

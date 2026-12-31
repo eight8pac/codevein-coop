@@ -407,6 +407,9 @@ static void detour_look_sender(void *comp) {
 #define LOOK_KEEP_N 6
 static struct { uintptr_t comp; void *d; uint8_t *refs; } g_look_keep[LOOK_KEEP_N];
 static struct { int op; uintptr_t comp, mine; } g_look_ops[16];
+// (12-31) live call (test_commands=1 only, test copies): "ncall <address> [a b c d]" = a function of the game's own code, on the game
+// thread, up to 4 whole-number arguments; its result is logged. For trying a step before it is built in.
+static volatile LONG g_nc_pending; static uintptr_t g_nc[5];
 // The look data names hair, face, eyes ... by table row only; the meshes / textures themselves are references in the component's
 // parameter (+0x140), filled when a character is set up. So the references go with the look: from our own character for ours, from
 // the kept copy for the host's. Offsets inside the parameter from the header dump (58 TSoftObjectPtr, 12 anim classes).
@@ -1330,6 +1333,12 @@ static void game_thread_work(void) {
     if (g_syncall_pending && InterlockedExchange(&g_syncall_pending, 0)) run_syncall();
     if (g_look_cap_pending || g_look_send_pending) look_pump();
     if (g_look_op_pending && InterlockedExchange(&g_look_op_pending, 0)) look_ops_run();
+    if (g_nc_pending) {
+        uintptr_t r = ((uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t))g_nc[0])(g_nc[1], g_nc[2], g_nc[3], g_nc[4]);
+        logf_("ncall 0x%llX(%llX, %llX, %llX, %llX) -> 0x%llX", (unsigned long long)g_nc[0], (unsigned long long)g_nc[1], (unsigned long long)g_nc[2],
+              (unsigned long long)g_nc[3], (unsigned long long)g_nc[4], (unsigned long long)r);
+        InterlockedExchange(&g_nc_pending, 0);
+    }
     if (g_seatcam_pending && InterlockedExchange(&g_seatcam_pending, 0)) {
         uintptr_t pc = g_seatcam_pc, pw = g_seatcam_pawn;
         if (pc && pw && readable(pc, 8) && readable(pw, 8) && readable(*(uintptr_t *)pc + 0x8B8, 8)) {
@@ -3559,6 +3568,13 @@ static void run_command(char *buf) {
         if (InterlockedExchange(&g_note_n, n) != n) logf_("notice: %ld death notice rule(s) from CoopProbe", n);
     } else if (sscanf(buf, "lookcap %llx", &a) == 1) {
         g_look_cap_comp = (uintptr_t)a; InterlockedExchange(&g_look_cap_pending, 1);
+    } else if (strncmp(buf, "ncall ", 6) == 0) {
+        static char nini[32768]; unsigned long long v[5] = {0};
+        if (!read_small_file("CoopNative.ini", nini, sizeof nini) || !strstr(nini, "\ntest_commands=1")) { logf_("ncall: only with test_commands=1"); return; }
+        if (sscanf(buf + 6, "%llx %llx %llx %llx %llx", &v[0], &v[1], &v[2], &v[3], &v[4]) < 1 || v[0] < 0x140000000ULL || v[0] > 0x160000000ULL) { logf_("ncall: no address in the game's code"); return; }
+        for (int i = 0; i < 100 && g_nc_pending; i++) Sleep(10);
+        for (int i = 0; i < 5; i++) g_nc[i] = (uintptr_t)v[i];
+        InterlockedExchange(&g_nc_pending, 1);
     } else if (sscanf(buf, "lookkeep %llx", &a) == 1) {
         look_op_queue(1, (uintptr_t)a, 0);
     } else if (sscanf(buf, "lookown %llx %llx", &a, &b) == 2) {   // the character's component, our own character's component
@@ -4164,11 +4180,30 @@ static DWORD WINAPI pn_thread(LPVOID unused) {
 // CoopNative.mark, and CoopProbe logs a numbered mark with the last seconds of its jank watch on every PC of the session, so the
 // moment a player saw something odd is easy to find in all the logs. Both keys: "off" or no line = not read.
 typedef struct { const char *ini, *file, *label; uint32_t code[4]; int n, was, pad; char cur[96]; } uk_key;
+// (12-31, owner: "different keys and tools to make debugging easier") debug_keys=F2:partner,F4:bosshp ... (test copies): a press appends
+// "t_key <action>" to CoopProbe.cmd, which CoopProbe reads only with test_commands=1. Single keyboard keys.
+static struct { uint32_t vk; int was; char act[24]; } g_dk[12]; static int g_dkn;
+static void dk_parse(const char *ini) {
+    static char cur[256] = "-"; char val[256] = ""; const char *q = strstr(ini, "\ndebug_keys=");
+    if (q) { q += 12; int i = 0; while (*q && *q != '\r' && *q != '\n' && i < 255) val[i++] = *q++; val[i] = 0; }
+    if (strcmp(val, cur) == 0) return;
+    snprintf(cur, sizeof cur, "%s", val); g_dkn = 0;
+    char *sv = NULL;
+    for (char *t = strtok_s(val, ",", &sv); t && g_dkn < 12; t = strtok_s(NULL, ",", &sv)) {
+        char *c = strchr(t, ':'); if (!c) continue;
+        *c++ = 0; while (*t == ' ') t++;
+        uint32_t k = pn_keycode(t);
+        if ((k >> 16) != 1) { logf_("debug keys: '%s' is no keyboard key we know", t); continue; }
+        g_dk[g_dkn].vk = k & 0xFFFF; g_dk[g_dkn].was = 1; snprintf(g_dk[g_dkn].act, sizeof g_dk[0].act, "%s", c); g_dkn++;
+    }
+    logf_("debug keys: %d read", g_dkn);
+}
 static DWORD WINAPI uk_thread(LPVOID unused) {
     (void)unused;
     uk_key keys[2] = { { "unstuck_key=", "CoopNative.unstuck", "unstuck key", {0}, 0, 1, 0, "-" },
                        { "mark_key=", "CoopNative.mark", "mark key", {0}, 0, 1, 0, "-" } };
     int pads[4] = {0};
+    const char *have_ini = NULL;
     ULONGLONG read_at = 0, scan_at = 0;
     pn_xget_fn xget = NULL;
     for (int k = 0; k < 2; k++) {
@@ -4177,12 +4212,13 @@ static DWORD WINAPI uk_thread(LPVOID unused) {
         DeleteFileA(sp);
     }
     for (;;) {
-        Sleep(keys[0].n || keys[1].n ? 30 : 500);
+        Sleep(keys[0].n || keys[1].n || g_dkn ? 30 : 500);
         ULONGLONG now = GetTickCount64();
         if (now - read_at >= 3000) {
             read_at = now;
             static char ini[32768];
             int have = read_small_file("CoopNative.ini", ini, sizeof ini);
+            if (have) have_ini = ini;
             for (int k = 0; k < 2; k++) {
                 uk_key *K = &keys[k];
                 char val[96] = "";
@@ -4230,10 +4266,20 @@ static DWORD WINAPI uk_thread(LPVOID unused) {
                 K->was = 1; scan_at = 0;
             }
         }
-        if (!keys[0].n && !keys[1].n) continue;
+        if (have_ini) { dk_parse(have_ini); have_ini = NULL; }
+        if (!keys[0].n && !keys[1].n && !g_dkn) continue;
         HWND fg = GetForegroundWindow(); DWORD pid = 0;
         if (fg) GetWindowThreadProcessId(fg, &pid);
-        if (pid != GetCurrentProcessId()) { keys[0].was = keys[1].was = 1; continue; }
+        if (pid != GetCurrentProcessId()) { keys[0].was = keys[1].was = 1; for (int i = 0; i < g_dkn; i++) g_dk[i].was = 1; continue; }
+        for (int i = 0; i < g_dkn; i++) {
+            int dn = (GetAsyncKeyState((int)g_dk[i].vk) & 0x8000) != 0;
+            if (dn && !g_dk[i].was) {
+                char cp[MAX_PATH + 40]; snprintf(cp, sizeof cp, "%sCoopProbe.cmd", g_dir);
+                FILE *cf = fopen(cp, "a"); if (cf) { fprintf(cf, "t_key %s\n", g_dk[i].act); fclose(cf); }
+                logf_("debug keys: %s pressed", g_dk[i].act);
+            }
+            g_dk[i].was = dn;
+        }
         WORD btn = 0; BYTE lt = 0, rt = 0;
         if ((keys[0].pad || keys[1].pad) && xget) {
             // connected pads are looked up every 3 s (asking a missing pad is slow), as the piano does

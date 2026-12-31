@@ -106,6 +106,7 @@ switch ($Cmd) {
         . (Join-Path $PSScriptRoot 'games.ps1')
         StopGames
         if (-not (StartGames)) { Say "stage ${Name}: the guest did not join within 4 minutes"; exit 1 }
+        Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$PSScriptRoot\debugwatch.ps1"   # the F5 key
         $b = RunSteps $st
         Say "stage $Name ready: $($st.what)$(if ($b) { " ($b step(s) without their log line)" })"
     }
