@@ -12,7 +12,7 @@
 #
 # -Kit is the run before a kit goes out: the 12-12 scene_trace case (a kit feature that only worked with a trace switch on) shows
 # only there. The test copies' inis are put back afterwards in every case.
-param([switch]$Kit, [string]$Scenarios = 'join,marks,items,ladder,wipe,bosskill', [string]$KitIni = '')
+param([switch]$Kit, [string]$Scenarios = 'join,marks,items,ladder,wipe,bosskill', [string]$KitIni = '', [string]$Stage = '')
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path $PSScriptRoot   # the test folder (this script sits in its tools folder)
 $W = @{ host = "$Root\game\CodeVein\Binaries\Win64"; guest = "$Root\game2\CodeVein\Binaries\Win64" }
@@ -22,44 +22,8 @@ $summary = New-Object System.Collections.ArrayList
 function Say([string]$s) { $line = (Get-Date -Format 'HH:mm:ss') + ' ' + $s; Write-Host $line; Add-Content -Path $Out -Value $line -Encoding utf8 }
 function Note([string]$r) { [void]$summary.Add($r); Say $r }
 
-function GameProc($who) { Get-Process CodeVein-Win64-Shipping -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($W[$who], 'OrdinalIgnoreCase') } }
-function StopGames {
-    foreach ($who in 'guest', 'host') { foreach ($p in @(GameProc $who)) { [void]$p.CloseMainWindow() } }
-    $t = 0
-    while (((GameProc 'host') -or (GameProc 'guest')) -and $t -lt 15) { Start-Sleep -Seconds 2; $t++ }
-    foreach ($who in 'guest', 'host') { GameProc $who | Stop-Process -Force -ErrorAction SilentlyContinue }
-    # the runner puts the real saves back once the host copy has exited
-    $t = 0
-    do { Start-Sleep -Seconds 2; $t++; $s = Get-Content "$Root\local\runner-status.txt" -ErrorAction SilentlyContinue } while ($s -notmatch 'done|idle|error' -and $t -lt 40)
-    if (Test-Path "$Root\local\REAL-SAVES-STASH") { Say "WARNING: the real saves are still parked (runner status: $s) -> tools\handler.ps1 -Cmd recover" }
-}
-function StartGames {
-    # (12-31) only a join line written after this start counts: start-guest-box.ps1 deletes the guest's old log only once the boxed
-    # Steam is up (after a reboot that took ~1.5 min), and the 12-26 log's join line made the suite start the scenarios before the
-    # guest had even loaded his world
-    $startedAt = Get-Date
-    Remove-Item (Join-Path $W.guest 'ue4ss\UE4SS.log') -ErrorAction SilentlyContinue
-    Set-Content -Path "$Root\local\trigger.txt" -Value 'run 21600 swap' -Encoding ascii
-    Start-Process powershell -WindowStyle Minimized -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$Root\tools\start-guest-box.ps1"
-    $t = 0; while ((Test-Path "$Root\local\trigger.txt") -and $t -lt 5) { Start-Sleep -Seconds 2; $t++ }
-    if (Test-Path "$Root\local\trigger.txt") {
-        Say 'the runner is not polling -> starting it'
-        Start-Process powershell -WindowStyle Minimized -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$Root\tools\runner.ps1"
-    }
-    $log = Join-Path $W.guest 'ue4ss\UE4SS.log'
-    Start-Sleep -Seconds 40
-    $t = 0; $joined = $null
-    do {
-        Start-Sleep -Seconds 5; $t++
-        $joined = Select-String -Path $log -Pattern 'CoopSeamless\] .*STATE auth=0 .*busy=0 .*multi=1' -ErrorAction SilentlyContinue | Select-Object -Last 1
-        if ($joined -and $joined.Line -match '^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)') {
-            if ([datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', $null) -lt $startedAt) { $joined = $null }
-        }
-    } while (-not $joined -and $t -lt 40)
-    if (-not $joined) { return $false }
-    Start-Sleep -Seconds 45   # the guest's world settles (his item copies, the look, the spawn)
-    return $true
-}
+# starting and stopping both copies (12-31: shared with stage.ps1)
+. (Join-Path $PSScriptRoot 'games.ps1')
 function CrashLines($who) {
     $n = Join-Path $W[$who] 'plugins\CoopNative.log'
     if (-not (Test-Path $n)) { return '' }
@@ -85,6 +49,8 @@ if ($Kit) {
 } else { Say 'settings: the test copies'' own inis' }
 
 try {
+    # (12-31) -Stage <name>: the starting saves (and mark) of that stage, tools\stage.ps1 use
+    if ($Stage) { & powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\tools\stage.ps1" use $Stage | ForEach-Object { Say $_ } }
     $list = $Scenarios -split ','
     StopGames
     if (-not (StartGames)) { Note 'FAIL  start: the guest did not join within 4 minutes'; throw 'no join' }

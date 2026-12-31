@@ -3247,6 +3247,16 @@ typedef struct { ULONGLONG t; unsigned char l, hi; } sw_sample;
 static sw_sample g_sw_ring[SW_RING];
 static volatile LONG g_sw_n;
 static void sw_dump(const char *tag);
+// (12-31) frame recorder (frame_rec=1, test copies): small copies of the captured pictures, for looking at what happened
+#define FR_W 480
+#define FR_H 270
+#define FR_RING 64
+static unsigned char *g_fr_buf;              // FR_RING frames of FR_W x FR_H x 3 (BGR), allocated when the recorder is first on
+static ULONGLONG g_fr_t[FR_RING];
+static volatile LONG g_fr_n;
+static char g_fr_req_tag[48]; static volatile LONG g_fr_req_secs, g_fr_req_kind;   // 1 = write the last seconds, 2 = record forward
+static CRITICAL_SECTION g_fr_lock; static volatile LONG g_fr_lock_init;
+static void fr_request(int kind, const char *args);
 static void chestbtn_cmd(const char *args);
 static void fcbcguard_cmd(uintptr_t a);
 static int g_tg_ini;   // table_guard=1
@@ -3335,6 +3345,10 @@ static void run_command(char *buf) {
         logf_("unfade requested for component 0x%llX (%.1f s)", a, ut);
     } else if (strncmp(buf, "screendump ", 11) == 0) {
         sw_dump(buf + 11);
+    } else if (strncmp(buf, "framedump ", 10) == 0) {
+        fr_request(1, buf + 10);
+    } else if (strncmp(buf, "framerec ", 9) == 0) {
+        fr_request(2, buf + 9);
     } else if (strncmp(buf, "tpdump", 6) == 0) {
         tp_tokens(0);
     } else if (strncmp(buf, "tpfree", 6) == 0) {
@@ -5176,6 +5190,83 @@ static int sw_mean(HWND h, HDC mdc, HBITMAP *bmp, void **bits, int *bw, int *bh,
     return (int)(sum / (unsigned long long)n);
 }
 static int sw_at(LONG i) { return g_sw_ring[i % SW_RING].l; }
+static void fr_lock(void) {
+    if (InterlockedCompareExchange(&g_fr_lock_init, 1, 0) == 0) { InitializeCriticalSection(&g_fr_lock); InterlockedExchange(&g_fr_lock_init, 2); }
+    while (g_fr_lock_init != 2) Sleep(0);
+    EnterCriticalSection(&g_fr_lock);
+}
+static void fr_request(int kind, const char *args) {
+    char tag[48] = ""; int secs = kind == 1 ? 15 : 20, j = 0;
+    for (const char *q = args; *q && *q != ' ' && j < 40; q++) if ((*q >= '0' && *q <= '9') || (*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z') || *q == '-' || *q == '_') tag[j++] = *q;
+    tag[j] = 0;
+    const char *sp = strchr(args, ' ');
+    if (sp) { int v = atoi(sp + 1); if (v > 0 && v <= 120) secs = v; }
+    if (!j) snprintf(tag, sizeof tag, "x");
+    fr_lock();
+    snprintf(g_fr_req_tag, sizeof g_fr_req_tag, "%s", tag);
+    g_fr_req_secs = secs; g_fr_req_kind = kind;
+    LeaveCriticalSection(&g_fr_lock);
+    logf_("frame recorder: %s %s (%d s) asked for", kind == 1 ? "the last seconds as" : "recording forward into", tag, secs);
+}
+static void fr_write_bmp(const char *dir, ULONGLONG t, const unsigned char *px) {
+    SYSTEMTIME st; GetLocalTime(&st);
+    long long nowms = ((st.wHour * 60LL + st.wMinute) * 60LL + st.wSecond) * 1000LL + st.wMilliseconds;
+    long long ms = nowms - (long long)(GetTickCount64() - t);
+    if (ms < 0) ms += 86400000LL;
+    char path[MAX_PATH + 96];
+    snprintf(path, sizeof path, "%s\\%02lld%02lld%02lld-%03lld.bmp", dir, ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    unsigned int row = FR_W * 3, img = row * FR_H;
+    unsigned char h[54] = {'B', 'M'};
+    unsigned int fsz = 54 + img;
+    memcpy(h + 2, &fsz, 4); h[10] = 54; h[14] = 40;
+    int w = FR_W, hh = FR_H; memcpy(h + 18, &w, 4); memcpy(h + 22, &hh, 4);
+    h[26] = 1; h[28] = 24; memcpy(h + 34, &img, 4);
+    fwrite(h, 1, 54, f);
+    for (int y = FR_H - 1; y >= 0; y--) fwrite(px + (size_t)y * row, 1, row, f);   // BMP rows go bottom-up
+    fclose(f);
+}
+static char g_fr_dir[MAX_PATH + 64]; static ULONGLONG g_fr_until;   // recording forward (sw_thread only)
+static void fr_take(const unsigned char *bits, int bw, int bh, ULONGLONG now) {
+    if (!g_fr_buf) { g_fr_buf = (unsigned char *)malloc((size_t)FR_RING * FR_W * FR_H * 3); if (!g_fr_buf) return; }
+    LONG i = g_fr_n % FR_RING;
+    unsigned char *dst = g_fr_buf + (size_t)i * FR_W * FR_H * 3;
+    for (int y = 0; y < FR_H; y++) {
+        const unsigned char *src = bits + (size_t)(y * bh / FR_H) * (size_t)bw * 4;
+        unsigned char *d = dst + (size_t)y * FR_W * 3;
+        for (int x = 0; x < FR_W; x++) { const unsigned char *q = src + (size_t)(x * bw / FR_W) * 4; d[0] = q[0]; d[1] = q[1]; d[2] = q[2]; d += 3; }
+    }
+    g_fr_t[i] = now;
+    InterlockedIncrement(&g_fr_n);
+    // a request from the command file: done here, on this thread (writing frames must not stall the game thread)
+    int kind = 0, secs = 0; char tag[48] = "";
+    if (g_fr_req_kind) {
+        fr_lock();
+        kind = (int)g_fr_req_kind; secs = (int)g_fr_req_secs; snprintf(tag, sizeof tag, "%s", g_fr_req_tag); g_fr_req_kind = 0;
+        LeaveCriticalSection(&g_fr_lock);
+    }
+    if (kind) {
+        char dir[MAX_PATH + 64];
+        snprintf(dir, sizeof dir, "%sframes", g_dir); CreateDirectoryA(dir, NULL);
+        snprintf(dir, sizeof dir, "%sframes\\%s", g_dir, tag); CreateDirectoryA(dir, NULL);
+        if (kind == 1) {
+            int n = 0; LONG have = g_fr_n < FR_RING ? g_fr_n : FR_RING;
+            for (LONG k = g_fr_n - have; k < g_fr_n; k++) {
+                LONG r = k % FR_RING;
+                if (now - g_fr_t[r] <= (ULONGLONG)secs * 1000ULL) { fr_write_bmp(dir, g_fr_t[r], g_fr_buf + (size_t)r * FR_W * FR_H * 3); n++; }
+            }
+            logf_("frame recorder: %d frame(s) of the last %d s -> %s", n, secs, dir);
+        } else {
+            snprintf(g_fr_dir, sizeof g_fr_dir, "%s", dir); g_fr_until = now + (ULONGLONG)secs * 1000ULL;
+            logf_("frame recorder: recording into %s for %d s", dir, secs);
+        }
+    }
+    if (g_fr_until) {
+        if (now <= g_fr_until) fr_write_bmp(g_fr_dir, now, dst);
+        else { g_fr_until = 0; logf_("frame recorder: recording into %s done", g_fr_dir); }
+    }
+}
 // our game window: the largest visible top-level window of our process without an owner (12-31: not by its class: the window class
 // is not "UnrealWindow" here, and inside the Sandboxie box it carries the box's prefix; the IME helper windows are left out by size)
 static BOOL CALLBACK sw_find_window(HWND h, LPARAM lp) {
@@ -5192,7 +5283,7 @@ static BOOL CALLBACK sw_find_window(HWND h, LPARAM lp) {
 static DWORD WINAPI sw_thread(LPVOID unused) {
     (void)unused;
     HWND h = NULL; HDC mdc = NULL; HBITMAP bmp = NULL; void *bits = NULL;
-    int bw = 0, bh = 0, on = 0, state = -1, fails = 0, cost_n = 0, bright = 0, peak = 0;
+    int bw = 0, bh = 0, on = 0, state = -1, fails = 0, cost_n = 0, bright = 0, peak = 0, rec_on = 0, watch_on = 0;
     ULONGLONG read_at = 0, state_at = 0, bright_at = 0, cost_sum = 0;
     LONG last_old = -1;        // ring index of the last sample still in the old state
     LONG pend_from = -1;       // a change to a picture, judged 0.6 s later
@@ -5203,13 +5294,17 @@ static DWORD WINAPI sw_thread(LPVOID unused) {
         if (now - read_at >= 3000) {
             read_at = now;
             static char ini[32768];
-            int want = read_small_file("CoopNative.ini", ini, sizeof ini) && strstr(ini, "\nscreen_watch=1") != NULL;
+            int have = read_small_file("CoopNative.ini", ini, sizeof ini);
+            int rec = have && strstr(ini, "\nframe_rec=1") != NULL;
+            if (rec != rec_on) { rec_on = rec; logf_("frame recorder: %s", rec ? "on (the last 15 s of small frames kept; framedump / framerec write them)" : "off"); }
+            watch_on = have && strstr(ini, "\nscreen_watch=1") != NULL;
+            int want = watch_on || rec_on;
             if (want != on) {
                 on = want; state = -1; state_at = 0; pend_from = -1; bright = 0;
                 char sp[MAX_PATH + 40];
                 snprintf(sp, sizeof sp, "%sCoopNative.screen", g_dir);
                 DeleteFileA(sp);
-                logf_("screen watch: %s", on ? "on (our window's brightness, 10 times a second, log only)" : "off");
+                logf_("screen watch: %s", on ? (watch_on ? "on (our window's brightness, 10 times a second, log only)" : "copies of our window for the frame recorder only") : "off");
             }
         }
         if (!on) continue;
@@ -5228,6 +5323,8 @@ static DWORD WINAPI sw_thread(LPVOID unused) {
             if (++fails == 1 || fails % 600 == 0) logf_("screen watch: no copy of our window (%s)", l == -2 ? "PrintWindow failed" : "no picture size");
             continue;
         }
+        if (rec_on && bits) fr_take((const unsigned char *)bits, bw, bh, now);
+        if (!watch_on) continue;
         LONG i = InterlockedIncrement(&g_sw_n) - 1;
         g_sw_ring[i % SW_RING].t = now; g_sw_ring[i % SW_RING].l = (unsigned char)l; g_sw_ring[i % SW_RING].hi = (unsigned char)hi;
         cost_sum += c1 - c0; cost_n++;

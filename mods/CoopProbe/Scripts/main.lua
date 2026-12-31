@@ -814,7 +814,7 @@ end
 -- never reset - until the host killed it alone; the rests did not count either, as they never do during a boss fight). Our character dies
 -- in a boss fight with nobody else alive -> CoopNative makes the death respawn reload the area like a rest (single player resets the
 -- boss that way), and once we stand again every guest comes back beside us.
-lostFightAt, lostFightArea, reviveDue, lostFightFor = nil, false, nil, nil
+lostFightAt, lostFightArea, reviveDue, lostFightFor, lostFightStoodAt = nil, false, nil, nil, nil
 function lostFightCheck(p, helper)
     local gs = appGS()
     if not (valid(gs) and try(function() return gs.Role end) == 3) then return end
@@ -833,7 +833,14 @@ end
 function lostFightTick()
     if lostFightArea then
         local gs = appGS()
-        if valid(gs) and try(function() return gs.BossAreaState end) ~= 2 then lostFightArea = false; log("lost boss fight: the boss area is reset") end
+        if valid(gs) and try(function() return gs.BossAreaState end) ~= 2 then lostFightArea = false; lostFightStoodAt = nil; log("lost boss fight: the boss area is reset")
+        elseif lostFightStoodAt and os.clock() - lostFightStoodAt > 10 then
+            -- (12-31, I-23) the game took the co-op respawn for our death: nothing reloads the area, the fight stays on
+            lostFightStoodAt = nil
+            local st = {}
+            for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do if valid(q) and not name(q):find("Default__", 1, true) then st[#st + 1] = unstuckState(q) end end
+            log("lost boss fight: NOT reset 10 s after our respawn (the game took the co-op respawn, no area reload) | " .. table.concat(st, " | "))
+        end
     end
     if reviveDue and (not rrState or os.clock() - reviveDue.at > 60) and os.clock() - reviveDue.at > 1 then
         local why = reviveDue.why
@@ -858,6 +865,7 @@ function lostFightTick()
     if valid(p) and name(p):find("BP_Player", 1, true) and try(function() return helper:IsDeath(p) end) ~= true and os.clock() - lostFightAt > 3 then
         lostFightAt = nil
         reviveDue = { why = "after the lost boss fight", at = os.clock() }
+        lostFightStoodAt = os.clock()
     end
 end
 -- Death notices (12-10, owner: "the distress signal isnt actually lost. the message is wrong because it assumes native behavior"): the
@@ -3715,6 +3723,55 @@ end
 function testCommand(c)
     if c == "uidump" then uiDump(); return end
     if c == "t_mark" then jkMarkWant[#jkMarkWant + 1] = { from = "the test command t_mark" }; return end
+    if c:find("^t_move") then
+        -- (12-31, cutscene benchmark) t_move <seconds> [yaw]: our character tries to walk (the game's own movement input, as a player
+        -- holding the stick) for that long, in the direction its camera looks (or the given yaw); logged with how far it really went.
+        -- Used during the other PC's scenes: does our character move, and does it show in their shot
+        local secs, yaw = c:match("^t_move%s+([%d.]+)%s*(%-?[%d.]*)")
+        local p = valid(me) and me or nil
+        if not p then
+            -- (12-31 Ridge run: during the host's scenes the guest's controller has no character, so a player's input cannot move it)
+            local own = 0
+            for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do if valid(q) and try(function() return q:IsLocallyControlled() end) == true then own = own + 1 end end
+            log("test: move: done, no character on our controller now (a scene holds it: our input cannot move us; locally controlled characters " .. own .. ")")
+            return
+        end
+        tcMove = { p = p, untilT = os.clock() + (tonumber(secs) or 3), yaw = tonumber(yaw), from = loc, n = name(p) }
+        log(string.format("test: move: %s tries to walk for %.1f s%s", name(p), tonumber(secs) or 3, tcMove.yaw and (", yaw " .. tcMove.yaw) or " (camera direction)"))
+        return
+    end
+    if c == "t_skip" then
+        -- (12-31) the game's own scene skip (the skip prompt's RequestSkipEvent; the host's is relayed to the guests like a press)
+        local comp = FindFirstOf("SkipEventUIComponent")
+        local ok, e = false, "no SkipEventUIComponent"
+        if valid(comp) then ok, e = pcall(function() comp:RequestSkipEvent() end) end
+        log("test: skip: " .. (ok and "RequestSkipEvent done" or ("ERROR " .. tostring(e):sub(1, 120))) .. " (" .. jkSceneName() .. ")")
+        return
+    end
+    if c == "t_skipmem" then
+        -- (12-31) the game's own memory skip (MuseumUtilityManager:SkipCurrentMuseum, what the skip press inside a memory does)
+        local mm = StaticFindObject("/Script/Extensions.Default__MuseumUtilityManager")
+        local gs = appGS()
+        local ok, e = false, "no MuseumUtilityManager"
+        if valid(mm) and valid(gs) then ok, e = pcall(function() mm:SkipCurrentMuseum(gs) end) end
+        log("test: skipmem: " .. (ok and "SkipCurrentMuseum done" or ("ERROR " .. tostring(e):sub(1, 120))) .. ", in a memory " .. tostring(valid(FindFirstOf("MuseumUtilityActor"))))
+        return
+    end
+    if c:find("^t_flag") then
+        -- (12-31, stages) t_flag <symbol> [1|0]: a story flag on our PC through the game's own setter (as CoopProgress does), logged
+        -- before and after; the other PCs follow the host's flags through CoopProgress when it is on
+        local sym, v = c:match("^t_flag%s+(%S+)%s*(%d?)")
+        if not sym then log("test: flag: usage t_flag <symbol> [1|0]"); return end
+        local on = v ~= "0"
+        local sm = StaticFindObject("/Script/Extensions.Default__AppSaveManager")
+        local ctx = valid(me) and me or localPC()
+        local was = valid(sm) and try(function() return sm:CheckGameProgress(sym, ctx) end)
+        local ok, er = false, "no save manager"
+        if valid(sm) then ok, er = pcall(function() sm:SetGameProgress(sym, ctx, on) end) end
+        local now = valid(sm) and try(function() return sm:CheckGameProgress(sym, ctx) end)
+        log(string.format("test: flag: %s %s -> %s (asked %s)%s", sym, tostring(was), tostring(now), tostring(on), ok and "" or (" ERROR " .. tostring(er):sub(1, 100))))
+        return
+    end
     if c:find("^t_jank") then pcall(jkReport, c); return end
     local me, loc = tcMe()
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
@@ -3947,14 +4004,23 @@ function testCommand(c)
             if mm ~= mm0 then return "our movement mode " .. tostring(mm0) .. " -> " .. tostring(mm) .. " (on the ladder)" end
             return nil
         end)
-    elseif c == "t_wipe" then
-        -- host: every player character dies through the game's own death path (a full wipe), ours last
+    elseif c:find("^t_wipe") then
+        -- host: every player character dies through the game's own death path (a full wipe), ours last. (12-31) "t_wipe <s>": the
+        -- guests now, ours s seconds later (I-23: a guest's true death moments before ours left the fight on for good)
+        local later = tonumber(c:match("^t_wipe%s+([%d.]+)"))
         local list, mine = {}, nil
         for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
             if valid(p) and not name(p):find("Default__", 1, true) and try(function() return helper:IsDeath(p) end) ~= true then
                 if p == me or (valid(me) and name(p) == name(me)) then mine = p else list[#list + 1] = p end
             end
         end
+        -- (12-31) the AI partners first (ActionNPC_*): Louis revived the host twice in the 09:35 run, so the wipe never happened
+        local partners = {}
+        for _, q in ipairs(FindAllOf("Character") or {}) do
+            if valid(q) and name(q):find("^ActionNPC_") and try(function() return helper:IsDeath(q) end) ~= true then partners[#partners + 1] = q end
+        end
+        for i = #partners, 1, -1 do table.insert(list, 1, partners[i]) end
+        if mine and later then tcWipeHost = { p = mine, at = os.clock() + later }; mine = nil end
         if mine then list[#list + 1] = mine end
         local done = {}
         for _, p in ipairs(list) do
@@ -3962,7 +4028,7 @@ function testCommand(c)
             done[#done + 1] = name(p) .. (ok and "" or " (ERROR)")
         end
         log("test: wipe: " .. #done .. " player character(s) sent to their death: " .. table.concat(done, ", ") ..
-            " | boss area state " .. tostring(try(function() return appGS().BossAreaState end)))
+            (tcWipeHost and string.format(" (ours in %.1f s)", later) or "") .. " | boss area state " .. tostring(try(function() return appGS().BossAreaState end)))
     elseif c == "t_state" then
         -- one line a script can check: role, boss area state, our character, every player's health
         local hp = {}
@@ -3990,6 +4056,12 @@ tcItemCheck, tcLadderCheck = nil, nil
 function tcDelayedChecks()
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local me = try(function() return localPC().Pawn end)
+    if tcWipeHost and os.clock() >= tcWipeHost.at then
+        local w = tcWipeHost
+        tcWipeHost = nil
+        local ok = valid(w.p) and pcall(function() helper:RequestTryExecuteDeath(w.p, w.p, 0, false, true) end)
+        log("test: wipe: our " .. name(w.p) .. " sent to its death now " .. (ok and "ok" or "(ERROR or gone)"))
+    end
     local r = tcItemCheck
     if r and r.press and os.clock() >= r.press then
         r.press = nil
@@ -9541,9 +9613,14 @@ local function keepDying(rested)
     end
     -- host: after a true death the dying pawn could still be revived by the partner (IsNeverRevive is not asked, session 8) and it
     -- has dissolved anyway: remove it 3 s after the true death; the guest spectates without a pawn until our next rest
+    -- (12-31, I-23 = Levarh #6 point 1) also while a lost boss fight is handled: our own death empties the protect list ("0"), so a
+    -- guest whose true death came moments before ours kept his body until we had respawned. The game decides our death's path ~4 s
+    -- after it: with his body still there it took the co-op respawn (no area reload: the fight stayed on for good); with nobody else
+    -- there it takes the single-player one (coop_keep holds the end of co-op), which reloads the area and resets the boss
     local td, tdSrc = trueDeadAddr()
     if not td then tdSeen = {} end
-    if isHost and td and line ~= "0" then
+    -- (lostfight_body=0 in CoopNative.ini switches this part off)
+    if isHost and td and (line ~= "0" or (lostFightArea == true and not iniHas("lostfight_body=0"))) then
         for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
             local a = valid(p) and name(p) ~= name(mine) and try(function() return p:GetAddress() end)
             if a and a == td then
@@ -15453,7 +15530,26 @@ function tcWalkTick()
             l and tcDist(l, w.al) / 100 or -1, w.an, l and tcWallInfo(l, act) or "-", tostring(valid(gs) and try(function() return gs.BossAreaState end))))
     end
 end
-coopLoopGT(50, function() if tcWalk then tcWalkTick() end end)
+coopLoopGT(50, function() if tcWalk then tcWalkTick() end; if tcMove then pcall(tcMoveTick) end end)
+function tcMoveTick()
+    local m = tcMove
+    local p = valid(m.p) and m.p or try(function() return localPC().Pawn end)
+    if os.clock() >= m.untilT or not valid(p) then
+        tcMove = nil
+        local l = valid(p) and try(function() return p:K2_GetActorLocation() end)
+        local d = (l and m.from) and math.sqrt((l.X - m.from.X) ^ 2 + (l.Y - m.from.Y) ^ 2) / 100 or -1
+        log(string.format("test: move: done, %s %s %.1f m from where it started", m.n, valid(p) and name(p) ~= m.n and ("(now " .. name(p) .. ")") or "", d))
+        return
+    end
+    local yaw = m.yaw
+    if not yaw then
+        local cm = try(function() return localPC().PlayerCameraManager end)
+        local r = valid(cm) and try(function() return cm:GetCameraRotation() end)
+        yaw = r and r.Yaw or 0
+    end
+    local y = math.rad(yaw)
+    pcall(function() p:AddMovementInput({ X = math.cos(y), Y = math.sin(y), Z = 0 }, 1.0, false) end)
+end
 
 -- ---- Jank watch and marks (12-31, owner: "go ahead with the jank measuring and the mark key") ----
 -- jank_watch=1 (test copies; log only, nothing on the screen). Every 50 ms on the game thread, every player character this PC shows:
@@ -15476,7 +15572,7 @@ JK_RING = 400
 jkChars, jkList, jkListAt, jkHostAddr, jkRing, jkRingN, jkLines = {}, {}, -10, nil, {}, 0, {}
 jkCtx, jkCtxAt, jkOurAddr, jkLoading, jkCam, jkMem, jkSeq, jkSlowAt = "the start", os.clock(), nil, nil, nil, nil, nil, -10
 jkWatch, jkWatchAt, jkScreen, jkScreenAt, jkFloorErr, jkFlip, jkOn, jkIniAt, jkCamLoc = {}, -10, nil, -10, nil, false, false, -10, nil
-jkCount, jkCountFrom, jkMarkN, jkMarksDone, jkMarkWant, jkMarkFileAt, jkCamCutAt = {}, os.clock(), 0, {}, {}, -10, -10
+jkCount, jkCountFrom, jkMarkN, jkMarksDone, jkMarkWant, jkMarkFileAt, jkCamCutAt, jkScene, tcMove = {}, os.clock(), 0, {}, {}, -10, -10, nil, nil
 os.remove(WIN64 .. "\\plugins\\CoopNative.mark")
 function jkEvent(what) jkCtx, jkCtxAt = what, os.clock() end
 function jkSince(at, what) return string.format("%s +%.1f s", what or jkCtx, os.clock() - (at or jkCtxAt)) end
@@ -15606,6 +15702,7 @@ function jkCharTick(now)
                 c.z = l.Z
                 if now - e.t0 >= 3 and not e.early then jkAirEnd(a, c, now, true) end
             elseif c.air then c.z = l.Z; jkAirEnd(a, c, now) end
+            if jkScene then pcall(jkSceneTick, now, a, c, l, vis, dt) end
             c.x, c.y, c.z, c.t, c.vis, c.mode, c.fd = l.X, l.Y, l.Z, now, vis, mode, fd
         end
     end
@@ -15628,7 +15725,17 @@ function jkCtxTick(now)
     -- not seen moving
     if cam ~= jkCam or (cl and jkCamLoc and (cl.X - jkCamLoc.X) ^ 2 + (cl.Y - jkCamLoc.Y) ^ 2 + (cl.Z - jkCamLoc.Z) ^ 2 > 500 * 500) then jkCamCutAt = now end
     jkCamLoc = cl
-    if cam ~= jkCam then if jkCam ~= nil then jkEvent(cam and "our camera back on our character" or "a scene took our camera") end; jkCam = cam end
+    if cam ~= jkCam then
+        if jkCam ~= nil then
+            jkEvent(cam and "our camera back on our character" or "a scene took our camera")
+            if cam then pcall(jkSceneEnd, now) else pcall(jkSceneStart, now) end
+        end
+        jkCam = cam
+    end
+    if jkScene and valid(pcm) then
+        local rot = try(function() return pcm:GetCameraRotation() end)
+        if rot and cl then jkScene.cl, jkScene.rot = cl, rot end
+    end
     if now - jkSlowAt >= 0.5 then
         jkSlowAt = now
         local mem = valid(FindFirstOf("MuseumUtilityActor"))
@@ -15641,6 +15748,59 @@ function jkCtxTick(now)
         local f = io.open(WIN64 .. "\\plugins\\CoopNative.screen", "r")
         if f then jkScreen = tonumber(f:read("l") or ""); f:close() else jkScreen = nil end
     end
+end
+-- (12-31, owner: the guest's own character showing or moving in the host's cutscene; "other abnormalities should be counted and called
+-- out too") scene watch: while a scene has our camera, which player characters are in the shot (shown, within 40 m, within 40 degrees
+-- of the camera's direction), for how long and how far they move in it. One "scene watch:" line per character when the camera comes
+-- back; another player's character in the shot, or ours moving in it, is a "jank: in scene" line. With frame_rec=1 the first 20 s of
+-- every scene are recorded (plugins\frames\scene-<time>-<host|guest>\, tools\frames.py for contact sheets).
+function jkSceneName()
+    for _, sp in ipairs(FindAllOf("LevelSequencePlayer") or {}) do
+        if valid(sp) and try(function() return sp:IsPlaying() end) then
+            local sq = try(function() return sp.Sequence end)
+            if valid(sq) then return name(sq) end
+        end
+    end
+    return "?"
+end
+function jkSceneStart(now)
+    local who = grRoleNow() == 1 and "guest" or "host"
+    jkScene = { at = now, chars = {}, name = jkSceneName(), tag = "scene-" .. os.date("%H%M%S") .. "-" .. who }
+    if iniHas("frame_rec=1") then
+        local c = io.open(WIN64 .. "\\plugins\\CoopNative.cmd", "a")
+        if c then c:write("framerec " .. jkScene.tag .. " 20\n"); c:close() end
+    end
+    log("scene watch: a scene took our camera (" .. jkScene.name .. ")" .. (iniHas("frame_rec=1") and (", frames -> plugins\\frames\\" .. jkScene.tag) or ""))
+end
+function jkSceneTick(now, a, c, l, vis, dt)
+    local sc = jkScene
+    if not sc or not sc.cl or not sc.rot or not dt then return end
+    local dx, dy, dz = l.X - sc.cl.X, l.Y - sc.cl.Y, l.Z - sc.cl.Z
+    local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+    local p, y = math.rad(sc.rot.Pitch or 0), math.rad(sc.rot.Yaw or 0)
+    local fx, fy, fz = math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), math.sin(p)
+    local inShot = vis and d > 1 and d < 4000 and (dx * fx + dy * fy + dz * fz) / d > 0.766
+    if not inShot then return end
+    local e = sc.chars[a]
+    if not e then e = { n = c.n, who = jkWho(a), shot = 0, moved = 0, first = now }; sc.chars[a] = e end
+    e.shot = e.shot + dt
+    if c.x then e.moved = e.moved + math.sqrt((l.X - c.x) ^ 2 + (l.Y - c.y) ^ 2 + (l.Z - c.z) ^ 2) end
+end
+function jkSceneEnd(now)
+    local sc = jkScene
+    jkScene = nil
+    if not sc then return end
+    local n = 0
+    for a, e in pairs(sc.chars) do
+        if e.shot >= 0.3 then
+            n = n + 1
+            local line = string.format("%s %s in the shot %.1f s of the scene's %.1f s (from +%.1f s), moved %.1f m in it", e.who, e.n, e.shot, now - sc.at,
+                e.first - sc.at, e.moved / 100)
+            log("scene watch: " .. sc.name .. ": " .. line)
+            if e.who ~= "our" or e.moved > 100 then jkLine("in scene", sc.name .. ": " .. line, string.format("a scene took our camera +%.1f s", e.first - sc.at)) end
+        end
+    end
+    log(string.format("scene watch: %s ended after %.1f s, %d player character(s) in its shot%s", sc.name, now - sc.at, n, iniHas("frame_rec=1") and (" (frames: plugins\\frames\\" .. sc.tag .. ")") or ""))
 end
 function jkRingAdd(now)
     local parts = {}
@@ -15680,7 +15840,8 @@ function jkMark(tag, from)
         f:close()
     end
     local c = io.open(WIN64 .. "\\plugins\\CoopNative.cmd", "a")
-    if c then c:write("screendump " .. tag .. "\n"); c:close() end
+    -- (12-31) with frame_rec=1 CoopNative also writes the last 15 s of small frames to plugins\frames\<tag>\
+    if c then c:write("screendump " .. tag .. "\n"); if iniHas("frame_rec=1") then c:write("framedump " .. tag .. " 15\n") end; c:close() end
     if role == 3 then pcall(fsToGuests, "CoopMark:" .. tag)
     elseif role == 1 and ours then
         local ok = pcall(fsToHost, 35, tonumber(tag:sub(1, 6)) or 0)
@@ -15691,7 +15852,7 @@ end
 function jkReport(c)
     if c:find("reset", 1, true) then jkCount, jkCountFrom = {}, os.clock(); log("test: jank: counts reset"); return end
     local parts = {}
-    for _, k in ipairs({ "hover", "fall", "pop", "flash" }) do parts[#parts + 1] = k .. " " .. (jkCount[k] or 0) end
+    for _, k in ipairs({ "hover", "fall", "pop", "flash", "in scene" }) do parts[#parts + 1] = k .. " " .. (jkCount[k] or 0) end
     log(string.format("test: jank: %s in %.0f s (watch %s)", table.concat(parts, ", "), os.clock() - jkCountFrom, jkOn and "on" or "off"))
 end
 function jankTick()

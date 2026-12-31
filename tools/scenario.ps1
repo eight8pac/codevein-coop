@@ -4,7 +4,7 @@
 # a line in that PC's UE4SS.log (written after the step started). The result of every check is PASS or FAIL, and the whole run is
 # written to local\scenario-<name>-<time>.txt next to the log excerpts.
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\scenario.ps1 <scenario>      (join | marks | items | ladder | wipe | bosskill | all)
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\scenario.ps1 <scenario>      (join | marks | items | ladder | wipe | wipe2 | bosskill | ridge | all)
 #
 # The games must be running and the guest must have joined (the script checks that first).
 param([string]$Scenario = 'all')
@@ -189,7 +189,27 @@ function Scenario-Wipe {
     if ($iniOrig -match 'auto_boss_hp1=1') { [System.IO.File]::WriteAllText($hini, ($iniOrig -replace 'auto_boss_hp1=1', 'auto_boss_hp1=0')); Say 'auto_boss_hp1 off for the wipe' }
     try { Wipe-Steps } finally { [System.IO.File]::WriteAllText($hini, $iniOrig) }
 }
-function Wipe-Steps {
+function Scenario-Wipe2 {
+    # (12-31, I-23 = Levarh #6 point 1) two wipes in a row; in the second the guest's true death comes 0.3 s before the host's death
+    # (the order that left the fight on for good: his body was still there when the game chose the host's respawn path)
+    $hini = Join-Path $PC.host.Win64 'plugins\CoopNative.ini'
+    $iniOrig = [System.IO.File]::ReadAllText($hini)
+    if ($iniOrig -match 'auto_boss_hp1=1') { [System.IO.File]::WriteAllText($hini, ($iniOrig -replace 'auto_boss_hp1=1', 'auto_boss_hp1=0')); Say 'auto_boss_hp1 off for the wipes' }
+    try {
+        Say '---- first wipe ----'
+        Wipe-Steps 't_wipe' 'first wipe: '
+        Step 'host' 't_mark' 'MARK \S+ \(' 15 | Out-Null
+        Start-Sleep -Seconds 8
+        Say '---- second wipe (the guest 0.3 s before the host) ----'
+        $from = LogLen 'host'
+        Wipe-Steps 't_wipe 0.3' 'second wipe: '
+        $nr = NewLines 'host' $from | Where-Object { $_ -match 'lost boss fight: NOT reset' } | Select-Object -First 1
+        Check 'second wipe: no "NOT reset" warning' (-not $nr) "$nr"
+        # a mark on both PCs: the last 15 s of readings and (frame_rec=1) frames, for the review
+        Step 'host' 't_mark' 'MARK \S+ \(' 15 | Out-Null
+    } finally { [System.IO.File]::WriteAllText($hini, $iniOrig) }
+}
+function Wipe-Steps([string]$wipeCmd = 't_wipe', [string]$tag = '') {
     $jf = JankFrom
     Step 'host' 'tp' 'tp \(' 15 | Out-Null
     Start-Sleep -Seconds 3
@@ -207,8 +227,8 @@ function Wipe-Steps {
     Say "walk-in: host $wk / guest $gw"
     NewLines 'guest' $gfrom | Where-Object { $_ -match 'test: walkin: (blocked|moving again|our character is now)' } |
         ForEach-Object { Say ("  guest walk: " + ($_ -replace '^\[[^\]]*\]\s*', '')) }
-    Check 'host walked into the arena' ($wk -match '\((inside the arena|at the arena)') "$wk"
-    Check 'guest walked into the arena after the host' ($gw -match '\((inside the arena|at the arena)') "$gw"
+    Check ($tag + 'host walked into the arena') ($wk -match '\((inside the arena|at the arena)') "$wk"
+    Check ($tag + 'guest walked into the arena after the host') ($gw -match '\((inside the arena|at the arena)') "$gw"
     # then the fight (lines since the walk-in count: it may have started while the guest walked); with the wall watch on, the fight
     # is the arena's phase 1+, else BossAreaState All; up to 5 minutes, the story scenes met on the way are logged
     $wallWatch = (Get-Content (Join-Path $PC['host'].Win64 'plugins\CoopNative.ini') -Raw) -match '(?m)^boss_wall_watch=1'
@@ -218,27 +238,27 @@ function Wipe-Steps {
     Say "story scenes on the way: $($scenes -join ', ')"
     if (-not $fight) {
         $st = NewLines 'host' $from | Where-Object { $_ -match 'CoopProbe\] .*STATE role=3' } | Select-Object -Last 1
-        Check 'boss fight started' $false "no boss=2 within 5 minutes; last: $st"; return
+        Check ($tag + 'boss fight started') $false "no boss=2 within 5 minutes; last: $st"; return
     }
-    Check 'boss fight started' $true "$fight"
+    Check ($tag + 'boss fight started') $true "$fight"
     # EBossAreaState: None 0 / Partial 1 (some players inside) / All 2 (all inside). A guest brought in by a teleport is not
     # counted; one who walked in through the wall should be
     $all = Since 'host' $from 'CoopProbe\] .*STATE role=3 .*boss=2' 20
-    Check 'both players count as inside the arena (BossAreaState All)' ([bool]$all) "$all"
+    Check ($tag + 'both players count as inside the arena (BossAreaState All)') ([bool]$all) "$all"
     $from = LogLen 'host'
-    $w = Step 'host' 't_wipe' 'test: wipe:' 15
+    $w = Step 'host' $wipeCmd 'test: wipe:' 15
     Say "wipe: $w"
     # counted from the wipe (the death screen takes about 33 s before the lost fight is noticed, 12-26); "alive" needs boss=0 so a
     # line from before the deaths cannot count
     if ($all) {
         $lost = Since 'host' $from 'lost boss fight: we died and nobody else is alive' 90
-        Check 'wipe noticed as a lost fight' ([bool]$lost) "$lost"
+        Check ($tag + 'wipe noticed as a lost fight') ([bool]$lost) "$lost"
     }
     $reset = Since 'host' $from 'lost boss fight: the boss area is reset|STATE role=3 .*boss=0' 120
     $alive = Since 'host' $from 'STATE role=3 .*boss=0 .*players=\[[^\]:]*:ok,[^\]:]*:ok\]' 150
     $back = NewLines 'host' $from | Where-Object { $_ -match 'revive: after the lost boss fight|group respawn for .* done|spawn queue: .* done' } | Select-Object -Last 1
-    Check 'boss area reset after the respawn' ([bool]$reset) "$reset"
-    Check 'both players alive again (no softlock)' ([bool]$alive) "$alive"
+    Check ($tag + 'boss area reset after the respawn') ([bool]$reset) "$reset"
+    Check ($tag + 'both players alive again (no softlock)') ([bool]$alive) "$alive"
     Say "the guest came back through: $back"
     Step 'host' 't_state' 'test: state:' 15 | Out-Null
     Step 'guest' 't_state' 'test: state:' 15 | Out-Null
@@ -271,6 +291,86 @@ function Scenario-Marks {
         $sw = FileLines $who 'plugins\CoopNative.log' 0 | Where-Object { $_ -match 'screen watch: (our window|a copy|no copy)' } | Select-Object -First 3
         $sw | ForEach-Object { Say "[$who] $_" }
         Check "screen watch reads the $who's window" ([bool]($sw | Where-Object { $_ -match 'our window \d+x\d+' })) (($sw | Select-Object -First 1) -as [string])
+    }
+}
+function Scenario-Ridge {
+    # (12-31, the cutscene benchmark; start from the stage ridge-preboss) the Ridge boss with the guest: the boss intro, the fight (the
+    # boss at 1 health once the guest is inside; the partner finishes it), the post-boss scene, the memory (skipped twice as the owner
+    # did: first to Mia seeing Nicola, then out), the scene after it. During each scene the guest tries to walk (t_move), as the owner
+    # did in the Ridge tests. The scene watch (who is in the shot, who moves) and the frames of both PCs (frame_rec=1) show whether his
+    # character shows or moves in the host's scenes; every other jank line is listed too. Contact sheets of every recorded scene at the end.
+    $hini = Join-Path $PC.host.Win64 'plugins\CoopNative.ini'
+    $iniOrig = [System.IO.File]::ReadAllText($hini)
+    if ($iniOrig -match 'auto_boss_hp1=1') { [System.IO.File]::WriteAllText($hini, ($iniOrig -replace 'auto_boss_hp1=1', 'auto_boss_hp1=0')) }
+    try { Ridge-Steps $hini $iniOrig } finally { [System.IO.File]::WriteAllText($hini, $iniOrig) }
+}
+function GuestWalksInScene([string]$label, [long]$hfrom, [int]$wait = 60) {
+    # the next scene on the host's PC (its scene watch line), then the guest walks for 6 s
+    $sc = Since 'host' $hfrom 'scene watch: a scene took our camera' $wait
+    if (-not $sc) { Say "  (${label}: no scene on the host within $wait s)"; return $false }
+    Start-Sleep -Seconds 2
+    Step 'guest' 't_move 6' 'test: move: done' 15 | Out-Null
+    return $true
+}
+function Ridge-Steps([string]$hini, [string]$iniOrig) {
+    $jf = JankFrom
+    $hstart = LogLen 'host'; $gstart = LogLen 'guest'
+    Step 'host' 'tp' 'tp \(' 15 | Out-Null
+    Start-Sleep -Seconds 3
+    Step 'host' 'bringspawn' 'spawn queue: bringspawn for .* done' 25 | Out-Null
+    Start-Sleep -Seconds 4
+    $hf = LogLen 'host'
+    $wk = Step 'host' 't_walkin 40' 'test: walkin: (done|FAIL)' 60
+    $intro = GuestWalksInScene 'boss intro' $hf 30
+    $gw = Step 'guest' 't_walkin 150' 'test: walkin: (done|FAIL)' 170
+    Check 'Ridge: host walked into the arena' ($wk -match '\((inside the arena|at the arena)') "$wk"
+    Check 'Ridge: the boss intro played on the host' $intro ''
+    Check 'Ridge: guest walked into the arena after the host' ($gw -match '\((inside the arena|at the arena)') "$gw"
+    [System.IO.File]::WriteAllText($hini, $iniOrig)
+    Say 'auto_boss_hp1 on again: the boss goes to 1 health'
+    $hf = LogLen 'host'
+    $post = GuestWalksInScene 'post-boss scene' $hf 240
+    Check 'Ridge: the boss died and the post-boss scene played' $post ''
+    $mem = Since 'guest' $gstart 'scene relay: host says CoopMemoryStart' 240
+    Check 'Ridge: the memory started for both' ([bool]$mem) "$mem"
+    if ($mem) {
+        Start-Sleep -Seconds 15
+        Step 'guest' 't_move 5' 'test: move: done' 15 | Out-Null
+        $hf = LogLen 'host'
+        Step 'host' 't_skipmem' 'test: skipmem:' 15 | Out-Null
+        $mia = GuestWalksInScene 'memory scene (Mia sees Nicola)' $hf 40
+        Check 'Ridge: the first memory skip played the Mia scene' $mia ''
+        # (12-31 10:05: SkipCurrentMuseum while the Mia scene still played crashed the host's game: the memory level went while its
+        # sequence ran. A player can only skip the scene there.) The scene's own skip first, as a player's press, then the memory's
+        $end = Since 'host' $hf 'scene watch: .* ended after' 20
+        if (-not $end) {
+            Step 'host' 't_skip' 'test: skip:' 15 | Out-Null
+            $end = Since 'host' $hf 'scene watch: .* ended after' 40
+        }
+        Check 'Ridge: the Mia scene ended (by itself or by its skip)' ([bool]$end) "$end"
+        Start-Sleep -Seconds 3
+        $hf = LogLen 'host'
+        Step 'host' 't_skipmem' 'test: skipmem:' 15 | Out-Null
+        $after = GuestWalksInScene 'scene after the memory' $hf 90
+        Check 'Ridge: the second skip left the memory and the next scene played' $after ''
+        Since 'host' $hf 'scene watch: .* ended after' 120 | Out-Null
+    }
+    Start-Sleep -Seconds 5
+    Step 'host' 't_state' 'test: state:' 15 | Out-Null
+    Step 'guest' 't_state' 'test: state:' 15 | Out-Null
+    foreach ($who in 'host', 'guest') {
+        NewLines $who $(if ($who -eq 'host') { $hstart } else { $gstart }) | Where-Object { $_ -match 'scene watch: |test: move: done|test: skip' } |
+            ForEach-Object { Say ("[$who] " + ($_ -replace '^\[[^\]]*\]\s*\[Lua\]\s*\[CoopProbe\]\s*', '')) }
+    }
+    JankReport 'the Ridge run' $jf
+    # contact sheets of every scene recorded in this run, both PCs
+    foreach ($who in 'host', 'guest') {
+        $fd = Join-Path $PC[$who].Win64 'plugins\frames'
+        $tags = NewLines $who $(if ($who -eq 'host') { $hstart } else { $gstart }) | Where-Object { $_ -match 'frames -> plugins\\frames\\(scene-\S+)' } | ForEach-Object { $Matches[1] }
+        foreach ($t in ($tags | Select-Object -Unique)) {
+            $dir = Join-Path $fd $t
+            if (Test-Path $dir) { & python -I "$Root\tools\frames.py" $dir --every 2 | ForEach-Object { Say "[$who] sheet $_" } }
+        }
     }
 }
 # the guest's newest game save in the Sandboxie box (his slot), and where it puts him (savediff --where: the spot, the last Mistle)
@@ -336,8 +436,10 @@ switch ($Scenario) {
     'items'  { Scenario-Items }
     'ladder' { Scenario-Ladder }
     'wipe'   { Scenario-Wipe }
+    'wipe2'  { Scenario-Wipe2 }
     'bosskill' { Scenario-BossKill }
     'marks'  { Scenario-Marks }
+    'ridge'  { Scenario-Ridge }
     'all'    { Scenario-Join; Scenario-Marks; Scenario-Items; Scenario-Ladder; Scenario-Wipe; Scenario-BossKill }
     default  { Say "unknown scenario $Scenario"; exit 1 }
 }
