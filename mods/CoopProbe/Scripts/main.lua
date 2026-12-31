@@ -3723,7 +3723,29 @@ end
 function testCommand(c)
     if c == "uidump" then uiDump(); return end
     if c == "t_mark" then jkMarkWant[#jkMarkWant + 1] = { from = "the test command t_mark" }; return end
+    if c == "t_look" or c == "t_lookown" or c == "t_lookrestore" then
+        local me, loc = tcMe()   -- (12-31) these run before testCommand looks it up
+        -- (12-31, I-33 diagnosis) t_look: what our character and the host's are set to (sex, hair, face rows) and which meshes are
+        -- drawn; t_lookown / t_lookrestore: our kept look on the host's character here (outside a scene), and its own back
+        local lk = jkLook
+        local h = hostCharacter()
+        if c == "t_look" then log("test: look: ours " .. lk(me) .. " || the host's " .. lk(h)); return end
+        local comp = solComp(h)
+        local ca = comp and try(function() return comp:GetAddress() end)
+        if not ca then log("test: look: no host character / look component"); return end
+        if c == "t_lookown" then vmCmd(string.format("lookkeep %X", ca)); vmCmd(string.format("lookown %X %X", ca, solMine())) else vmCmd(string.format("lookrestore %X", ca)) end
+        log("test: look: " .. c .. " sent for the host's " .. name(h))
+        return
+    end
+    if c == "t_stop" then
+        -- (12-31) the scenario's guard stopped the run: our walk-in or move ends now
+        local was = (tcWalk and "walk-in" or "") .. (tcMove and " move" or "")
+        tcWalk, tcMove = nil, nil
+        log("test: stop: " .. (was ~= "" and was or "nothing running") .. " stopped")
+        return
+    end
     if c:find("^t_move") then
+        local me, loc = tcMe()   -- (12-31) these run before testCommand looks it up
         -- (12-31, cutscene benchmark) t_move <seconds> [yaw]: our character tries to walk (the game's own movement input, as a player
         -- holding the stick) for that long, in the direction its camera looks (or the given yaw); logged with how far it really went.
         -- Used during the other PC's scenes: does our character move, and does it show in their shot
@@ -3733,7 +3755,7 @@ function testCommand(c)
             -- (12-31 Ridge run: during the host's scenes the guest's controller has no character, so a player's input cannot move it)
             local own = 0
             for _, q in ipairs(FindAllOf("BP_Player_C") or {}) do if valid(q) and try(function() return q:IsLocallyControlled() end) == true then own = own + 1 end end
-            log("test: move: done, no character on our controller now (a scene holds it: our input cannot move us; locally controlled characters " .. own .. ")")
+            log("test: move: done, no character on our controller now (our input cannot move us; locally controlled characters " .. own .. ")")
             return
         end
         tcMove = { p = p, untilT = os.clock() + (tonumber(secs) or 3), yaw = tonumber(yaw), from = loc, n = name(p) }
@@ -3758,6 +3780,7 @@ function testCommand(c)
         return
     end
     if c:find("^t_flag") then
+        local me, loc = tcMe()   -- (12-31) these run before testCommand looks it up
         -- (12-31, stages) t_flag <symbol> [1|0]: a story flag on our PC through the game's own setter (as CoopProgress does), logged
         -- before and after; the other PCs follow the host's flags through CoopProgress when it is on
         local sym, v = c:match("^t_flag%s+(%S+)%s*(%d?)")
@@ -12720,6 +12743,80 @@ function unstuckTick(world)
     log("unstuck: asked the host's PC to bring us beside the host -> " .. tostring(ok))
     hudNotice("Asking the host's game to bring you over", 3)
 end
+-- Our own character in our scenes (12-31, owner: "each player should see their own character"; I-33). scene_own_look=1 (guest):
+-- while a story scene has our camera, the host's character - the one the scene moves on every PC - wears OUR look on OUR screen:
+-- CoopNative keeps its look ("lookkeep"), applies the copy of ours kept since the join with the component's own look handler, locally
+-- ("lookown"), and puts its look back when the scene ends ("lookrestore"). A new host character in the scene (the boss intro gives
+-- him one) gets ours too; the host's game sending its look again (MulticastParameterSync on that component) is followed by ours
+-- again. Nothing changes on the host's or any other PC: each player sees himself. Log only, no notice.
+solOn, solAt, solComps, solSeqAt, solSeq, solIniAt, solIni, solRedo = false, -10, {}, -10, false, -10, false, {}
+pcall(function()
+    RegisterHook("/Script/Extensions.AvatarCustomizeComponent:MulticastParameterSync", function(ctx)
+        local c = ctx:get()
+        local a = c and try(function() return c:GetAddress() end)
+        if a and solComps[a] then solRedo[a] = true end
+    end)
+end)
+function solComp(p)
+    local c = valid(p) and try(function() return p.AvatarCustomize end) or nil
+    return valid(c) and c or nil
+end
+function solMine()
+    local c = solComp(try(function() return localPC().Pawn end))
+    if c and grRoleNow() == 1 then solMineC = c end
+    return valid(solMineC) and try(function() return solMineC:GetAddress() end) or 0
+end
+function solTick()
+    local now = os.clock()
+    if now - solIniAt >= 2 then solIniAt = now; solIni = iniHas("scene_own_look=1") end
+    if not solIni and not solOn then return end
+    if now - solAt < 0.25 then return end
+    solAt = now
+    solMine()
+    local pc = localPC()
+    local me = valid(pc) and try(function() return pc.Pawn end) or nil
+    local vt = valid(pc) and try(function() return pc:GetViewTarget() end) or nil
+    local ma = valid(me) and try(function() return me:GetAddress() end) or nil
+    local camOff = not ma or not valid(vt) or try(function() return vt:GetAddress() end) ~= ma
+    if now - solSeqAt >= 0.5 then solSeqAt = now; solSeq = unstuckSeqPlaying() end
+    local want = solIni and grRoleNow() == 1 and camOff and solSeq
+    if want then
+        local h = hostCharacter()
+        local comp = solComp(h)
+        local ca = comp and try(function() return comp:GetAddress() end) or nil
+        if ca and not solComps[ca] then
+            solComps[ca] = { c = comp, n = name(h), p = h, mode = try(function() return h.Mesh.AnimationMode end), at = now }
+            vmCmd(string.format("lookkeep %X", ca)); vmCmd(string.format("lookown %X %X", ca, solMine()))
+            log("scene look: the host's " .. name(h) .. " wears our look on our screen for this scene (" .. jkSceneName() .. ")")
+        end
+        -- (12-31 11:05: the swapped character stood frozen through the scene) a new body resets the mesh's animation mode, which takes
+        -- it out of the scene's hands: the scene's mode is noted while it holds it and given back when it is lost
+        for _, e in pairs(solComps) do
+            local mode = valid(e.p) and try(function() return e.p.Mesh.AnimationMode end)
+            if mode == 2 and e.mode ~= 2 then e.mode = 2; log("scene look: " .. e.n .. " is animated by the scene now (" .. jkAnim(e.p) .. ")") end
+            if mode and e.mode == 2 and mode ~= 2 and (e.fix or 0) < 6 and now - e.at > 0.4 then
+                e.fix = (e.fix or 0) + 1
+                local ok, er = pcall(function() e.p.Mesh:SetAnimationMode(2) end)
+                log("scene look: " .. e.n .. " had lost the scene's animation (mode " .. tostring(mode) .. ") -> given back " .. (ok and "ok" or tostring(er):sub(1, 80)) .. ", now " .. jkAnim(e.p))
+            end
+        end
+        for a in pairs(solRedo) do
+            local e = solComps[a]
+            if e and valid(e.c) then
+                vmCmd(string.format("lookkeep %X", a)); vmCmd(string.format("lookown %X %X", a, solMine()))
+                log("scene look: the host's game sent " .. e.n .. "'s look again -> kept, ours on it again")
+            end
+        end
+        solRedo = {}
+        solOn = true
+    elseif solOn then
+        for a, e in pairs(solComps) do
+            if valid(e.c) then vmCmd(string.format("lookrestore %X", a)); log("scene look: the host's " .. e.n .. " back to its own look (the scene is over)")
+            else log("scene look: the host's " .. e.n .. " is gone (nothing to put back)") end
+        end
+        solComps, solOn, solRedo = {}, false, {}
+    end
+end
 -- Guest saving (12-09, owner priority 3 "check the saving of progress/items/character for the guest"; round 12:52: in a whole
 -- session his game asked for no save at all). The game saves at the end of a Mistle rest's fade (native, the rest-fade notice ->
 -- SaveASync, no guest check) and in the Mistle menu's quit (WDT_CheckpointMenu: SaveASync(self, -1), no guest check); a group rest
@@ -14955,6 +15052,7 @@ local function probeCommands()
     if world then pcall(skipHideGuestTick) end
     pcall(bossWatchTick)
     pcall(guestSaveTick)
+    pcall(solTick)
     pcall(bossWallWatchTick)
     if world then pcall(mistleRefreshTick) end
     if world then pcall(chestSyncHost) end
@@ -15650,7 +15748,7 @@ end
 function jkAirEnd(a, c, now, still)
     local e = c.air
     if not still then c.air = nil end
-    if not e or now - e.t0 < 0.25 then return end
+    if not e or now - e.t0 < 0.25 or e.far then return end
     local kind = e.fall and "fall" or "hover"
     if kind == "fall" and e.t0 - e.ctxAt > 5 then return end
     if still then e.early = true end
@@ -15695,7 +15793,11 @@ function jkCharTick(now)
             if jkFloorErr then inAir = mode == 3 else inAir = not (walk and type(fd) == "number" and fd < 50) end
             if vis and inAir and not exempt then
                 local e = c.air
-                if not e then e = { t0 = now, z0 = l.Z, zmin = l.Z, zmax = l.Z, mode = mode, fd = fd, ctx = jkCtx, ctxAt = jkCtxAt }; c.air = e end
+                if not e then
+                    -- (12-31) only near our camera (50 m): the host's old character parked at the world origin is in nobody's picture
+                    local far = jkCamLoc and ((l.X - jkCamLoc.X) ^ 2 + (l.Y - jkCamLoc.Y) ^ 2 + (l.Z - jkCamLoc.Z) ^ 2) > 5000 * 5000
+                    e = { t0 = now, z0 = l.Z, zmin = l.Z, zmax = l.Z, mode = mode, fd = fd, ctx = jkCtx, ctxAt = jkCtxAt, far = far }; c.air = e
+                end
                 if l.Z < e.zmin then e.zmin = l.Z end
                 if l.Z > e.zmax then e.zmax = l.Z end
                 if vz < -150 then e.fall = true end
@@ -15754,6 +15856,37 @@ end
 -- of the camera's direction), for how long and how far they move in it. One "scene watch:" line per character when the camera comes
 -- back; another player's character in the shot, or ours moving in it, is a "jank: in scene" line. With frame_rec=1 the first 20 s of
 -- every scene are recorded (plugins\frames\scene-<time>-<host|guest>\, tools\frames.py for contact sheets).
+-- (12-31, owner: "rely on position and character data on top of visuals") a character's identity as data: the look it is set to and the
+-- meshes really drawn. In a scene every player character is logged with its place every 2 s ("scene data:"), to compare both PCs
+function jkAnim(p)
+    local m = try(function() return p.Mesh end)
+    if not valid(m) then return "?" end
+    local i = try(function() return m.AnimScriptInstance end)
+    return "mode " .. tostring(try(function() return m.AnimationMode end)) .. " by " .. (valid(i) and name(i) or "none")
+end
+function jkLook(p)
+    if not valid(p) then return "none" end
+    local comp = solComp(p)
+    local function rowOf(f) local ok, v = pcall(f); return ok and v and (type(v) == "string" and v or tostring(v:ToString())) or "?" end
+    local sex = valid(comp) and try(function() return comp.Parameter.sex.AppearanceSex end)
+    local hair = valid(comp) and rowOf(function() return comp.Parameter.Hair.MeshRowName end) or "?"
+    local face = valid(comp) and rowOf(function() return comp.Parameter.Face.MeshRowName end) or "?"
+    local hm = valid(comp) and try(function() return name(comp.HairMesh.SkeletalMesh) end) or "?"
+    local fm = valid(comp) and try(function() return name(comp.FaceMesh.SkeletalMesh) end) or "?"
+    local bm = try(function() return name(p.Mesh.SkeletalMesh) end) or "?"
+    return string.format("%s: set sex %s hair %s face %s | drawn body %s hair %s face %s | anim %s", name(p), tostring(sex), hair, face, bm, hm, fm, jkAnim(p))
+end
+function jkSceneData(now)
+    if not jkScene or now - (jkScene.dataAt or -10) < 2 then return end
+    jkScene.dataAt = now
+    for _, p in ipairs(jkList) do
+        local l = valid(p) and try(function() return p:K2_GetActorLocation() end)
+        if l then
+            log(string.format("scene data: %s +%.0f s %s at %.0f,%.0f,%.0f hidden %s %s", jkScene.name, now - jkScene.at, jkWho(try(function() return p:GetAddress() end)),
+                l.X, l.Y, l.Z, tostring(try(function() return p.bHidden end)), jkLook(p)))
+        end
+    end
+end
 function jkSceneName()
     for _, sp in ipairs(FindAllOf("LevelSequencePlayer") or {}) do
         if valid(sp) and try(function() return sp:IsPlaying() end) then
@@ -15876,6 +16009,7 @@ function jankTick()
     if now - jkListAt >= 1 then jkRefresh(now) end
     jkCtxTick(now)
     jkCharTick(now)
+    pcall(jkSceneData, now)
     if now - jkWatchAt >= 2 then jkWatchRefresh(now) end
     jkFlip = not jkFlip
     if jkFlip then jkWatchTick(now) end

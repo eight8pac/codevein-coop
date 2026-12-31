@@ -398,6 +398,113 @@ static void detour_look_sender(void *comp) {
     if (g_look_guest && g_look_saved) { look_send_saved((uintptr_t)comp, "the game's own look sync"); return; }
     g_orig_look_sender(comp);
 }
+// (12-31, owner: "each player should see their own character") our look in our scenes (scene_own_look=1; CoopProbe drives it on a
+// guest): while a scene has his camera, the host's character on HIS screen gets his own look (the copy kept since the join,
+// g_look_saved), applied locally through the component's own handler of the look multicast (vtable +0x438, the call the
+// MulticastParameterSync thunk 0x140A20C90 -> 0x1477F0C60 makes when a look arrives): no RPC, no other PC changes. The character's
+// look before that is kept ("lookkeep <comp>") and put back when the scene ends ("lookrestore <comp>"); "lookown <comp>" applies ours.
+#define LOOK_APPLY_SLOT 0x438
+#define LOOK_KEEP_N 6
+static struct { uintptr_t comp; void *d; uint8_t *refs; } g_look_keep[LOOK_KEEP_N];
+static struct { int op; uintptr_t comp, mine; } g_look_ops[16];
+// The look data names hair, face, eyes ... by table row only; the meshes / textures themselves are references in the component's
+// parameter (+0x140), filled when a character is set up. So the references go with the look: from our own character for ours, from
+// the kept copy for the host's. Offsets inside the parameter from the header dump (58 TSoftObjectPtr, 12 anim classes).
+static const uint16_t LOOK_SOFT[] = { 0x10,0x68,0xD0,0x138,0x168,0x1C0,0x208,0x260,0x290,0x2D8,0x330,0x360,0x398,0x3E0,0x440,0x488,0x4E8,0x530,
+    0x598,0x668,0x6A8,0x6E8,0x718,0x7E8,0x828,0x868,0x898,0x968,0x9A8,0x9E8,0xA18,0xAE8,0xB28,0xB68,0xB98,0xC68,0xCA8,0xCE8,0xD18,0xDE8,0xE28,
+    0xE68,0xE98,0xF68,0xFA8,0xFE8,0x1018,0x10E8,0x1128,0x1168,0x1190,0x11E0,0x1220,0x1260,0x12A0,0x12E0,0x1320,0x1360 };
+static const uint16_t LOOK_CLS[] = { 0x38,0x98,0x100,0x5D0,0x750,0x8D0,0xA50,0xBD0,0xD50,0xED0,0x1050,0x11C0 };
+#define LOOK_PARAM_SIZE 0x13C8
+#define LOOK_KEEPARR 0x13B8   // TArray<UObject*> KeepInstances: holds the parts' assets against the engine's clean-up
+static void look_refs_copy(uint8_t *dst, const uint8_t *src) {   // game thread
+    for (size_t i = 0; i < sizeof LOOK_SOFT / sizeof *LOOK_SOFT; i++) {
+        uint8_t *a = dst + LOOK_SOFT[i]; const uint8_t *b = src + LOOK_SOFT[i];
+        memcpy(a, b, 12);   // the weak pointer and its tag; the path (a name + a string) with the engine's own copy
+        ((void (*)(void *, const void *))0x140EAD180ULL)(a + 0x10, b + 0x10);
+    }
+    for (size_t i = 0; i < sizeof LOOK_CLS / sizeof *LOOK_CLS; i++) memcpy(dst + LOOK_CLS[i], src + LOOK_CLS[i], 8);
+}
+static void look_hold(uintptr_t param, uintptr_t obj) {   // one more object in KeepInstances
+    if (!obj) return;
+    uintptr_t arr = param + LOOK_KEEPARR; int n = *(int *)(arr + 8);
+    *(int *)(arr + 8) = n + 1;
+    if (*(int *)(arr + 12) < n + 1) ((void (*)(void *, int))0x1418EAF30ULL)((void *)arr, n);
+    (*(uintptr_t **)arr)[n] = obj;
+}
+static volatile LONG g_look_ops_n, g_look_op_pending, g_look_ops_lock_init;
+static CRITICAL_SECTION g_look_ops_lock;
+static void look_ops_lock(void) {
+    if (InterlockedCompareExchange(&g_look_ops_lock_init, 1, 0) == 0) { InitializeCriticalSection(&g_look_ops_lock); InterlockedExchange(&g_look_ops_lock_init, 2); }
+    while (g_look_ops_lock_init != 2) Sleep(0);
+    EnterCriticalSection(&g_look_ops_lock);
+}
+static void look_op_queue(int op, uintptr_t comp, uintptr_t mine) {   // any thread
+    look_ops_lock();
+    if (g_look_ops_n < 16) { g_look_ops[g_look_ops_n].op = op; g_look_ops[g_look_ops_n].comp = comp; g_look_ops[g_look_ops_n].mine = mine; g_look_ops_n++; }
+    LeaveCriticalSection(&g_look_ops_lock);
+    InterlockedExchange(&g_look_op_pending, 1);
+}
+static int look_apply(uintptr_t comp, void *d, const uint8_t *refs, const char *what) {   // game thread
+    if (!comp || !d || !readable(comp, 8) || !readable(comp + 0x140, 0x13C8)) { logf_("scene look: %s for 0x%llX skipped (the component is gone)", what, (unsigned long long)comp); return 0; }
+    uintptr_t vt = *(uintptr_t *)comp;
+    if (!readable(vt + LOOK_APPLY_SLOT, 8)) return 0;
+    uintptr_t fn = *(uintptr_t *)(vt + LOOK_APPLY_SLOT);
+    if (fn < 0x140000000ULL || fn > 0x160000000ULL) { logf_("scene look: %s for 0x%llX skipped (no look handler at the expected place)", what, (unsigned long long)comp); return 0; }
+    ((void (*)(void *, void *))fn)((void *)comp, d);
+    // (12-31, t_look: the look was written, the male body / hair / face stayed drawn) the handler only writes the data. The component's
+    // own listener (0x1404953B0 -> 0x145E3F770) then loads the references into KeepInstances (0x140493E30(look)) and, only while a new
+    // character is being set up (+0x1508), shows them (0x1404B06B0(component): body, hair, face, 8 accessories). Both made here; the
+    // meshes are loaded: our own character wears them.
+    uintptr_t param = comp + 0x140, held[96]; int nh = 0;
+    // what the character wears now stays loaded (the engine drops unused assets every minute; a scene can last longer)
+    int na = *(int *)(param + LOOK_KEEPARR + 8); uintptr_t *da = *(uintptr_t **)(param + LOOK_KEEPARR);
+    for (int i = 0; i < na && i < 80 && da && readable((uintptr_t)(da + i), 8); i++) if (da[i]) held[nh++] = da[i];
+    for (size_t i = 0; i < sizeof LOOK_CLS / sizeof *LOOK_CLS; i++) { uintptr_t o = *(uintptr_t *)(param + LOOK_CLS[i]); if (o) held[nh++] = o; }
+    look_refs_copy((uint8_t *)param, refs);
+    ((void (*)(void *))0x140493E30ULL)((void *)param);
+    for (int i = 0; i < nh; i++) look_hold(param, held[i]);
+    for (size_t i = 0; i < sizeof LOOK_CLS / sizeof *LOOK_CLS; i++) look_hold(param, *(uintptr_t *)(param + LOOK_CLS[i]));
+    ((void (*)(void *))0x1404B06B0ULL)((void *)comp);
+    logf_("scene look: %s applied to 0x%llX and its model rebuilt (here only)", what, (unsigned long long)comp);
+    return 1;
+}
+static void look_ops_run(void) {   // game thread
+    int ops[16]; uintptr_t comps[16], mines[16]; LONG n;
+    look_ops_lock();
+    n = g_look_ops_n;
+    for (LONG i = 0; i < n; i++) { ops[i] = g_look_ops[i].op; comps[i] = g_look_ops[i].comp; mines[i] = g_look_ops[i].mine; }
+    g_look_ops_n = 0;
+    LeaveCriticalSection(&g_look_ops_lock);
+    for (LONG i = 0; i < n; i++) {
+        uintptr_t comp = comps[i];
+        int k = -1, free_k = -1;
+        for (int j = 0; j < LOOK_KEEP_N; j++) { if (g_look_keep[j].comp == comp) k = j; else if (!g_look_keep[j].comp && free_k < 0) free_k = j; }
+        if (ops[i] == 1) {   // keep its look now
+            if (!readable(comp + 0x140, 0x13C8)) continue;
+            if (k < 0) k = free_k;
+            if (k < 0) { logf_("scene look: no free slot to keep the look of 0x%llX", (unsigned long long)comp); continue; }
+            uint8_t *d = (uint8_t *)g_look_keep[k].d;
+            if (!d) { d = (uint8_t *)_aligned_malloc(LOOK_DETAIL_SIZE + 0x40, 16); if (!d) continue; g_look_keep[k].d = d; }
+            memset(d, 0, LOOK_DETAIL_SIZE + 0x40);
+            ((void (*)(void *))ADDR_LOOK_DETAIL)(d);
+            ((void (*)(void *, void *))ADDR_LOOK_CONVERT)(d, (void *)(comp + 0x140));
+            if (!g_look_keep[k].refs) g_look_keep[k].refs = (uint8_t *)calloc(1, LOOK_PARAM_SIZE);
+            if (!g_look_keep[k].refs) continue;
+            look_refs_copy(g_look_keep[k].refs, (const uint8_t *)(comp + 0x140));
+            g_look_keep[k].comp = comp;
+            logf_("scene look: the look of 0x%llX kept", (unsigned long long)comp);
+        } else if (ops[i] == 2) {   // our own look on it
+            if (!g_look_saved) { logf_("scene look: we have no kept look of our own (not a guest, or before our first character)"); continue; }
+            uintptr_t m = mines[i];
+            if (!m || m == comp || !readable(m + 0x140, LOOK_PARAM_SIZE)) { logf_("scene look: our own character is not here to take the meshes from -> skipped"); continue; }
+            look_apply(comp, g_look_saved, (const uint8_t *)(m + 0x140), "our own look");
+        } else if (ops[i] == 3) {   // its own look back
+            if (k < 0) { logf_("scene look: no kept look for 0x%llX to put back", (unsigned long long)comp); continue; }
+            look_apply(comp, g_look_keep[k].d, g_look_keep[k].refs, "its own look back");
+            g_look_keep[k].comp = 0;   // the copy's memory is reused by the next keep
+        }
+    }
+}
 static void look_pump(void) {   // game thread
     if (g_look_cap_pending && InterlockedExchange(&g_look_cap_pending, 0)) {
         uintptr_t comp = g_look_cap_comp;
@@ -1222,6 +1329,7 @@ static void game_thread_work(void) {
     if (g_levelup_pending && InterlockedExchange(&g_levelup_pending, 0)) run_levelup();
     if (g_syncall_pending && InterlockedExchange(&g_syncall_pending, 0)) run_syncall();
     if (g_look_cap_pending || g_look_send_pending) look_pump();
+    if (g_look_op_pending && InterlockedExchange(&g_look_op_pending, 0)) look_ops_run();
     if (g_seatcam_pending && InterlockedExchange(&g_seatcam_pending, 0)) {
         uintptr_t pc = g_seatcam_pc, pw = g_seatcam_pawn;
         if (pc && pw && readable(pc, 8) && readable(pw, 8) && readable(*(uintptr_t *)pc + 0x8B8, 8)) {
@@ -3451,6 +3559,12 @@ static void run_command(char *buf) {
         if (InterlockedExchange(&g_note_n, n) != n) logf_("notice: %ld death notice rule(s) from CoopProbe", n);
     } else if (sscanf(buf, "lookcap %llx", &a) == 1) {
         g_look_cap_comp = (uintptr_t)a; InterlockedExchange(&g_look_cap_pending, 1);
+    } else if (sscanf(buf, "lookkeep %llx", &a) == 1) {
+        look_op_queue(1, (uintptr_t)a, 0);
+    } else if (sscanf(buf, "lookown %llx %llx", &a, &b) == 2) {   // the character's component, our own character's component
+        look_op_queue(2, (uintptr_t)a, (uintptr_t)b);
+    } else if (sscanf(buf, "lookrestore %llx", &a) == 1) {
+        look_op_queue(3, (uintptr_t)a, 0);
     } else if (sscanf(buf, "looksend %llx", &a) == 1) {
         g_look_send_comp = (uintptr_t)a; InterlockedExchange(&g_look_send_pending, 1);
     } else if (strncmp(buf, "lookguest ", 10) == 0) {

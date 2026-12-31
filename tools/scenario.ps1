@@ -34,13 +34,34 @@ function NewLines($who, [long]$from) {
 function Send($who, [string]$cmd) {
     Add-Content -Path (Join-Path $PC[$who].Win64 'plugins\CoopProbe.cmd') -Value $cmd -Encoding ascii
 }
+# (12-31, owner: "check up after 10 seconds to see if something is stuck ... not only a waste of time but also a waste of
+# resources") the guard: every wait looks every 3 s whether the run can still succeed: both games running, and (in scenarios where no
+# death is part of the test, $script:GuardDeath) the host not dead. Once it trips, every later step returns at once and the run ends
+# with one FAIL naming the reason, instead of sitting out 150 s / 300 s timeouts.
+$script:Abort = $null; $script:GuardDeath = $false; $script:GuardAt = Get-Date 0; $script:GuardFrom = 0
+function GuardCheck {
+    if ($script:Abort) { return $true }
+    if (((Get-Date) - $script:GuardAt).TotalSeconds -lt 3) { return $false }
+    $script:GuardAt = Get-Date
+    $n = @(Get-Process CodeVein-Win64-Shipping -ErrorAction SilentlyContinue).Count
+    if ($n -lt 2) { $script:Abort = "a game is gone ($n running)" }
+    elseif ($script:GuardDeath) {
+        $d = NewLines 'host' $script:GuardFrom | Where-Object { $_ -match 'host death: |lost boss fight: we died' } | Select-Object -First 1
+        if ($d) { $script:Abort = 'the host died: ' + ($d -replace '^\[[^\]]*\]\s*\[Lua\]\s*\[CoopProbe\]\s*', '') }
+    }
+    if ($script:Abort) { Say "STUCK: $($script:Abort) -> the rest of this run is skipped"; return $true }
+    return $false
+}
+function GuardOn([bool]$deaths) { $script:GuardDeath = $deaths; $script:GuardFrom = LogLen 'host' }
 # one step: send a command (or none), wait for a line matching $expect on that PC, at most $timeout seconds
 function Step($who, [string]$cmd, [string]$expect, [int]$timeout = 20, [string]$label = '') {
+    if ($script:Abort) { return $null }
     $from = LogLen $who
     if ($cmd) { Send $who $cmd; Say "[$who] > $cmd" }
     $t0 = Get-Date
     while (((Get-Date) - $t0).TotalSeconds -lt $timeout) {
         Start-Sleep -Milliseconds 700
+        if (GuardCheck) { if ($cmd) { Send $who 't_stop' }; return $null }
         $hit = NewLines $who $from | Where-Object { $_ -match $expect } | Select-Object -First 1
         if ($hit) {
             $text = $hit -replace '^\[[^\]]*\]\s*', ''
@@ -53,8 +74,10 @@ function Step($who, [string]$cmd, [string]$expect, [int]$timeout = 20, [string]$
 }
 # wait for a line matching $expect written since byte $from of that PC's log (lines already there count), at most $timeout seconds
 function Since($who, [long]$from, [string]$expect, [int]$timeout = 20) {
+    if ($script:Abort) { return $null }
     $t0 = Get-Date
     do {
+        if (GuardCheck) { return $null }
         $hit = NewLines $who $from | Where-Object { $_ -match $expect } | Select-Object -First 1
         if ($hit) {
             $text = $hit -replace '^\[[^\]]*\]\s*', ''
@@ -135,6 +158,7 @@ function Scenario-Join {
     }
 }
 function Scenario-Items {
+    GuardOn $true
     # the guest names the nearest item orb of his world, the host goes there and brings him; he presses it
     $loc = Step 'guest' 't_itemloc' 'test: itemloc:' 15
     if ($loc -notmatch 'itemloc: (-?\d+) (-?\d+) (-?\d+)') { Check 'guest item' $false "no item orb in his world: $loc"; return }
@@ -157,6 +181,7 @@ function Scenario-Items {
     Say "guest native: $nat"
 }
 function Scenario-Ladder {
+    GuardOn $true
     # the host kicks the sliding ladder down from its top (the press from the top binding area), then puts the guest into the
     # ladder's bottom binding area; the guest presses the ladder (the climb: Levarh's greyed prompt on the kicked-down ladder)
     Step 'host' 't_goto SlidingLadderBase' 'test: goto:' 15 | Out-Null
@@ -210,6 +235,7 @@ function Scenario-Wipe2 {
     } finally { [System.IO.File]::WriteAllText($hini, $iniOrig) }
 }
 function Wipe-Steps([string]$wipeCmd = 't_wipe', [string]$tag = '') {
+    GuardOn $false
     $jf = JankFrom
     Step 'host' 'tp' 'tp \(' 15 | Out-Null
     Start-Sleep -Seconds 3
@@ -313,6 +339,7 @@ function GuestWalksInScene([string]$label, [long]$hfrom, [int]$wait = 60) {
     return $true
 }
 function Ridge-Steps([string]$hini, [string]$iniOrig) {
+    GuardOn $true
     $jf = JankFrom
     $hstart = LogLen 'host'; $gstart = LogLen 'guest'
     Step 'host' 'tp' 'tp \(' 15 | Out-Null
@@ -395,6 +422,7 @@ function Scenario-BossKill {
     try { BossKill-Steps $hini $iniOrig } finally { [System.IO.File]::WriteAllText($hini, $iniOrig) }
 }
 function BossKill-Steps([string]$hini, [string]$iniOrig) {
+    GuardOn $true
     $jf = JankFrom
     $f0 = GuestSaveFile
     Say "guest save before: $(SaveWhere $f0)"
@@ -443,6 +471,7 @@ switch ($Scenario) {
     'all'    { Scenario-Join; Scenario-Marks; Scenario-Items; Scenario-Ladder; Scenario-Wipe; Scenario-BossKill }
     default  { Say "unknown scenario $Scenario"; exit 1 }
 }
+if ($script:Abort) { Check 'the run was not stuck' $false $script:Abort }
 Say '---- results ----'
 $results | ForEach-Object { Say $_ }
 Say "written to $Out"
