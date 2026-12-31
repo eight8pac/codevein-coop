@@ -651,6 +651,13 @@ end
 -- from our own save with the initial data sync). Guest only: our look is kept from our first character of the session (the join,
 -- right) and CoopNative sends that copy for every later character (its "look:" lines). look_keep=0 switches it off.
 lkGuest, lkCapped, lkFirstPawn, lkFirstAt, lkPawn, lkPawnAt, lkSentFor = nil, false, nil, nil, nil, nil, nil
+-- sex, hair and face as set, and the drawn meshes; the second value: everything is there (not still loading)
+function lkRows(p)
+    local s = jkLook(p)
+    local a, b = s:match("set (sex .-) | drawn (body %S+ hair %S+ face %S+)")
+    if not a then return s, false end
+    return a .. " / " .. b, not (a .. b):find("?", 1, true) and not b:find("None", 1, true)
+end
 function lookTick()
     if iniHas("look_keep=0") then return end
     local gs = appGS()
@@ -675,11 +682,24 @@ function lookTick()
         if now - lkFirstAt >= 8 and streamSettled(now) then
             lkCapped, lkPawn, lkSentFor = true, ma, ma
             vmCmd(string.format("lookcap %X", ca))
+            lkFirstRows = lkRows(me)
             log("look: our first character of this session " .. name(me) .. " -> its look is kept for our later characters")
         end
         return
     end
     if ma ~= lkPawn then lkPawn, lkPawnAt = ma, now end
+    -- (12-31, owner: "for the guest, his appearance was copied after the first wipe") after a wipe our own PC kept the host's look on our
+    -- new character. Its set look and drawn meshes are compared with our first character's for 15 s; different -> ours put on here
+    -- (look_mine=0 switches this part off). Not while a scene animates it
+    if lkFirstRows and ma ~= lkMineFor and lkPawnAt and not iniHas("look_mine=0") then
+        local rows, full = lkRows(me)
+        if now - lkPawnAt > 15 then lkMineFor, lkMineN = ma, 0
+        elseif full and rows ~= lkFirstRows and now - (lkMineAt or -10) > 1 and (lkMineN or 0) < 4 and try(function() return me.Mesh.AnimationMode end) ~= 2 then
+            lkMineAt, lkMineN = now, (lkMineN or 0) + 1
+            vmCmd(string.format("lookmine %X", ca))
+            log(string.format("look: our new character %s has %s on our screen %.1f s after it came, ours is %s -> put on here", name(me), rows, now - lkPawnAt, lkFirstRows))
+        end
+    end
     if lkSentFor ~= ma and lkPawnAt and now - lkPawnAt >= 4 then
         lkSentFor = ma
         vmCmd(string.format("looksend %X", ca))

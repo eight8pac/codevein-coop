@@ -385,6 +385,10 @@ static volatile uintptr_t g_look_cap_comp, g_look_send_comp;
 static volatile LONG g_look_cap_pending, g_look_send_pending;
 static uintptr_t g_look_last_comp;
 static ULONGLONG g_look_last_at;
+static int read_small_file(const char *name, char *buf, size_t size);
+static int g_look_apply_own;   // game thread: look_apply is for the character this PC controls
+static void look_op_queue(int op, uintptr_t comp, uintptr_t mine);
+static uint8_t *g_look_saved_refs;
 static void look_send_saved(uintptr_t comp, const char *why) {
     void *d = g_look_saved;
     if (!d || !comp || !readable(comp + 0x140, 0x10)) return;
@@ -395,7 +399,19 @@ static void look_send_saved(uintptr_t comp, const char *why) {
     if (InterlockedIncrement(&n) <= 60) logf_("look: our own look (kept from our first character of the session) sent for 0x%llX (%s)", (unsigned long long)comp, why);
 }
 static void detour_look_sender(void *comp) {
-    if (g_look_guest && g_look_saved) { look_send_saved((uintptr_t)comp, "the game's own look sync"); return; }
+    if (g_look_guest && g_look_saved) {
+        look_send_saved((uintptr_t)comp, "the game's own look sync");
+        // the first moment of a new character of ours: another sex or first part than ours = it came with the host's look -> ours at once
+        // (CoopProbe's check of the drawn parts follows a little later and covers the rest); look_mine=0 switches both off
+        uintptr_t c = (uintptr_t)comp; const uint8_t *d = (const uint8_t *)g_look_saved;
+        static char lini[32768];
+        if (g_look_saved_refs && readable(c + 0x148, 0x38) && (*(uint8_t *)(c + 0x148) != d[0] || *(uint64_t *)(c + 0x178) != *(uint64_t *)(d + 0x30))
+            && !(read_small_file("CoopNative.ini", lini, sizeof lini) && strstr(lini, "look_mine=0"))) {
+            logf_("look: our new character came with another look -> ours put on here at once");
+            look_op_queue(4, c, 0);
+        }
+        return;
+    }
     g_orig_look_sender(comp);
 }
 // (12-31, owner: "each player should see their own character") our look in our scenes (scene_own_look=1; CoopProbe drives it on a
@@ -453,6 +469,16 @@ static int look_apply(uintptr_t comp, void *d, const uint8_t *refs, const char *
     if (!readable(vt + LOOK_APPLY_SLOT, 8)) return 0;
     uintptr_t fn = *(uintptr_t *)(vt + LOOK_APPLY_SLOT);
     if (fn < 0x140000000ULL || fn > 0x160000000ULL) { logf_("scene look: %s for 0x%llX skipped (no look handler at the expected place)", what, (unsigned long long)comp); return 0; }
+    uintptr_t owner = readable(comp + 0xE8, 8) ? *(uintptr_t *)(comp + 0xE8) : 0;
+    if (g_look_apply_own && owner) {
+        // the handler (0x145D8B480) drops every look for a character this PC controls (0x1404F7CA0 = IsLocallyControlled): its own game
+        // sets it. So for our own character its steps without that question: write the data (0x145DFEC10({component, look})), the
+        // component's listener (vtable +0x410), the owner's (0x14044B170)
+        uintptr_t two[2] = {comp, (uintptr_t)d}, lis = *(uintptr_t *)(vt + 0x410);
+        ((void (*)(void *))0x145DFEC10ULL)(two);
+        if (lis > 0x140000000ULL && lis < 0x160000000ULL) ((void (*)(void *))lis)((void *)comp);
+        ((void (*)(void *, void *))0x14044B170ULL)((void *)owner, (void *)comp);
+    } else
     ((void (*)(void *, void *))fn)((void *)comp, d);
     // (12-31, t_look: the look was written, the male body / hair / face stayed drawn) the handler only writes the data. The component's
     // own listener (0x1404953B0 -> 0x145E3F770) then loads the references into KeepInstances (0x140493E30(look)) and, only while a new
@@ -471,6 +497,29 @@ static int look_apply(uintptr_t comp, void *d, const uint8_t *refs, const char *
     logf_("scene look: %s applied to 0x%llX and its model rebuilt (here only)", what, (unsigned long long)comp);
     return 1;
 }
+// (12-31, owner: "for the guest, his appearance was copied after the first wipe") on his own PC a character that came after a wipe kept
+// the host's look: the kept look reaches the host, who has it already and does not send it back. So our own character gets it here too,
+// with the meshes of our first character: their references are copied at the capture, and the objects stay loaded for the session (the
+// engine's root flag, bit 30 of the object's entry in the object array).
+static void look_root(uintptr_t obj) {
+    if (!obj || !readable(obj + 0xC, 4)) return;
+    int idx = *(int *)(obj + 0xC); uintptr_t arr = *(uintptr_t *)0x14429EC50ULL; int num = *(int *)0x14429EC5CULL;
+    if (idx < 0 || idx >= num || !arr || !readable(arr + (uintptr_t)idx * 0x18, 0x18)) return;
+    if (*(uintptr_t *)(arr + (uintptr_t)idx * 0x18) != obj) return;
+    InterlockedOr((volatile LONG *)(arr + (uintptr_t)idx * 0x18 + 8), 0x40000000);
+}
+static void look_refs_capture(uintptr_t comp) {   // game thread
+    uint8_t *r = (uint8_t *)calloc(1, LOOK_PARAM_SIZE);
+    if (!r) return;
+    uintptr_t param = comp + 0x140;
+    look_refs_copy(r, (const uint8_t *)param);
+    for (size_t i = 0; i < sizeof LOOK_CLS / sizeof *LOOK_CLS; i++) look_root(*(uintptr_t *)(param + LOOK_CLS[i]));
+    int na = *(int *)(param + LOOK_KEEPARR + 8); uintptr_t *da = *(uintptr_t **)(param + LOOK_KEEPARR);
+    for (int i = 0; i < na && i < 80 && da && readable((uintptr_t)(da + i), 8); i++) look_root(da[i]);
+    g_look_saved_refs = r;
+    logf_("look: its models kept too (%d parts)", na);
+}
+static int look_apply(uintptr_t comp, void *d, const uint8_t *refs, const char *what);
 static void look_ops_run(void) {   // game thread
     int ops[16]; uintptr_t comps[16], mines[16]; LONG n;
     look_ops_lock();
@@ -501,6 +550,11 @@ static void look_ops_run(void) {   // game thread
             uintptr_t m = mines[i];
             if (!m || m == comp || !readable(m + 0x140, LOOK_PARAM_SIZE)) { logf_("scene look: our own character is not here to take the meshes from -> skipped"); continue; }
             look_apply(comp, g_look_saved, (const uint8_t *)(m + 0x140), "our own look");
+        } else if (ops[i] == 4) {   // our own new character, on our own PC
+            if (!g_look_saved || !g_look_saved_refs) { logf_("look: no kept look with models -> our character stays as it is"); continue; }
+            g_look_apply_own = 1;
+            look_apply(comp, g_look_saved, g_look_saved_refs, "our kept look (our own new character)");
+            g_look_apply_own = 0;
         } else if (ops[i] == 3) {   // its own look back
             if (k < 0) { logf_("scene look: no kept look for 0x%llX to put back", (unsigned long long)comp); continue; }
             look_apply(comp, g_look_keep[k].d, g_look_keep[k].refs, "its own look back");
@@ -518,6 +572,7 @@ static void look_pump(void) {   // game thread
                 ((void (*)(void *))ADDR_LOOK_DETAIL)(d);
                 ((void (*)(void *, void *))ADDR_LOOK_CONVERT)(d, (void *)(comp + 0x140));
                 g_look_saved = d;   // an earlier copy stays allocated (a few KB once per session)
+                look_refs_capture(comp);
                 logf_("look: our own look kept from 0x%llX (our first character of this session)", (unsigned long long)comp);
             }
         }
@@ -3581,6 +3636,8 @@ static void run_command(char *buf) {
         look_op_queue(2, (uintptr_t)a, (uintptr_t)b);
     } else if (sscanf(buf, "lookrestore %llx", &a) == 1) {
         look_op_queue(3, (uintptr_t)a, 0);
+    } else if (sscanf(buf, "lookmine %llx", &a) == 1) {
+        look_op_queue(4, (uintptr_t)a, 0);
     } else if (sscanf(buf, "looksend %llx", &a) == 1) {
         g_look_send_comp = (uintptr_t)a; InterlockedExchange(&g_look_send_pending, 1);
     } else if (strncmp(buf, "lookguest ", 10) == 0) {
