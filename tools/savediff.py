@@ -3,6 +3,7 @@
 Usage:
   python -I tools/savediff.py <old .sav> <new .sav> [--all] [--grep TEXT] [--pairs]
   python -I tools/savediff.py <one .sav> --dump [--grep TEXT]
+  python -I tools/savediff.py <one .sav> [<more .sav> ...] --where      (where each save puts the character, one line each)
 
 The save is the engine's own tagged property format. Every property is read into a flat list of "path = value" entries;
 structs and arrays of structs are opened, maps are opened when their key and value types are simple, anything else is
@@ -368,8 +369,32 @@ def load(path):
     return cls, out
 
 
+def where(x):
+    """(12-31) Where a save puts the character: LastPosition (the spot at the save: location x,y,z and rotation pitch,yaw,roll),
+    the last Mistle (LastCheckPointCharaPositionTag) and the free respawn tag. Each vector is a 13-byte run: a type byte, 3 floats."""
+    toks = buffer_tokens(x)
+    out = []
+    for i, t in enumerate(toks):
+        if t in ('LastPosition.Location', 'LastPosition.Rotation') and i + 1 < len(toks) and toks[i + 1].startswith('<'):
+            h = toks[i + 1][1:-1]
+            try:
+                b = bytes.fromhex(h)
+            except ValueError:
+                b = b''
+            if len(b) == 13:
+                out.append('%s %.0f,%.0f,%.0f' % ((t.split('.')[1].lower(),) + struct.unpack('<3f', b[1:])))
+        elif t in ('LastCheckPointCharaPositionTag', 'FreeRespawnCharaPositionTag') and i + 2 < len(toks):
+            out.append('%s %s' % ('last Mistle' if t.startswith('LastCheck') else 'free respawn', toks[i + 2]))
+    return ' | '.join(out) or '(no position entries found)'
+
+
 def main():
     a = [x for x in sys.argv[1:] if not x.startswith('--')]
+    if '--where' in sys.argv:
+        for p in a:
+            x = decode_buffer(open(p, 'rb').read())
+            print(where(x) if x is not None else '(no __buffer in %s)' % p)
+        return
     grep = None
     if '--grep' in sys.argv:
         grep = sys.argv[sys.argv.index('--grep') + 1].lower()

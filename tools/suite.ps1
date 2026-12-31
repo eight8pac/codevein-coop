@@ -34,6 +34,11 @@ function StopGames {
     if (Test-Path "$Root\local\REAL-SAVES-STASH") { Say "WARNING: the real saves are still parked (runner status: $s) -> tools\handler.ps1 -Cmd recover" }
 }
 function StartGames {
+    # (12-31) only a join line written after this start counts: start-guest-box.ps1 deletes the guest's old log only once the boxed
+    # Steam is up (after a reboot that took ~1.5 min), and the 12-26 log's join line made the suite start the scenarios before the
+    # guest had even loaded his world
+    $startedAt = Get-Date
+    Remove-Item (Join-Path $W.guest 'ue4ss\UE4SS.log') -ErrorAction SilentlyContinue
     Set-Content -Path "$Root\local\trigger.txt" -Value 'run 21600 swap' -Encoding ascii
     Start-Process powershell -WindowStyle Minimized -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$Root\tools\start-guest-box.ps1"
     $t = 0; while ((Test-Path "$Root\local\trigger.txt") -and $t -lt 5) { Start-Sleep -Seconds 2; $t++ }
@@ -47,6 +52,9 @@ function StartGames {
     do {
         Start-Sleep -Seconds 5; $t++
         $joined = Select-String -Path $log -Pattern 'CoopSeamless\] .*STATE auth=0 .*busy=0 .*multi=1' -ErrorAction SilentlyContinue | Select-Object -Last 1
+        if ($joined -and $joined.Line -match '^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)') {
+            if ([datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', $null) -lt $startedAt) { $joined = $null }
+        }
     } while (-not $joined -and $t -lt 40)
     if (-not $joined) { return $false }
     Start-Sleep -Seconds 45   # the guest's world settles (his item copies, the look, the spawn)

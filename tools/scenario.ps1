@@ -4,7 +4,7 @@
 # a line in that PC's UE4SS.log (written after the step started). The result of every check is PASS or FAIL, and the whole run is
 # written to local\scenario-<name>-<time>.txt next to the log excerpts.
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\scenario.ps1 <scenario>      (join | items | ladder | wipe | all)
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\scenario.ps1 <scenario>      (join | items | ladder | wipe | bosskill | all)
 #
 # The games must be running and the guest must have joined (the script checks that first).
 param([string]$Scenario = 'all')
@@ -215,11 +215,60 @@ function Wipe-Steps {
     Step 'guest' 't_state' 'test: state:' 15 | Out-Null
 }
 
+# the guest's newest game save in the Sandboxie box (his slot), and where it puts him (savediff --where: the spot, the last Mistle)
+function GuestSaveFile {
+    $ld = [Environment]::GetFolderPath('LocalApplicationData'); $pd = [Environment]::GetFolderPath('UserProfile')
+    $d = 'C:\Sandbox\' + $env:USERNAME + '\CoopGuest\user\current' + $ld.Substring($pd.Length) + '\CodeVein\Saved\SaveGames'
+    Get-ChildItem $d -Recurse -Filter 'GameData_Slot*.sav' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+}
+function SaveWhere($f) {
+    if (-not $f) { return '(no save file)' }
+    "$($f.Name) written $($f.LastWriteTime.ToString('MM-dd HH:mm:ss')): " + ((& python -I "$Root\tools\savediff.py" $f.FullName --where) -join ' ')
+}
+function Scenario-BossKill {
+    # (12-31, PR #5 test + release priority 3) host and guest walk into the arena; the test switch auto_boss_hp1 (test inis) kills the
+    # boss 5 s into the fight. Then: what the guest's CoopProgress wrote (boss reward, story position, flags), whether his game saved
+    # after those writes (PR #5: CoopProgress asks CoopProbe's guest save) and where his save puts him (the spot and the last Mistle)
+    $hini = Join-Path $PC.host.Win64 'plugins\CoopNative.ini'
+    if ((Get-Content $hini -Raw) -notmatch '(?m)^auto_boss_hp1=1') { Check 'boss kill' $false 'auto_boss_hp1=1 is not set in the host ini'; return }
+    $f0 = GuestSaveFile
+    Say "guest save before: $(SaveWhere $f0)"
+    $from = LogLen 'host'; $gfrom = LogLen 'guest'
+    Step 'host' 'tp' 'tp \(' 15 | Out-Null
+    Start-Sleep -Seconds 3
+    Step 'host' 'bringspawn' 'spawn queue: bringspawn for .* done' 25 | Out-Null
+    Start-Sleep -Seconds 4
+    $wk = Step 'host' 't_walkin 40' 'test: walkin: (done|FAIL)' 60
+    $gw = Step 'guest' 't_walkin 150' 'test: walkin: (done|FAIL)' 170
+    Check 'host walked into the arena' ($wk -match '\((inside the arena|at the arena)') "$wk"
+    Check 'guest walked into the arena after the host' ($gw -match '\((inside the arena|at the arena)') "$gw"
+    # the guest's own copy of the arena gives the rewards on its last phase (CoopProgress step 2), and moves his story to the kill
+    $rw = Since 'guest' $gfrom 'CoopProgress\] .*GUEST (give |already given)' 300
+    Check 'guest: CoopProgress handled the boss reward' ([bool]$rw) "$rw"
+    $pg = Since 'guest' $gfrom 'CoopProgress\] .*GUEST progress \d+ -> Boss_' 30
+    Check 'guest: his story position moved to the boss kill' ([bool]$pg) "$pg"
+    # the save after the kill: story scenes after it may hold it (CoopProbe waits up to 120 s for a settled world)
+    # (requests within 3 s share one save: its reason lists them all, "CoopProgress: progress e01700, reward ..., progress Boss_St02")
+    $sv = Since 'guest' $gfrom 'guest save: (our game saves now .*CoopProgress: .*(reward|progress Boss_)|given up)' 200
+    Check 'guest: his game saved after the boss reward' ($sv -match 'saves now') "$sv"
+    Start-Sleep -Seconds 4
+    NewLines 'guest' $gfrom | Where-Object { $_ -match 'guest save:|CoopProgress\] .*GUEST (give|progress|flag|save)' } |
+        ForEach-Object { Say ("  guest: " + ($_ -replace '^\[[^\]]*\]\s*', '')) }
+    $f1 = GuestSaveFile
+    $w1 = SaveWhere $f1
+    Say "guest save after: $w1"
+    Check 'guest: the save file was written after the kill' ($f1 -and (-not $f0 -or $f1.LastWriteTime -gt $f0.LastWriteTime)) "$w1"
+    if ($f1) { $keep = "$Root\local\bosskill-$stamp-guest.sav"; Copy-Item $f1.FullName $keep -Force; Say "copy: $keep" }
+    Step 'guest' 't_state' 'test: state:' 15 | Out-Null
+    Step 'host' 't_state' 'test: state:' 15 | Out-Null
+}
+
 switch ($Scenario) {
     'join'   { Scenario-Join }
     'items'  { Scenario-Items }
     'ladder' { Scenario-Ladder }
     'wipe'   { Scenario-Wipe }
+    'bosskill' { Scenario-BossKill }
     'all'    { Scenario-Join; Scenario-Items; Scenario-Ladder; Scenario-Wipe }
     default  { Say "unknown scenario $Scenario"; exit 1 }
 }
