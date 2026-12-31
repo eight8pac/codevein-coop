@@ -3241,6 +3241,12 @@ static void tp_tokens(int free_guest) {
 // other (menuclass / restclass). Now Lua appends one command per line; the file is renamed before reading (a writer appending
 // at that moment starts a new file) and every line is run in order.
 static void run_command(char *buf);
+// (12-31) screen watch ring (filled by sw_thread further down, written out for a mark by "screendump <tag>")
+#define SW_RING 300
+typedef struct { ULONGLONG t; unsigned char l, hi; } sw_sample;
+static sw_sample g_sw_ring[SW_RING];
+static volatile LONG g_sw_n;
+static void sw_dump(const char *tag);
 static void chestbtn_cmd(const char *args);
 static void fcbcguard_cmd(uintptr_t a);
 static int g_tg_ini;   // table_guard=1
@@ -3327,6 +3333,8 @@ static void run_command(char *buf) {
         g_unfade_time = ut;
         g_unfade_obj = (uintptr_t)a; g_unfade_caller = 0; g_unfade_usage = 102; InterlockedExchange(&g_unfade_pending, 1);
         logf_("unfade requested for component 0x%llX (%.1f s)", a, ut);
+    } else if (strncmp(buf, "screendump ", 11) == 0) {
+        sw_dump(buf + 11);
     } else if (strncmp(buf, "tpdump", 6) == 0) {
         tp_tokens(0);
     } else if (strncmp(buf, "tpfree", 6) == 0) {
@@ -4024,69 +4032,82 @@ static DWORD WINAPI pn_thread(LPVOID unused) {
 // the key going down while OUR window is in front writes CoopNative.unstuck, and CoopProbe does the rest (the guest asks the host, the
 // host moves him). Read here and not with UE4SS's key binds: those only look at the class of the window in front, so with two games on
 // one PC both would react.
+// (12-31, owner: "go ahead with the jank measuring and the mark key") mark_key: a second key read the same way. Its press writes
+// CoopNative.mark, and CoopProbe logs a numbered mark with the last seconds of its jank watch on every PC of the session, so the
+// moment a player saw something odd is easy to find in all the logs. Both keys: "off" or no line = not read.
+typedef struct { const char *ini, *file, *label; uint32_t code[4]; int n, was, pad; char cur[96]; } uk_key;
 static DWORD WINAPI uk_thread(LPVOID unused) {
     (void)unused;
-    uint32_t code[4]; int n = 0, was = 1, pad = 0, pads[4] = {0};
-    char cur[96] = "-";
+    uk_key keys[2] = { { "unstuck_key=", "CoopNative.unstuck", "unstuck key", {0}, 0, 1, 0, "-" },
+                       { "mark_key=", "CoopNative.mark", "mark key", {0}, 0, 1, 0, "-" } };
+    int pads[4] = {0};
     ULONGLONG read_at = 0, scan_at = 0;
     pn_xget_fn xget = NULL;
-    {
+    for (int k = 0; k < 2; k++) {
         char sp[MAX_PATH + 40];
-        snprintf(sp, sizeof sp, "%sCoopNative.unstuck", g_dir);
+        snprintf(sp, sizeof sp, "%s%s", g_dir, keys[k].file);
         DeleteFileA(sp);
     }
     for (;;) {
-        Sleep(n ? 30 : 500);
+        Sleep(keys[0].n || keys[1].n ? 30 : 500);
         ULONGLONG now = GetTickCount64();
         if (now - read_at >= 3000) {
             read_at = now;
-            char ini[8192], val[96] = "";
-            if (read_small_file("CoopNative.ini", ini, sizeof ini)) {
-                char *q = strstr(ini, "unstuck_key=");
-                if (q) {
-                    q += 12; int i = 0;
-                    while (*q && *q != '\r' && *q != '\n' && i < (int)sizeof val - 1) val[i++] = *q++;
-                    val[i] = 0;
-                    while (i > 0 && (val[i - 1] == ' ' || val[i - 1] == '\t')) val[--i] = 0;
+            static char ini[32768];
+            int have = read_small_file("CoopNative.ini", ini, sizeof ini);
+            for (int k = 0; k < 2; k++) {
+                uk_key *K = &keys[k];
+                char val[96] = "";
+                if (have) {
+                    // the key at the start of a line (a commented line or another key's name ending the same way does not count)
+                    size_t kl = strlen(K->ini);
+                    for (char *q = strstr(ini, K->ini); q; q = strstr(q + 1, K->ini)) {
+                        if (q != ini && q[-1] != '\n') continue;
+                        q += kl; int i = 0;
+                        while (*q && *q != '\r' && *q != '\n' && i < (int)sizeof val - 1) val[i++] = *q++;
+                        val[i] = 0;
+                        while (i > 0 && (val[i - 1] == ' ' || val[i - 1] == '\t')) val[--i] = 0;
+                        break;
+                    }
                 }
-            }
-            if (strcmp(val, cur) != 0) {
-                snprintf(cur, sizeof cur, "%s", val);
-                n = 0; pad = 0;
+                if (strcmp(val, K->cur) == 0) continue;
+                snprintf(K->cur, sizeof K->cur, "%s", val);
+                K->n = 0; K->pad = 0;
                 char tmp[96]; snprintf(tmp, sizeof tmp, "%s", val);
                 int bad = 0;
                 if (*tmp && _stricmp(tmp, "off") != 0) {
-                    for (char *k = strtok(tmp, "+"); k && n < 4; k = strtok(NULL, "+")) {
-                        while (*k == ' ') k++;
-                        char *e = k + strlen(k);
-                        while (e > k && e[-1] == ' ') *--e = 0;
-                        char up[48]; snprintf(up, sizeof up, "%s", k);
+                    char *sv = NULL;
+                    for (char *t = strtok_s(tmp, "+", &sv); t && K->n < 4; t = strtok_s(NULL, "+", &sv)) {
+                        while (*t == ' ') t++;
+                        char *e = t + strlen(t);
+                        while (e > t && e[-1] == ' ') *--e = 0;
+                        char up[48]; snprintf(up, sizeof up, "%s", t);
                         if (strlen(up) <= 3) for (char *c = up; *c; c++) if (*c >= 'a' && *c <= 'z') *c = (char)(*c - 32);
                         uint32_t c = pn_keycode(up);
                         if (!c) { bad = 1; break; }
-                        if ((c >> 16) != 1) pad = 1;
-                        code[n++] = c;
+                        if ((c >> 16) != 1) K->pad = 1;
+                        K->code[K->n++] = c;
                     }
                 }
-                if (bad) { n = 0; logf_("unstuck key: '%s' holds a key name we do not know -> no unstuck key", val); }
-                else if (n) {
-                    if (pad && !xget) {
+                if (bad) { K->n = 0; logf_("%s: '%s' holds a key name we do not know -> no %s", K->label, val, K->label); }
+                else if (K->n) {
+                    if (K->pad && !xget) {
                         HMODULE x = LoadLibraryA("xinput1_4.dll");
                         if (!x) x = LoadLibraryA("xinput9_1_0.dll");
                         if (x) xget = (pn_xget_fn)GetProcAddress(x, "XInputGetState");
                     }
-                    logf_("unstuck key: %s (%d key%s)%s", val, n, n > 1 ? "s pressed together" : "",
-                          pad ? (xget ? ", gamepad read" : ", gamepad reader missing") : "");
-                } else logf_("unstuck key: off");
-                was = 1; scan_at = 0;
+                    logf_("%s: %s (%d key%s)%s", K->label, val, K->n, K->n > 1 ? "s pressed together" : "",
+                          K->pad ? (xget ? ", gamepad read" : ", gamepad reader missing") : "");
+                } else logf_("%s: off", K->label);
+                K->was = 1; scan_at = 0;
             }
         }
-        if (!n) continue;
+        if (!keys[0].n && !keys[1].n) continue;
         HWND fg = GetForegroundWindow(); DWORD pid = 0;
         if (fg) GetWindowThreadProcessId(fg, &pid);
-        if (pid != GetCurrentProcessId()) { was = 1; continue; }
+        if (pid != GetCurrentProcessId()) { keys[0].was = keys[1].was = 1; continue; }
         WORD btn = 0; BYTE lt = 0, rt = 0;
-        if (pad && xget) {
+        if ((keys[0].pad || keys[1].pad) && xget) {
             // connected pads are looked up every 3 s (asking a missing pad is slow), as the piano does
             if (now - scan_at > 3000) { scan_at = now; for (int i = 0; i < 4; i++) { pn_xstate s; pads[i] = xget((DWORD)i, &s) == 0; } }
             for (int i = 0; i < 4; i++) if (pads[i]) {
@@ -4094,25 +4115,29 @@ static DWORD WINAPI uk_thread(LPVOID unused) {
                 if (xget((DWORD)i, &s) == 0) { btn |= s.buttons; if (s.lt > lt) lt = s.lt; if (s.rt > rt) rt = s.rt; } else pads[i] = 0;
             }
         }
-        int all = 1;
-        for (int i = 0; i < n && all; i++) {
-            uint32_t c = code[i], v = c & 0xFFFF; int d = 0;
-            switch (c >> 16) {
-            case 1: d = (GetAsyncKeyState((int)v) & 0x8000) != 0; break;
-            case 2: d = (btn & v) != 0; break;
-            case 3: d = lt > 60; break;
-            case 4: d = rt > 60; break;
+        for (int k = 0; k < 2; k++) {
+            uk_key *K = &keys[k];
+            if (!K->n) continue;
+            int all = 1;
+            for (int i = 0; i < K->n && all; i++) {
+                uint32_t c = K->code[i], v = c & 0xFFFF; int d = 0;
+                switch (c >> 16) {
+                case 1: d = (GetAsyncKeyState((int)v) & 0x8000) != 0; break;
+                case 2: d = (btn & v) != 0; break;
+                case 3: d = lt > 60; break;
+                case 4: d = rt > 60; break;
+                }
+                all = d;
             }
-            all = d;
+            if (all && !K->was) {
+                char sp[MAX_PATH + 40];
+                snprintf(sp, sizeof sp, "%s%s", g_dir, K->file);
+                FILE *f = fopen(sp, "w");
+                if (f) { fprintf(f, "%llu\n", (unsigned long long)now); fclose(f); }
+                logf_("%s: pressed -> %s (%s)", K->label, K->file, f ? "written" : "COULD NOT WRITE");
+            }
+            K->was = all;
         }
-        if (all && !was) {
-            char sp[MAX_PATH + 40];
-            snprintf(sp, sizeof sp, "%sCoopNative.unstuck", g_dir);
-            FILE *f = fopen(sp, "w");
-            if (f) { fprintf(f, "%llu\n", (unsigned long long)now); fclose(f); }
-            logf_("unstuck key: pressed -> CoopNative.unstuck (%s)", f ? "written" : "COULD NOT WRITE");
-        }
-        was = all;
     }
     return 0;
 }
@@ -5109,6 +5134,172 @@ static DWORD WINAPI gs_window_thread(LPVOID unused) {
         } else Sleep(1000);
     }
     return 0;
+}
+// ---- Screen watch (12-31, owner: "go ahead with the jank measuring and the mark key") screen_watch=1 (test copies): the brightness of
+// our own game window 10 times a second, from a copy of what the window shows (PrintWindow with PW_CLIENTONLY | PW_RENDERFULLCONTENT:
+// the picture as the player sees it, fades and loading screens included; a 48 x 27 grid of points, mean of 0..255). Logged when the
+// picture changes between black (mean below 12) and a picture (above 24): how long it stayed, and how long the change took, from the
+// last sample of the old state until the new one reached 80% of its level 0.6 s later (a cut = one sample step; a fade = longer).
+// Bright moments (mean above 190: the flash of light at a memory start) are logged with their length. Nothing on the screen is touched;
+// the last 30 s are kept for a mark ("screendump <tag>" -> plugins\mark-<tag>-screen.txt). Read live: the switch is checked every 3 s.
+static int sw_mean(HWND h, HDC mdc, HBITMAP *bmp, void **bits, int *bw, int *bh, int *hi) {
+    RECT rc;
+    if (!GetClientRect(h, &rc)) return -1;
+    int w = rc.right - rc.left, ht = rc.bottom - rc.top;
+    if (w < 16 || ht < 16) return -1;
+    if (!*bmp || w != *bw || ht != *bh) {
+        BITMAPINFO bi; memset(&bi, 0, sizeof bi);
+        bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -ht;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        void *nb = NULL;
+        HBITMAP b = CreateDIBSection(mdc, &bi, DIB_RGB_COLORS, &nb, NULL, 0);
+        if (!b || !nb) { if (b) DeleteObject(b); return -1; }
+        HGDIOBJ old = SelectObject(mdc, b);
+        if (*bmp && old == (HGDIOBJ)*bmp) DeleteObject(*bmp);
+        *bmp = b; *bits = nb; *bw = w; *bh = ht;
+    }
+    if (!PrintWindow(h, mdc, 3)) return -2;
+    GdiFlush();
+    const unsigned char *px = (const unsigned char *)*bits;
+    unsigned long long sum = 0; int n = 0, bright = 0;
+    for (int gy = 0; gy < 27; gy++) {
+        int y = (2 * gy + 1) * ht / 54;
+        for (int gx = 0; gx < 48; gx++) {
+            int x = (2 * gx + 1) * w / 96;
+            const unsigned char *q = px + ((size_t)y * (size_t)w + (size_t)x) * 4;   // B G R A
+            int l = (q[2] * 299 + q[1] * 587 + q[0] * 114) / 1000;
+            sum += (unsigned long long)l; n++;
+            if (l > 200) bright++;
+        }
+    }
+    *hi = bright * 100 / n;
+    return (int)(sum / (unsigned long long)n);
+}
+static int sw_at(LONG i) { return g_sw_ring[i % SW_RING].l; }
+// our game window: the largest visible top-level window of our process without an owner (12-31: not by its class: the window class
+// is not "UnrealWindow" here, and inside the Sandboxie box it carries the box's prefix; the IME helper windows are left out by size)
+static BOOL CALLBACK sw_find_window(HWND h, LPARAM lp) {
+    DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(h) || GetWindow(h, GW_OWNER)) return TRUE;
+    RECT rc;
+    if (!GetClientRect(h, &rc)) return TRUE;
+    LONG area = (rc.right - rc.left) * (rc.bottom - rc.top);
+    HWND *best = (HWND *)lp;
+    RECT br;
+    if (rc.right - rc.left >= 320 && rc.bottom - rc.top >= 200 && (!*best || (GetClientRect(*best, &br) && area > (br.right - br.left) * (br.bottom - br.top)))) *best = h;
+    return TRUE;
+}
+static DWORD WINAPI sw_thread(LPVOID unused) {
+    (void)unused;
+    HWND h = NULL; HDC mdc = NULL; HBITMAP bmp = NULL; void *bits = NULL;
+    int bw = 0, bh = 0, on = 0, state = -1, fails = 0, cost_n = 0, bright = 0, peak = 0;
+    ULONGLONG read_at = 0, state_at = 0, bright_at = 0, cost_sum = 0;
+    LONG last_old = -1;        // ring index of the last sample still in the old state
+    LONG pend_from = -1;       // a change to a picture, judged 0.6 s later
+    ULONGLONG pend_at = 0; double pend_held = 0;
+    for (;;) {
+        Sleep(on ? 100 : 2000);
+        ULONGLONG now = GetTickCount64();
+        if (now - read_at >= 3000) {
+            read_at = now;
+            static char ini[32768];
+            int want = read_small_file("CoopNative.ini", ini, sizeof ini) && strstr(ini, "\nscreen_watch=1") != NULL;
+            if (want != on) {
+                on = want; state = -1; state_at = 0; pend_from = -1; bright = 0;
+                char sp[MAX_PATH + 40];
+                snprintf(sp, sizeof sp, "%sCoopNative.screen", g_dir);
+                DeleteFileA(sp);
+                logf_("screen watch: %s", on ? "on (our window's brightness, 10 times a second, log only)" : "off");
+            }
+        }
+        if (!on) continue;
+        if (!h || !IsWindow(h)) {
+            h = NULL; EnumWindows(sw_find_window, (LPARAM)&h);
+            if (!h) continue;
+            char cls[128] = ""; GetClassNameA(h, cls, sizeof cls);
+            logf_("screen watch: our game window 0x%llX (class '%s')", (unsigned long long)(uintptr_t)h, cls);
+        }
+        if (!mdc) { HDC sdc = GetDC(NULL); mdc = CreateCompatibleDC(sdc); ReleaseDC(NULL, sdc); if (!mdc) continue; }
+        int hi = 0;
+        ULONGLONG c0 = GetTickCount64();
+        int l = sw_mean(h, mdc, &bmp, &bits, &bw, &bh, &hi);
+        ULONGLONG c1 = GetTickCount64();
+        if (l < 0) {
+            if (++fails == 1 || fails % 600 == 0) logf_("screen watch: no copy of our window (%s)", l == -2 ? "PrintWindow failed" : "no picture size");
+            continue;
+        }
+        LONG i = InterlockedIncrement(&g_sw_n) - 1;
+        g_sw_ring[i % SW_RING].t = now; g_sw_ring[i % SW_RING].l = (unsigned char)l; g_sw_ring[i % SW_RING].hi = (unsigned char)hi;
+        cost_sum += c1 - c0; cost_n++;
+        if (i == 0) logf_("screen watch: our window %dx%d, first mean brightness %d of 255", bw, bh, l);
+        if (cost_n == 100) { logf_("screen watch: a copy of our window takes %.1f ms on average", (double)cost_sum / cost_n); }
+        // a change to a picture is judged once the picture has settled (0.6 s): the rise time to 80% of its level
+        if (pend_from >= 0 && now - pend_at >= 600) {
+            int target = 0;
+            for (LONG k = pend_from + 1; k <= i; k++) if (sw_at(k) > target) target = sw_at(k);
+            LONG hit = i;
+            for (LONG k = pend_from + 1; k <= i; k++) if (sw_at(k) * 10 >= target * 8) { hit = k; break; }
+            double rise = (double)(g_sw_ring[hit % SW_RING].t - g_sw_ring[pend_from % SW_RING].t) / 1000.0;
+            int steps = (int)(hit - pend_from);
+            logf_("screen: black %.1f s -> picture in %.2f s (%s, %d step%s, mean %d -> %d)", pend_held, rise, steps <= 1 ? "a cut" : "a fade",
+                  steps, steps == 1 ? "" : "s", sw_at(pend_from), target);
+            pend_from = -1;
+        }
+        int ns = l < 12 ? 0 : (l > 24 ? 1 : -1);
+        if (ns >= 0 && ns != state) {
+            if (state == 0 && ns == 1 && last_old >= 0) {
+                pend_from = last_old; pend_at = now; pend_held = (double)(g_sw_ring[last_old % SW_RING].t - state_at) / 1000.0;
+            } else if (state == 1 && ns == 0 && last_old >= 0) {
+                // the fall: from the last sample at 80% of the picture's level (the 0.6 s before) to this first black one
+                int level = 0;
+                for (LONG k = last_old; k >= 0 && k > i - SW_RING && now - g_sw_ring[k % SW_RING].t <= 1200; k--) if (sw_at(k) > level) level = sw_at(k);
+                LONG from = last_old;
+                for (LONG k = last_old; k >= 0 && k > i - SW_RING && now - g_sw_ring[k % SW_RING].t <= 1200; k--) if (sw_at(k) * 10 >= level * 8) { from = k; break; }
+                double fall = (double)(now - g_sw_ring[from % SW_RING].t) / 1000.0;
+                int steps = (int)(i - from);
+                logf_("screen: picture %.1f s -> black in %.2f s (%s, %d step%s, mean %d -> %d)", (double)(g_sw_ring[last_old % SW_RING].t - state_at) / 1000.0,
+                      fall, steps <= 1 ? "a cut" : "a fade", steps, steps == 1 ? "" : "s", level, l);
+                pend_from = -1;
+            } else if (state < 0 && state_at == 0) logf_("screen: starts %s (mean %d)", ns ? "with a picture" : "black", l);
+            state = ns; state_at = now;
+            {   // the state for CoopProbe's jank watch (a character's jump while the screen is black is not seen)
+                char sp[MAX_PATH + 40];
+                snprintf(sp, sizeof sp, "%sCoopNative.screen", g_dir);
+                FILE *sf = fopen(sp, "w");
+                if (sf) { fprintf(sf, "%d\n", ns); fclose(sf); }
+            }
+        }
+        if (ns >= 0 && ns == state) last_old = i;
+        if (l > 190) { if (!bright) { bright = 1; bright_at = now; peak = l; } else if (l > peak) peak = l; }
+        else if (bright && l < 170) {
+            bright = 0;
+            logf_("screen: bright for %.2f s (peak mean %d)", (double)(now - bright_at) / 1000.0, peak);
+        }
+    }
+    return 0;
+}
+static void sw_dump(const char *tag) {
+    char t[48]; int j = 0;
+    for (const char *q = tag; *q && j < 40; q++) if ((*q >= '0' && *q <= '9') || (*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z') || *q == '-' || *q == '_') t[j++] = *q;
+    t[j] = 0;
+    if (!j) snprintf(t, sizeof t, "x");
+    char path[MAX_PATH + 64];
+    snprintf(path, sizeof path, "%smark-%s-screen.txt", g_dir, t);
+    FILE *f = fopen(path, "w");
+    if (!f) { logf_("screendump: could not write %s", path); return; }
+    LONG n = g_sw_n;
+    ULONGLONG now = GetTickCount64();
+    SYSTEMTIME st; GetLocalTime(&st);
+    long long nowms = ((st.wHour * 60LL + st.wMinute) * 60LL + st.wSecond) * 1000LL + st.wMilliseconds;
+    fprintf(f, "# our window's mean brightness (0..255) and the share of bright points (%%), last %d samples, newest last\n", n < SW_RING ? (int)n : SW_RING);
+    for (LONG k = n > SW_RING ? n - SW_RING : 0; k < n; k++) {
+        sw_sample s = g_sw_ring[k % SW_RING];
+        long long ms = nowms - (long long)(now - s.t);
+        if (ms < 0) ms += 86400000LL;
+        fprintf(f, "%02lld:%02lld:%02lld.%03lld %3d %3d\n", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000, s.l, s.hi);
+    }
+    fclose(f);
+    logf_("screendump: %ld sample(s) -> %s", n < SW_RING ? n : (LONG)SW_RING, path);
 }
 static void detour_save(void *ctx, int slot) {
     save_note("Save", slot); if (save_blocked("Save")) return; g_orig_save(ctx, slot);
@@ -7818,7 +8009,8 @@ static DWORD WINAPI worker(LPVOID unused) {
     {
         static char lini[32768];
         if (read_small_file("CoopNative.ini", lini, sizeof lini) && strstr(lini, "live_logs=1")) CreateThread(NULL, 0, live_thread, NULL, 0, NULL);
-        CreateThread(NULL, 0, uk_thread, NULL, 0, NULL);   // (12-01) the unstuck key; idle while unstuck_key is off
+        CreateThread(NULL, 0, uk_thread, NULL, 0, NULL);   // (12-01) the unstuck key, (12-31) the mark key; idle while both are off
+        CreateThread(NULL, 0, sw_thread, NULL, 0, NULL);   // (12-31) screen watch; idle while screen_watch is off
         g_lp_log_on = strstr(lini, "lobby_probe=1") != NULL;
         g_private_lobby = strstr(lini, "private_lobby=1") != NULL;   // (12-09) our group's lobbies only
         {   // (12-10) party framework: max_players from the player settings (host); 2 = the game's own limit

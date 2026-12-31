@@ -3714,6 +3714,8 @@ function uiDump(suffix)
 end
 function testCommand(c)
     if c == "uidump" then uiDump(); return end
+    if c == "t_mark" then jkMarkWant[#jkMarkWant + 1] = { from = "the test command t_mark" }; return end
+    if c:find("^t_jank") then pcall(jkReport, c); return end
     local me, loc = tcMe()
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     if c == "t_bar" then
@@ -9723,6 +9725,7 @@ pcall(function()
             local uc, un = text:match("^CoopUnstuck:(%d+):(%d+)")
             if uc then pcall(unstuckAnswer, tonumber(uc), tonumber(un)) end
         end
+        if text and text:sub(1, 9) == "CoopMark:" and jkMarkWant then jkMarkWant[#jkMarkWant + 1] = { tag = text:sub(10), from = "the host's PC" } end
         if text == "CoopArriveGo" and iniHas("arrival_sync=1") then pcall(arrGo, 0); log("arrival gate: the host says GO -> our loading screen lifts") end
         if text and text:find("^CoopMemSeq:") then
             local t = {}
@@ -11533,6 +11536,9 @@ function fsHostIn()
             elseif kind == 34 then
                 local oku, eu = pcall(unstuckHost, true, ptFrom)
                 if not oku then log("unstuck ERROR " .. tostring(eu):sub(1, 160)) end
+            elseif kind == 35 then
+                -- (12-31) a guest's mark key: the same mark here and on the other guests
+                jkMarkWant[#jkMarkWant + 1] = { tag = string.format("%06d-guest", data), from = ptWho(ptFrom) .. "'s mark" }
             elseif kind == 31 then
                 grReadyAt = os.clock()
                 ptPut("grReady", { at = os.clock() })
@@ -14911,6 +14917,10 @@ local function probeCommands()
     pcall(tcDelayedChecks)
     if #probeQueue == 0 then return end
     local c = table.remove(probeQueue, 1)
+    -- (12-31) a test command that moves characters is the jank watch's last change (its jumps and falls are the test's own)
+    if jkEvent and (c == "tp" or c == "bringspawn" or c:find("^t_goto") or c:find("^t_putguest") or c:find("^t_walkin") or c:find("^t_ladder")) then
+        jkEvent("the test command " .. c)
+    end
     if c == "uidump" or c:find("^t_") then
         local okt, et = pcall(testCommand, c)
         if not okt then log("test: command ERROR " .. tostring(et):sub(1, 200)) end
@@ -15444,6 +15454,273 @@ function tcWalkTick()
     end
 end
 coopLoopGT(50, function() if tcWalk then tcWalkTick() end end)
+
+-- ---- Jank watch and marks (12-31, owner: "go ahead with the jank measuring and the mark key") ----
+-- jank_watch=1 (test copies; log only, nothing on the screen). Every 50 ms on the game thread, every player character this PC shows:
+-- its spot, movement mode, hidden state and the floor under it (CharacterMovement:K2_FindFloor). It logs "jank:" lines:
+--   hover  a visible character in the air (no walkable floor within 50 cm) that does not fall (vertical speed under 150 cm/s) for
+--          0.25 s or more: the floating the owner reported (Home Base, the memory's camera tilt)
+--   fall   a visible character falling for 0.25 s or more within 5 s after a change (a new character, loading, a scene, a memory, a
+--          big move of ours): the "lands for a second" kind. Falls in normal play are not logged
+--   pop    a visible character moved more than 3 m in one step (50 ms) while our screen showed a picture
+--   flash  a story character, a boss's pre-fight model or a boss wall's fog shown for less than 3 s, then hidden again
+-- Each line names the last change on this PC and how long before it was (a test command that moves characters counts as one). Left
+-- out: ladders, swimming, flying (movement modes 4-6), characters a scene poses (mode None while a scene has our camera) and jumps
+-- farther than 50 m from our camera or in the moment of a camera cut, flashes that came and went while our screen was black. A long stay in the air is logged at 3 s ("so far") and when it ends ("in all"). The picture itself comes from CoopNative's screen watch (screen_watch=1: "screen:" lines in CoopNative.log, black / cut / fade /
+-- bright; its current black-or-picture state in CoopNative.screen). The test command t_jank logs the counts (t_jank reset: from now).
+-- Marks: mark_key in CoopNative.ini (F9 in the test copies; CoopNative writes CoopNative.mark on the press) or the test command
+-- t_mark. Logged as "MARK <tag>" with every character's state; plugins\mark-<tag>.txt gets the last 20 s of readings and the last jank
+-- lines, plugins\mark-<tag>-screen.txt CoopNative's screen samples. The other PCs of the session do the same with the same tag (a
+-- guest's mark goes to the host as kind 35, the host sends CoopMark:<tag> to every guest). The pressing PC shows "Mark <n>" for 2 s.
+JK_RING = 400
+jkChars, jkList, jkListAt, jkHostAddr, jkRing, jkRingN, jkLines = {}, {}, -10, nil, {}, 0, {}
+jkCtx, jkCtxAt, jkOurAddr, jkLoading, jkCam, jkMem, jkSeq, jkSlowAt = "the start", os.clock(), nil, nil, nil, nil, nil, -10
+jkWatch, jkWatchAt, jkScreen, jkScreenAt, jkFloorErr, jkFlip, jkOn, jkIniAt, jkCamLoc = {}, -10, nil, -10, nil, false, false, -10, nil
+jkCount, jkCountFrom, jkMarkN, jkMarksDone, jkMarkWant, jkMarkFileAt, jkCamCutAt = {}, os.clock(), 0, {}, {}, -10, -10
+os.remove(WIN64 .. "\\plugins\\CoopNative.mark")
+function jkEvent(what) jkCtx, jkCtxAt = what, os.clock() end
+function jkSince(at, what) return string.format("%s +%.1f s", what or jkCtx, os.clock() - (at or jkCtxAt)) end
+function jkLine(kind, text, ctx)
+    jkCount[kind] = (jkCount[kind] or 0) + 1
+    local s = "jank: " .. kind .. " " .. text .. ", after " .. (ctx or jkSince())
+    log(s)
+    jkLines[#jkLines + 1] = stamp() .. " " .. s
+    if #jkLines > 40 then table.remove(jkLines, 1) end
+end
+function jkPicture() return jkScreen ~= 0 and coopLoading ~= true end
+function jkWho(a)
+    if a == jkOurAddr then return "our" end
+    if jkHostAddr then return a == jkHostAddr and "the host's" or "another guest's" end
+    return grRoleNow() == 3 and "a guest's" or "another player's"
+end
+function jkShownChara(x) return try(function() return x.bHidden end) == false and try(function() return x.bProgressVisibility end) ~= false end
+function jkShownModel(x)
+    local mc = try(function() return x.SkeletalMeshComponent end)
+    return try(function() return x.bHidden end) == false and valid(mc) and try(function() return mc:IsVisible() end) == true
+end
+function jkShownFog(x)
+    local m = try(function() return x.MistWall end)
+    return try(function() return x.bHidden end) == false and valid(m) and try(function() return m:IsVisible() end) == true
+end
+function jkRefresh(now)
+    jkListAt = now
+    local list, seen = {}, {}
+    for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
+        if valid(p) and not name(p):find("Default__", 1, true) then
+            local a = try(function() return p:GetAddress() end)
+            if a then list[#list + 1] = p; seen[a] = true end
+        end
+    end
+    for a in pairs(jkChars) do if not seen[a] then jkChars[a] = nil end end
+    jkList = list
+    if grRoleNow() == 1 then
+        local h = hostCharacter()
+        jkHostAddr = valid(h) and try(function() return h:GetAddress() end) or nil
+    else jkHostAddr = nil end
+end
+function jkWatchRefresh(now)
+    jkWatchAt = now
+    local new = {}
+    local function add(o, kind, get)
+        local a = valid(o) and try(function() return o:GetAddress() end)
+        if a then local w = jkWatch[a] or { n = name(o), kind = kind, get = get }; w.o = o; new[a] = w end
+    end
+    for _, q in ipairs(FindAllOf("ScenarioCharacter") or {}) do
+        if valid(q) and not name(q):find("Default__", 1, true) then add(q, "story character", jkShownChara) end
+    end
+    for _, b in ipairs(FindAllOf("BossAreaBase") or {}) do
+        if valid(b) and not name(b):find("Default__", 1, true) then
+            pcall(function() b.PreStartSKActorList:ForEach(function(_, e) local sk = e:get(); if valid(sk) then add(sk, "boss model", jkShownModel) end end) end)
+        end
+    end
+    for _, w in ipairs(FindAllOf("BossWallBase") or {}) do
+        if valid(w) and not name(w):find("Default__", 1, true) then add(w, "boss wall fog", jkShownFog) end
+    end
+    jkWatch = new
+end
+function jkWatchTick(now)
+    for _, w in pairs(jkWatch) do
+        local shown = valid(w.o) and w.get(w.o) == true
+        if w.shown == nil then w.shown, w.since, w.pic = shown, now, jkPicture()
+        elseif shown ~= w.shown then
+            if not shown and now - w.since < 3 and (w.pic or jkPicture()) then
+                jkLine("flash", string.format("%s %s shown %.2f s, then %s%s", w.kind, w.n, now - w.since, valid(w.o) and "hidden" or "gone",
+                    w.pic and "" or " (our screen was black when it came, a picture when it went)"), jkSince(w.ctxAt, w.ctx))
+            end
+            w.shown, w.since, w.pic, w.ctx, w.ctxAt = shown, now, jkPicture(), jkCtx, jkCtxAt
+        end
+    end
+end
+function jkAirEnd(a, c, now, still)
+    local e = c.air
+    if not still then c.air = nil end
+    if not e or now - e.t0 < 0.25 then return end
+    local kind = e.fall and "fall" or "hover"
+    if kind == "fall" and e.t0 - e.ctxAt > 5 then return end
+    if still then e.early = true end
+    jkLine(kind, string.format("%s %s %.2f s in the air%s, z %.0f..%.0f, %.1f m down, floor %s, mode %s", jkWho(a), c.n, now - e.t0,
+        still and " so far" or (e.early and " in all" or ""), e.zmin, e.zmax, (e.z0 - (c.z or e.z0)) / 100,
+        e.fd and string.format("%.0f cm below", e.fd) or "not within reach", tostring(e.mode)), jkSince(e.ctxAt, e.ctx))
+end
+function jkCharTick(now)
+    for _, p in ipairs(jkList) do
+        local a = valid(p) and try(function() return p:GetAddress() end)
+        local l = a and try(function() return p:K2_GetActorLocation() end)
+        if l then
+            local c = jkChars[a]
+            if not c then c = { n = name(p) }; jkChars[a] = c end
+            local vis = try(function() return p.bHidden end) == false
+            local cm = try(function() return p.CharacterMovement end)
+            local mode = valid(cm) and try(function() return cm.MovementMode end) or -1
+            local fd, walk = nil, false
+            if valid(cm) and not jkFloorErr then
+                local res = {}
+                local ok, er = pcall(function() cm:K2_FindFloor(l, res) end)
+                if not ok or res.bBlockingHit == nil then
+                    jkFloorErr = ok and "no result fields" or tostring(er):sub(1, 80)
+                    log("jank watch: floor check unavailable (" .. jkFloorErr .. "): in the air = movement mode Falling only")
+                elseif res.bBlockingHit == true then fd, walk = res.FloorDist, res.bWalkableFloor == true end
+            end
+            local dt = c.t and math.max(now - c.t, 0.001) or nil
+            local vz = dt and (l.Z - c.z) / dt or 0
+            local moved = dt and math.sqrt((l.X - c.x) ^ 2 + (l.Y - c.y) ^ 2 + (l.Z - c.z) ^ 2) or 0
+            -- a character a scene poses (movement mode None while a scene has our camera) is left to the scene
+            local posed = mode == 0 and jkCam == false
+            if dt and dt < 0.2 and moved > 300 then
+                local near = jkCamLoc and math.min((l.X - jkCamLoc.X) ^ 2 + (l.Y - jkCamLoc.Y) ^ 2 + (l.Z - jkCamLoc.Z) ^ 2,
+                    (c.x - jkCamLoc.X) ^ 2 + (c.y - jkCamLoc.Y) ^ 2 + (c.z - jkCamLoc.Z) ^ 2) < 5000 * 5000
+                if vis and c.vis and jkPicture() and not posed and near ~= false and now - jkCamCutAt > 0.3 then
+                    jkLine("pop", string.format("%s %s moved %.1f m in %.2f s while shown (mode %s)", jkWho(a), c.n, moved / 100, dt, tostring(mode)))
+                end
+                if a == jkOurAddr then jkEvent(string.format("our character moved %.0f m", moved / 100)) end
+            end
+            local exempt = mode == 4 or mode == 5 or mode == 6 or posed
+            local inAir
+            if jkFloorErr then inAir = mode == 3 else inAir = not (walk and type(fd) == "number" and fd < 50) end
+            if vis and inAir and not exempt then
+                local e = c.air
+                if not e then e = { t0 = now, z0 = l.Z, zmin = l.Z, zmax = l.Z, mode = mode, fd = fd, ctx = jkCtx, ctxAt = jkCtxAt }; c.air = e end
+                if l.Z < e.zmin then e.zmin = l.Z end
+                if l.Z > e.zmax then e.zmax = l.Z end
+                if vz < -150 then e.fall = true end
+                c.z = l.Z
+                if now - e.t0 >= 3 and not e.early then jkAirEnd(a, c, now, true) end
+            elseif c.air then c.z = l.Z; jkAirEnd(a, c, now) end
+            c.x, c.y, c.z, c.t, c.vis, c.mode, c.fd = l.X, l.Y, l.Z, now, vis, mode, fd
+        end
+    end
+end
+function jkCtxTick(now)
+    local pc = localPC()
+    local me = valid(pc) and try(function() return pc.Pawn end) or nil
+    local ma = valid(me) and try(function() return me:GetAddress() end) or nil
+    if ma ~= jkOurAddr then
+        if ma then jkEvent("our new character " .. name(me)) end
+        jkOurAddr = ma
+    end
+    local ld = coopLoading == true
+    if ld ~= jkLoading then if jkLoading ~= nil then jkEvent(ld and "loading started" or "loading ended") end; jkLoading = ld end
+    local vt = valid(pc) and try(function() return pc:GetViewTarget() end) or nil
+    local cam = ma ~= nil and valid(vt) and try(function() return vt:GetAddress() end) == ma
+    local pcm = valid(pc) and try(function() return pc.PlayerCameraManager end) or nil
+    local cl = valid(pcm) and try(function() return pcm:GetCameraLocation() end) or nil
+    -- a camera cut (the camera 5 m+ away in one step, or the camera given to a scene or back): characters placed in that moment are
+    -- not seen moving
+    if cam ~= jkCam or (cl and jkCamLoc and (cl.X - jkCamLoc.X) ^ 2 + (cl.Y - jkCamLoc.Y) ^ 2 + (cl.Z - jkCamLoc.Z) ^ 2 > 500 * 500) then jkCamCutAt = now end
+    jkCamLoc = cl
+    if cam ~= jkCam then if jkCam ~= nil then jkEvent(cam and "our camera back on our character" or "a scene took our camera") end; jkCam = cam end
+    if now - jkSlowAt >= 0.5 then
+        jkSlowAt = now
+        local mem = valid(FindFirstOf("MuseumUtilityActor"))
+        if mem ~= jkMem then if jkMem ~= nil then jkEvent(mem and "a memory started" or "the memory ended") end; jkMem = mem end
+        local seq = unstuckSeqPlaying()
+        if seq ~= jkSeq then if jkSeq ~= nil then jkEvent(seq and "a scene started" or "a scene ended") end; jkSeq = seq end
+    end
+    if now - jkScreenAt >= 0.25 then
+        jkScreenAt = now
+        local f = io.open(WIN64 .. "\\plugins\\CoopNative.screen", "r")
+        if f then jkScreen = tonumber(f:read("l") or ""); f:close() else jkScreen = nil end
+    end
+end
+function jkRingAdd(now)
+    local parts = {}
+    for _, c in pairs(jkChars) do
+        if c.t == now then
+            parts[#parts + 1] = string.format("%s %.0f,%.0f,%.0f m%s %s f%s", c.n, c.x, c.y, c.z, tostring(c.mode), c.vis and "shown" or "hidden",
+                c.fd and string.format("%.0f", c.fd) or "-")
+        end
+    end
+    jkRingN = jkRingN + 1
+    jkRing[(jkRingN - 1) % JK_RING + 1] = stamp() .. " screen " .. tostring(jkScreen) .. (coopLoading and " loading" or "") .. " | " ..
+        table.concat(parts, " | ") .. " | after " .. jkSince()
+end
+function jkMark(tag, from)
+    local role = grRoleNow()
+    -- a mark without a tag starts here (our key or t_mark): a guest sends it to the host; one with a tag came from another PC
+    local ours = tag == nil
+    if ours then tag = os.date("%H%M%S") .. "-" .. (role == 1 and "guest" or "host") end
+    tag = tag:gsub("[^%w%-_]", "")
+    if jkMarksDone[tag] then return end
+    jkMarksDone[tag] = true
+    jkMarkN = jkMarkN + 1
+    local st = {}
+    for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
+        if valid(p) and not name(p):find("Default__", 1, true) then st[#st + 1] = unstuckState(p) end
+    end
+    local why = from or "our mark key"
+    log(string.format("MARK %s (%s, mark %d here) | %s | screen %s | after %s", tag, why, jkMarkN, table.concat(st, " | "), tostring(jkScreen), jkSince()))
+    local f = io.open(WIN64 .. "\\plugins\\mark-" .. tag .. ".txt", "w")
+    if f then
+        f:write("MARK " .. tag .. " (" .. why .. "), " .. os.date("%Y-%m-%d") .. " " .. stamp() .. ", role " .. tostring(role) .. ", jank watch " .. (jkOn and "on" or "off") .. "\n")
+        f:write("now: " .. table.concat(st, " | ") .. "\nlast change: " .. jkSince() .. "\n\n-- jank lines (newest last)\n")
+        for _, s in ipairs(jkLines) do f:write(s, "\n") end
+        f:write("\n-- readings every 50 ms, the last " .. math.min(jkRingN, JK_RING) .. " (newest last; m = movement mode, f = floor below in cm,"
+            .. " screen 1 = picture, 0 = black)\n")
+        for k = math.max(1, jkRingN - JK_RING + 1), jkRingN do f:write(jkRing[(k - 1) % JK_RING + 1] or "", "\n") end
+        f:close()
+    end
+    local c = io.open(WIN64 .. "\\plugins\\CoopNative.cmd", "a")
+    if c then c:write("screendump " .. tag .. "\n"); c:close() end
+    if role == 3 then pcall(fsToGuests, "CoopMark:" .. tag)
+    elseif role == 1 and ours then
+        local ok = pcall(fsToHost, 35, tonumber(tag:sub(1, 6)) or 0)
+        log("MARK " .. tag .. ": sent to the host's PC -> " .. tostring(ok))
+    end
+    if ours and not from then pcall(hudNotice, "Mark " .. jkMarkN, 2) end
+end
+function jkReport(c)
+    if c:find("reset", 1, true) then jkCount, jkCountFrom = {}, os.clock(); log("test: jank: counts reset"); return end
+    local parts = {}
+    for _, k in ipairs({ "hover", "fall", "pop", "flash" }) do parts[#parts + 1] = k .. " " .. (jkCount[k] or 0) end
+    log(string.format("test: jank: %s in %.0f s (watch %s)", table.concat(parts, ", "), os.clock() - jkCountFrom, jkOn and "on" or "off"))
+end
+function jankTick()
+    local now = os.clock()
+    if now - jkIniAt >= 2 then
+        jkIniAt = now
+        local on = iniHas("jank_watch=1")
+        if on ~= jkOn then jkOn = on; log("jank watch: " .. (on and "on (every 50 ms: floating, falls after a change, visible jumps, short flashes; log only)" or "off")) end
+    end
+    if now - jkMarkFileAt >= 0.2 then
+        jkMarkFileAt = now
+        local mf = io.open(WIN64 .. "\\plugins\\CoopNative.mark", "r")
+        if mf then mf:close(); os.remove(WIN64 .. "\\plugins\\CoopNative.mark"); jkMarkWant[#jkMarkWant + 1] = {} end
+    end
+    while #jkMarkWant > 0 do
+        local m = table.remove(jkMarkWant, 1)
+        local ok, er = pcall(jkMark, m.tag, m.from)
+        if not ok then log("MARK ERROR " .. tostring(er):sub(1, 160)) end
+    end
+    if not jkOn then return end
+    if now - jkListAt >= 1 then jkRefresh(now) end
+    jkCtxTick(now)
+    jkCharTick(now)
+    if now - jkWatchAt >= 2 then jkWatchRefresh(now) end
+    jkFlip = not jkFlip
+    if jkFlip then jkWatchTick(now) end
+    jkRingAdd(now)
+end
+coopLoopGT(50, jankTick)
 coopLoopGT(200, function()
         -- (11-29 stability pass) our world still loading = only what must run now (see the skipped ticks below)
         coopLoading = not (try(worldSettled) or false)

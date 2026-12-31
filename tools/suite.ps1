@@ -12,7 +12,7 @@
 #
 # -Kit is the run before a kit goes out: the 12-12 scene_trace case (a kit feature that only worked with a trace switch on) shows
 # only there. The test copies' inis are put back afterwards in every case.
-param([switch]$Kit, [string]$Scenarios = 'join,items,ladder,wipe', [string]$KitIni = '')
+param([switch]$Kit, [string]$Scenarios = 'join,marks,items,ladder,wipe,bosskill', [string]$KitIni = '')
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path $PSScriptRoot   # the test folder (this script sits in its tools folder)
 $W = @{ host = "$Root\game\CodeVein\Binaries\Win64"; guest = "$Root\game2\CodeVein\Binaries\Win64" }
