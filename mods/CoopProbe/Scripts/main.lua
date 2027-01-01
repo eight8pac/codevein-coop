@@ -857,6 +857,38 @@ function lostFightCheck(p, helper)
     vmCmd("lostfight" .. (la and string.format(" %X", la) or ""))
     log("lost boss fight: we died and nobody else is alive -> our respawn resets the area as in single player; the guests come back beside us")
 end
+-- (01-01, I-35; owner 12-31: "the first wipe didnt have the death effects on the screen other than the color, and the camera just
+-- followed the host to the respawn point") on a guest's PC: we fell for good first (our character is gone, we watch) and now the host is
+-- dead too. The game's own death screen needs a dying character of ours, so it never came. CoopNative asks for it ("deathfade"); it ends
+-- 3 s after our new character is there (the game's appear lifts the black before that), at the latest after 30 s. lost_fade=0 = off
+lostFade = nil
+function lostFadeTick()
+    local gs = appGS()
+    if not valid(gs) or try(function() return gs.Role end) == 3 then return end
+    local pc = localPC()
+    if not valid(pc) then return end
+    local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local mine = try(function() return pc.Pawn end)
+    local body = valid(mine) and name(mine):find("BP_Player_C", 1, true) ~= nil
+    if lostFade then
+        if body and not lostFade.up and try(function() return h:IsDeath(mine) end) ~= true then lostFade.up = os.clock() end
+        if (lostFade.up and os.clock() - lostFade.up > 3) or os.clock() - lostFade.at > 30 then
+            log("lost boss fight: our death screen ends (" .. (lostFade.up and string.format("new character after %.1f s", lostFade.up - lostFade.at) or "no new character in 30 s") .. ")")
+            vmCmd(string.format("unfade %X", lostFade.comp))
+            lostFade = nil
+        end
+        return
+    end
+    if body or swDeadWorld ~= name(gs) or (try(function() return gs.BossAreaState end) or 0) == 0 or iniHas("lost_fade=0") then return end
+    local host = hostCharacter()
+    if not valid(host) or try(function() return h:IsDeath(host) end) ~= true then return end
+    local fade = FindFirstOf("BP_FadeUIComponent_C")
+    local fa, ca = valid(fade) and try(function() return fade:GetAddress() end), try(function() return pc:GetAddress() end)
+    if not (fa and ca) then return end
+    lostFade = { at = os.clock(), comp = fa }
+    log("lost boss fight: we fell first and the host is dead now -> our death screen")
+    vmCmd(string.format("deathfade %X %X", ca, fa))
+end
 -- (01-01 12:40, kit settings: both dead, nobody respawned) we went down for good first and watched the guest: our death is held back
 -- (keep_dying), so we are "dying", never "dead", and the check above did not see us when the guest fell too. Everyone down -> the fight is
 -- lost, and our held death is let go: the respawn then resets the area. Guests who are only "dying" may still be brought back by the AI
@@ -4114,6 +4146,13 @@ function testCommand(c)
             if valid(q) and name(q):find("ActionNPC_", 1, true) and try(function() return helper:IsDeath(q) end) ~= true then partners[#partners + 1] = q end
         end
         for i = #partners, 1, -1 do table.insert(list, 1, partners[i]) end
+        -- (01-01) "t_wipe guest <s>": we are kept alive and the guests put down until they are gone for good, then we die s seconds later
+        local guestFirst = tonumber(c:match("^t_wipe%s+guest%s+([%d.]+)"))
+        if guestFirst and mine then
+            tcWipeGF = { at = os.clock(), last = 0, later = guestFirst }
+            log("test: wipe: the guests first, ours " .. guestFirst .. " s after they are gone")
+            return
+        end
         -- (01-01) "t_wipe -<s>": the partners now and our health to 0 (down, then held: we watch), the guests' health to 0 s seconds later
         local hostFirst = tonumber(c:match("^t_wipe%s+%-([%d.]+)"))
         if hostFirst and mine then
@@ -4160,6 +4199,28 @@ function tcDelayedChecks()
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local me = try(function() return localPC().Pawn end)
     if dkLater and os.clock() >= dkLater then dkLater = nil; dkCmd("bringspawn") end
+    if tcWipeGF and os.clock() - tcWipeGF.last >= 0.5 then
+        local w, h = tcWipeGF, StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+        w.last = os.clock()
+        local mine = try(function() return localPC().Pawn end)
+        if valid(mine) then pcall(function() h:SetHealth(mine, h:GetMaxHealth(mine)) end) end
+        for _, q in ipairs(FindAllOf("BP_ActionNPC_Louis_C") or {}) do
+            if valid(q) and try(function() return h:IsDeath(q) end) ~= true then pcall(function() h:RequestTryExecuteDeath(q, q, 0, false, true) end) end
+        end
+        local up = 0
+        for _, gc in ipairs(voteGuests()) do
+            local q = try(function() return gc.Pawn end)
+            if valid(q) and name(q):find("BP_Player", 1, true) and try(function() return h:IsDeath(q) end) ~= true then
+                up = up + 1
+                if try(function() return h:IsDying(q) end) ~= true then pcall(function() h:SetHealth(q, 0) end) end
+            end
+        end
+        if up == 0 and not w.gone then w.gone = os.clock(); log("test: wipe: the guests are gone for good") end
+        if w.gone and os.clock() - w.gone >= w.later and valid(mine) then
+            tcWipeGF = nil
+            log("test: wipe: our " .. name(mine) .. " sent to its death now " .. tostring(try(function() return h:RequestTryExecuteDeath(mine, mine, 0, false, true) end)))
+        elseif os.clock() - w.at > 60 then tcWipeGF = nil; log("test: wipe: FAIL, the guests did not go down in 60 s") end
+    end
     if tcWipeGuests and os.clock() >= tcWipeGuests then
         tcWipeGuests = nil
         local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
@@ -9290,6 +9351,7 @@ local function groupTeleport()
     pcall(ptRosterTick)
     pcall(psTick)
     pcall(lostFightTick)
+    pcall(lostFadeTick)
     pcall(dnTick)
     if not coopLoading then pcall(buttonProbeTick) end
     pcall(lookTick)

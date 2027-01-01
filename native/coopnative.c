@@ -362,6 +362,48 @@ static void detour_mpicon(void *ctx, uint64_t key) {
     if (lg <= 60) logf_("notice: multiplayer notice (name #%d) shown as the game has it", idx);
     g_orig_mpicon(ctx, key);
 }
+// (01-01) the death messages do not come through MultiplayIconShow: the death code (0x146354A80) takes the line's name as text from a
+// table (0510 / 0520 the host's own death, 0530 the host's death on a guest's PC, 0550 a guest's death) and calls 0x1409D10B0(character,
+// name, arguments). So the rules above never applied: a guest still read "Your time as a guest has come to an end. You will be returned
+// to the point at which you started". Same rules here, on while CoopProbe has sent its rules (death_notice_fix=0 = none sent).
+#define ADDR_DEATH_MSG 0x1409D10B0ULL
+typedef uint64_t (*deathmsg_fn)(void *ctx, const wchar_t *key, void *args);
+static deathmsg_fn g_orig_deathmsg;
+static uint64_t death_message(void *ctx, const wchar_t *key, void *args) {
+    static volatile LONG logged;
+    if (g_coop_keep && g_note_n > 0 && key && readable((uintptr_t)key, 38)) {
+        LONG lg = InterlockedIncrement(&logged);
+        // the same list as DN_RULES in CoopProbe: our own death as host 0510 / 0520, as guest 0130 / 0560 / 0570, the host's on a guest 0140 / 0530 / 0540
+        static const wchar_t *const hide[] = { L"MultiplayText_0510", L"MultiplayText_0520", L"MultiplayText_0130", L"MultiplayText_0560", L"MultiplayText_0570",
+                                               L"MultiplayText_0140", L"MultiplayText_0530", L"MultiplayText_0540" };
+        int hit = 0;
+        for (int i = 0; i < (int)(sizeof hide / sizeof *hide); i++) if (!wcscmp(key, hide[i])) hit = 1;
+        if (hit) {
+            if (lg <= 60) logf_("notice: death message %ls not shown: it says co-op ends, but it goes on (coop_keep)", key);
+            return 0;
+        }
+        if (!wcscmp(key, L"MultiplayText_0550")) {
+            if (lg <= 60) logf_("notice: death message %ls -> 0551 (without the part about the distress signal)", key);
+            return g_orig_deathmsg(ctx, L"MultiplayText_0551", args);
+        }
+        if (lg <= 60) logf_("notice: message %ls shown as the game has it", key);
+    }
+    return g_orig_deathmsg(ctx, key, args);
+}
+// (01-01, I-35) a guest who fell for good first and watches has no character any more when the host falls too, so his game never starts
+// its death screen: only the colour, then the camera jumped to the respawn. CoopProbe sends "deathfade <controller> <fade component>";
+// the call is the one the game's own death makes (0x146334979: usage 102 = DeathPC, last flag 0). "unfade <component>" ends it.
+#define ADDR_UI_REQUEST_DEATH_FADE 0x1409CB8E0ULL
+typedef void (*uideathfade_fn)(void *ctx, void *caller, uint8_t usage, uint8_t up_count);
+static volatile LONG g_dfade_pending;
+static volatile uintptr_t g_dfade_ctx, g_dfade_comp;
+static int obj_alive(uintptr_t o);
+static void run_deathfade(void) {
+    uintptr_t c = g_dfade_ctx, f = g_dfade_comp;
+    if (!obj_alive(c) || !obj_alive(f)) { logf_("deathfade: controller or fade component gone -> nothing done"); return; }
+    ((uideathfade_fn)ADDR_UI_REQUEST_DEATH_FADE)((void *)c, (void *)f, 102, 0);
+    logf_("deathfade: the game's own death screen asked for (caller 0x%llX)", (unsigned long long)f);
+}
 // Own look after a respawn (12-10, first 3-player session: "after respawning, we took on the appearance of the host", on every
 // screen; Rikka's report too). The game sends a character's look with the component's own sender (AvatarCustomizeComponent vtable
 // +0x420, stub 0x140485360 -> 0x145E0FDF0): it builds the RPC's detail from the component's CURRENT look (0x14047BEB0(detail,
@@ -1315,6 +1357,7 @@ static void game_thread_work(void) {
     if (g_memgate_at) memgate_tick();
     if (g_arr_state) arr_tick();
     if (g_unfade_pending && InterlockedExchange(&g_unfade_pending, 0)) run_unfade();
+    if (g_dfade_pending && InterlockedExchange(&g_dfade_pending, 0)) run_deathfade();
     if (g_scenready_pending && InterlockedExchange(&g_scenready_pending, 0)) {
         uintptr_t c = g_scenready_ctx;
         if (c && readable(c, 0x30)) {
@@ -3523,6 +3566,9 @@ static void run_command(char *buf) {
         g_unfade_time = ut;
         g_unfade_obj = (uintptr_t)a; g_unfade_caller = 0; g_unfade_usage = 102; InterlockedExchange(&g_unfade_pending, 1);
         logf_("unfade requested for component 0x%llX (%.1f s)", a, ut);
+    } else if (strncmp(buf, "deathfade ", 10) == 0) {
+        unsigned long long dc = 0, df = 0;
+        if (sscanf(buf, "deathfade %llx %llx", &dc, &df) == 2) { g_dfade_ctx = (uintptr_t)dc; g_dfade_comp = (uintptr_t)df; InterlockedExchange(&g_dfade_pending, 1); }
     } else if (strncmp(buf, "screendump ", 11) == 0) {
         sw_dump(buf + 11);
     } else if (strncmp(buf, "framedump ", 10) == 0) {
@@ -8132,11 +8178,10 @@ static LONG CALLBACK cw_handler(PEXCEPTION_POINTERS ep) {
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
-typedef uint64_t (*notice0580_fn)(void *ctx, const uint16_t *key, void *params);
-static notice0580_fn g_orig_notice0580;
+static volatile LONG g_tp_notice_skip;
 static uint64_t detour_showmsg(void *ctx, const uint16_t *key, void *params) {
     static const char want[] = "MultiplayText_0580";
-    if (key && readable((uintptr_t)key, sizeof want * 2)) {
+    if (g_tp_notice_skip && key && readable((uintptr_t)key, sizeof want * 2)) {
         int same = 1;
         for (int i = 0; i < (int)sizeof want; i++) if (key[i] != (uint16_t)(unsigned char)want[i]) { same = 0; break; }
         if (same) {
@@ -8148,7 +8193,7 @@ static uint64_t detour_showmsg(void *ctx, const uint16_t *key, void *params) {
             logf_("notice MultiplayText_0580 shown (outside a group teleport)");
         }
     }
-    return g_orig_notice0580(ctx, key, params);
+    return death_message(ctx, (const wchar_t *)key, params);
 }
 static exec_fn g_orig_spawnrpc;
 static volatile ULONGLONG g_spawnrpc_last;
@@ -8393,8 +8438,7 @@ static DWORD WINAPI worker(LPVOID unused) {
         if (strstr(lini, "rest_reset_overrides=1")) { g_reset_overrides_on = 1; logf_("rest_reset_overrides: kills within 120 s of a rest use the single-player drop/kill rules (old experiment)"); }
         if (strstr(lini, "rest_try=1")) { g_rest_try = 1; logf_("rest_try: the check 0x1466075B5 answers \"not multiplayer\" for 3 s after a rest starts (experiment)"); }
         if (strstr(lini, "tp_notice_skip=1")) {
-            install("ShowMessage (teleport notice)", 0x1409D10B0ULL,
-                    "\xE9\x9B\x87\xA5\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_showmsg, (void **)&g_orig_notice0580);
+            g_tp_notice_skip = 1;   // detour_showmsg (installed below for the death messages too)
             install("DisperseNotice", 0x1406C3160ULL, "\xE9\xAB\x97\x36\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_notice, (void **)&g_orig_notice);
         }
         if (strstr(lini, "crash_watch=1")) {
@@ -8411,6 +8455,7 @@ static DWORD WINAPI worker(LPVOID unused) {
     install("IsOnlineMultiplay", ADDR_IS_ONLINE_MULTIPLAY_BODY,
             "\x40\x53\x48\x83\xEC\x20\x48\x89\xCB\xE8\x12\x79\x9A\xF9\x85\xC0", (void *)detour_multiplay, (void **)&g_orig_multiplay);
     install("MultiplayIconShow", ADDR_MPICON_SHOW, "\xE9\x6B\x6A\x99\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_mpicon, (void **)&g_orig_mpicon);
+    install("ShowMessage (death messages, teleport notice)", ADDR_DEATH_MSG, "\xE9\x9B\x87\xA5\x06\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_showmsg, (void **)&g_orig_deathmsg);
     install("LookSender", ADDR_LOOK_SENDER, "\xE9\x8B\xAA\x98\x05\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", (void *)detour_look_sender, (void **)&g_orig_look_sender);
     install("MultiPlayersCheck", ADDR_MULTI_PLAYERS_BODY,
             "\x40\x53\x48\x83\xEC\x20\xE8\x25\x88\x9A\xF9\x48\x89\xC3\x48\x85", (void *)detour_multi_players, (void **)&g_orig_multi_players);

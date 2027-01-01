@@ -266,6 +266,9 @@ function GuestWalkIn {
 function Scenario-Leave {
     # (01-01, I-24 / I-26) the guest closes his game window (the window's own close, as the X does): his game must save before it goes.
     # Last scenario of a run: his game is closed afterwards
+    # (01-01 12:53) after the ladder test he hangs on the ladder, where the game cannot save: first back on the ground beside the host
+    Step 'host' 'bringspawn' 'spawn queue: bringspawn for .* done' 25 | Out-Null
+    Start-Sleep -Seconds 4
     $f0 = GuestSaveFile; $t0 = Get-Date
     Say "guest save before: $(SaveWhere $f0)"
     $n = Join-Path $PC.guest.Win64 'plugins\CoopNative.log'
@@ -285,11 +288,27 @@ function Scenario-Leave {
     Check 'leave: his game closed by itself' $gone "after $secs s"
 }
 function Scenario-Wipe3 {
-    # (01-01) the host goes down for good first and watches, the guest falls 8 s later: nobody respawned before lostfight_spectate
+    # (01-01) the host goes down for good first and watches, the guest falls 10 s later: nobody respawned before lostfight_spectate
     $hini = Join-Path $PC.host.Win64 'plugins\CoopNative.ini'
     $iniOrig = [System.IO.File]::ReadAllText($hini)
     if ($iniOrig -match 'auto_boss_hp1=1') { [System.IO.File]::WriteAllText($hini, ($iniOrig -replace 'auto_boss_hp1=1', 'auto_boss_hp1=0')) }
     try { Wipe-Steps 't_wipe -10' 'host first: ' } finally { [System.IO.File]::WriteAllText($hini, $iniOrig) }
+}
+function Scenario-Wipe4 {
+    # (01-01, I-35) the guest goes down for good first and watches, the host 6 s later: the guest gets the game's death screen too
+    $hini = Join-Path $PC.host.Win64 'plugins\CoopNative.ini'
+    $iniOrig = [System.IO.File]::ReadAllText($hini)
+    if ($iniOrig -match 'auto_boss_hp1=1') { [System.IO.File]::WriteAllText($hini, ($iniOrig -replace 'auto_boss_hp1=1', 'auto_boss_hp1=0')) }
+    $from = FileLen 'guest' 'plugins\CoopNative.log'
+    try { Wipe-Steps 't_wipe guest 6' 'guest first: ' } finally { [System.IO.File]::WriteAllText($hini, $iniOrig) }
+    Start-Sleep -Seconds 4
+    $l = @(FileLines 'guest' 'plugins\CoopNative.log' $from)
+    $f = $l | Where-Object { $_ -match 'deathfade: the game' } | Select-Object -Last 1
+    Check 'guest first: the guest gets the death screen' ([bool]$f) "$f"
+    $u = $l | Where-Object { $_ -match 'unfade: RequestUnfade' } | Select-Object -Last 1
+    Check 'guest first: his death screen ends' ([bool]$u) "$u"
+    $m = $l | Where-Object { $_ -match 'message MultiplayText_(0[15][1-7]0) shown' -and $_ -notmatch '_0550' } | Select-Object -First 1
+    Check 'guest first: no message that co-op ends' (-not $m) "$m"
 }
 function Wipe-Steps([string]$wipeCmd = 't_wipe', [string]$tag = '') {
     GuardOn $false
@@ -525,6 +544,7 @@ switch ($Scenario) {
     'wipe'   { Scenario-Wipe }
     'wipe2'  { Scenario-Wipe2 }
     'wipe3'  { Scenario-Wipe3 }
+    'wipe4'  { Scenario-Wipe4 }
     'bosskill' { Scenario-BossKill }
     'marks'  { Scenario-Marks }
     'leave'  { Scenario-Leave }
