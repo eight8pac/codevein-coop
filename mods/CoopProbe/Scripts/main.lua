@@ -2560,6 +2560,14 @@ function pbOthers()
     table.sort(names)
     return names, byName
 end
+function pbPlace()
+    local b = pbBox
+    if not (b and valid(b.box) and valid(b.slot) and valid(b.ours)) then return end
+    local p, d = pbVec(try(function() return b.slot:GetPosition() end)), pbVec(try(function() return b.box:GetDesiredSize() end))
+    if not (p and d) or b.y == p.Y - d.Y then return end
+    b.y = p.Y - d.Y
+    pcall(function() b.ours:SetPosition({ X = p.X, Y = b.y }) end)
+end
 function pbMake(hud, gi, bi)
     local wbl = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
     local cls = try(function() return gi:GetClass() end)
@@ -2567,6 +2575,25 @@ function pbMake(hud, gi, bi)
     local w = (valid(wbl) and valid(cls) and valid(pc)) and try(function() return wbl:Create(pc, cls, pc) end) or nil
     local panel = valid(w) and try(function() return gi:GetParent() end) or nil
     local pcls = valid(panel) and try(function() return panel:GetClass():GetFName():ToString() end) or "?"
+    -- (2027-01-01, I-41: "the third player's bar is not even showing") the two bars are rows of a VerticalBox that is anchored at its
+    -- bottom edge and grows upwards; AddChild put ours in as the last row, below the partner's. It goes into the canvas around that box
+    -- instead, its bottom edge on the box's top edge (pbPlace follows the box's height: a hidden partner bar). bar_above=0 = old way
+    pbBox = nil
+    if valid(w) and pcls == "VerticalBox" and not iniHas("bar_above=0") then
+        local outer = try(function() return panel:GetParent() end)
+        local bs = try(function() return panel.Slot end)
+        local ours = valid(outer) and valid(bs) and try(function() return outer:AddChildToCanvas(w) end) or nil
+        if valid(ours) then
+            pcall(function() ours:SetAnchors(bs:GetAnchors()) end)
+            pcall(function() ours:SetAlignment(bs:GetAlignment()) end)
+            pcall(function() ours:SetAutoSize(true) end)
+            pcall(function() ours:SetZOrder(bs:GetZOrder()) end)
+            pbBox = { box = panel, slot = bs, ours = ours }
+            pbPlace()
+            log(string.format("player bar: extra bar made above the game's bars (their top edge at %s)", tostring(pbBox.y)))
+            return w
+        end
+    end
     -- (12-10 17:34, first 3-player session: "slot false") the guest bar's parent is not a canvas panel: then the generic AddChild
     -- (overlay or any panel), the slot's alignment copied from the guest bar's, and the inner bar moved by the partner->guest step
     local slot = valid(panel) and try(function() return panel:AddChildToCanvas(w) end) or nil
@@ -2648,6 +2675,7 @@ function pbTick()
         if not valid(pbBar) then pbFailAt = now; return end
         pbFailAt = nil
     end
+    pbPlace()
     local names, byName = pbOthers()
     local shown = try(function() return gi.WDT_NPCIndicatorFixPositionPiece.Name:GetText():ToString() end)
     local pick
@@ -9767,6 +9795,12 @@ local function keepDying(rested)
             table.insert(list, 1, s)
         end
     end
+    -- (2027-01-01, two guests) on a guest's PC our own character comes first: CoopNative takes the first one for ours, and our own
+    -- true death is noted at once (the other guest's in the same moment took its place, and we got no death screen)
+    if not isHost and valid(mine) and #list > 1 then
+        local s = string.format("%X", try(function() return mine:GetAddress() end) or 0)
+        for i = 2, #list do if list[i] == s then table.remove(list, i); table.insert(list, 1, s); break end end
+    end
     local line = #list > 0 and table.concat(list, " ") or "0"
     if line ~= lastProtect then
         local f = io.open(WIN64 .. "\\plugins\\CoopNative.protect", "w")
@@ -12969,7 +13003,7 @@ function unstuckTick(world)
     log("unstuck: asked the host's PC to bring us beside the host -> " .. tostring(ok))
     hudNotice("Asking the host's game to bring you over", 3)
 end
--- Our own character in our scenes (12-31, owner: "each player should see their own character"; I-33). scene_own_look=1 (guest):
+-- Our own character in our scenes (12-31, owner: "each player should see their own character"; I-33). On by default (owner 2027-01-01; scene_own_look=0 = off), guest:
 -- while a story scene has our camera, the host's character - the one the scene moves on every PC - wears OUR look on OUR screen:
 -- CoopNative keeps its look ("lookkeep"), applies the copy of ours kept since the join with the component's own look handler, locally
 -- ("lookown"), and puts its look back when the scene ends ("lookrestore"). A new host character in the scene (the boss intro gives
@@ -12994,7 +13028,7 @@ function solMine()
 end
 function solTick()
     local now = os.clock()
-    if now - solIniAt >= 2 then solIniAt = now; solIni = iniHas("scene_own_look=1") end
+    if now - solIniAt >= 2 then solIniAt = now; solIni = not iniHas("scene_own_look=0") end
     if not solIni and not solOn then return end
     if now - solAt < 0.25 then return end
     solAt = now

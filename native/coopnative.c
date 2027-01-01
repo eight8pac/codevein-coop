@@ -456,7 +456,7 @@ static void detour_look_sender(void *comp) {
     }
     g_orig_look_sender(comp);
 }
-// (12-31, owner: "each player should see their own character") our look in our scenes (scene_own_look=1; CoopProbe drives it on a
+// (12-31, owner: "each player should see their own character") our look in our scenes (on by default, scene_own_look=0 = off; CoopProbe drives it on a
 // guest): while a scene has his camera, the host's character on HIS screen gets his own look (the copy kept since the join,
 // g_look_saved), applied locally through the component's own handler of the look multicast (vtable +0x438, the call the
 // MulticastParameterSync thunk 0x140A20C90 -> 0x1477F0C60 makes when a look arrives): no RPC, no other PC changes. The character's
@@ -2508,6 +2508,8 @@ static uint64_t detour_relb(uint64_t o, uint64_t b, uint64_t c, uint64_t d) {
 }
 typedef void (*rec_flag_fn)(void *world, uint64_t *fstr, char v);
 static rec_flag_fn g_orig_setflag;
+static volatile LONG g_sim_guests;   // test copies only ("simguest <n> [<his character>]"): simulated guests in this session
+static volatile uintptr_t g_sim_char;
 static void detour_setflag(void *world, uint64_t *fstr, char v) {
     if (REC_CAP(5, 600) && fstr && fstr[0] && readable(fstr[0], 2)) {
         char s[90]; int n = *(int *)(fstr + 1), i = 0;
@@ -2620,6 +2622,20 @@ static uint8_t detour_multiplay(void *ctx) {
     // (11-27 23:04 round 10) not for copies of the host's characters (Role 1 here): the 20 seat cameras took it on his PC, stayed counted
     // anyway (a copy finishes with the host's side) and sent no report, so the host's 20 waited too and both PCs hung before the
     // cutscene. Only characters that exist on his PC alone (Role 3 here) take it; the Home Base lock itself is reset by v6 (below).
+    // (2027-01-01, test_commands=1 only) a simulated second guest has no PC to report a character: his report is added once the one real
+    // guest's own is in (reports exactly 1), so the wait for the real one stays as it is.
+    // His own character takes the solo setup: no PC of his sends its starting data, so the real guest's game never reports it.
+    if (r && g_sim_guests && caller == 0x145DA0630ULL && ctx && (uintptr_t)ctx == g_sim_char) {
+        static volatile LONG simc;
+        if (InterlockedIncrement(&simc) <= 60) logf_("sim guest: his own character 0x%llX takes the solo setup", (unsigned long long)(uintptr_t)ctx);
+        return 0;
+    }
+    if (r && g_sim_guests && caller == 0x145DA0630ULL && ctx && readable((uintptr_t)ctx + 0xB9C, 4) && readable((uintptr_t)ctx, 0x120) &&
+        *(uint8_t *)((uintptr_t)ctx + 0x118) == 3 && *(int *)((uintptr_t)ctx + 0xB9C) == 1) {
+        static volatile LONG simn;
+        *(int *)((uintptr_t)ctx + 0xB9C) = 1 + (int)g_sim_guests;
+        if (InterlockedIncrement(&simn) <= 200) logf_("sim guest: his report for character 0x%llX added (the real guest's is in)", (unsigned long long)(uintptr_t)ctx);
+    }
     if (r && caller == 0x145DA0630ULL && !g_host_pc && g_hb_npc_at && GetTickCount64() - g_hb_npc_at < 300000 && ctx && readable((uintptr_t)ctx, 0x120) &&
         *(uint8_t *)((uintptr_t)ctx + 0x118) == 3 &&
         g_player_vt && *(uintptr_t *)ctx != g_player_vt && *(uintptr_t *)ctx != 0x142CE5940ULL) {
@@ -3677,6 +3693,13 @@ static void run_command(char *buf) {
         if (InterlockedExchange(&g_note_n, n) != n) logf_("notice: %ld death notice rule(s) from CoopProbe", n);
     } else if (sscanf(buf, "lookcap %llx", &a) == 1) {
         g_look_cap_comp = (uintptr_t)a; InterlockedExchange(&g_look_cap_pending, 1);
+    } else if (strncmp(buf, "simguest ", 9) == 0) {
+        static char sini[32768];
+        if (!read_small_file("CoopNative.ini", sini, sizeof sini) || !strstr(sini, "\ntest_commands=1")) { logf_("simguest: only with test_commands=1"); return; }
+        LONG n = buf[9] >= '0' && buf[9] <= '2' ? buf[9] - '0' : 0;
+        unsigned long long sc = 0; sscanf(buf + 9, "%*d %llx", &sc);
+        g_sim_char = (uintptr_t)sc;
+        if (InterlockedExchange(&g_sim_guests, n) != n) logf_("sim guest: %ld simulated guest(s)", n);
     } else if (strncmp(buf, "ncall ", 6) == 0) {
         static char nini[32768]; unsigned long long v[5] = {0};
         if (!read_small_file("CoopNative.ini", nini, sizeof nini) || !strstr(nini, "\ntest_commands=1")) { logf_("ncall: only with test_commands=1"); return; }
@@ -6089,7 +6112,6 @@ typedef uint8_t (*trydeath_fn)(void *world, void *target, uint8_t a3, uint8_t a4
 typedef void (*deathproc_fn)(void *component, void *arg);
 static trydeath_fn g_orig_try_death;
 static deathproc_fn g_orig_death_process;
-static volatile ULONGLONG g_last_death_veto_log, g_last_proc_veto_log;
 static int is_protected(uintptr_t who) {
     char buf[128];
     if (!who || !read_small_file("CoopNative.protect", buf, sizeof buf)) return 0;
@@ -6106,7 +6128,61 @@ static int is_protected(uintptr_t who) {
 // CoopProbe starts spectating only then, and teleports the guest next to the host when he is revived on the host's rest.
 // The marker is "<hex address> <source>": T = TryExecuteDeath (a death request while standing: an enemy hit, after which he goes
 // down, or a fall, after which he stays standing), P = DeathProcess (his revive window ran out). CoopProbe tells them apart (session 9).
+// (2027-01-01, two guests) the file holds ONE character and CoopProbe needs up to ~1 s to deal with it. Two guests down in the same
+// second: the second one's mark was dropped (the log limit of 1 per second also covered it) and he lay there until the fight was lost.
+// Now every character has his own limit, and a mark that comes less than 3 s after another character's waits for its turn
+// (true_death_pump, worker thread: as soon as the file is free again, or after those 3 s). td_queue=0 in CoopNative.ini = off.
+static struct { uintptr_t who; char src; } g_td_q[8];
+static int g_td_n; static uintptr_t g_td_last; static ULONGLONG g_td_last_at;
+static struct { uintptr_t who; ULONGLONG at; } g_td_seen[8];
+static CRITICAL_SECTION g_td_lock; static volatile LONG g_td_lock_init;
+static void td_lock(void) {
+    if (InterlockedCompareExchange(&g_td_lock_init, 1, 0) == 0) { InitializeCriticalSection(&g_td_lock); InterlockedExchange(&g_td_lock_init, 2); }
+    while (g_td_lock_init != 2) Sleep(0);
+    EnterCriticalSection(&g_td_lock);
+}
+static int td_first_in_second(uintptr_t who) {   // 1 = not seen for this character in the last second
+    ULONGLONG now = GetTickCount64(); int old = 0, r = 1;
+    td_lock();
+    for (int i = 0; i < 8; i++) {
+        if (g_td_seen[i].who == who) { r = now - g_td_seen[i].at > 1000; old = i; break; }
+        if (g_td_seen[i].at < g_td_seen[old].at) old = i;
+    }
+    if (r) { g_td_seen[old].who = who; g_td_seen[old].at = now; }
+    LeaveCriticalSection(&g_td_lock);
+    return r;
+}
+static void write_true_death(uintptr_t who, char src);
 static void note_true_death(uintptr_t who, char src) {
+    static int on = -1;
+    if (on < 0) { static char b[32768]; on = !(read_small_file("CoopNative.ini", b, sizeof b) && strstr(b, "\ntd_queue=0")); }
+    ULONGLONG now = GetTickCount64();
+    // a guest's PC: his own death counts first (the first protected character is his own), the other guest's never takes its place
+    uintptr_t own = on && !g_host_pc ? first_protected() : 0;
+    if (own && own != who) { char b[48]; if (read_small_file("CoopNative.truedead", b, sizeof b) && strtoull(b, NULL, 16) == own) return; }
+    td_lock();
+    if (own && own == who) { g_td_n = 0; g_td_last = who; g_td_last_at = now; write_true_death(who, src); }
+    else if (on && g_td_last && g_td_last != who && now - g_td_last_at < 3000) {
+        int k = 0; while (k < g_td_n && g_td_q[k].who != who) k++;
+        if (k == g_td_n && g_td_n < 8) { g_td_q[g_td_n].who = who; g_td_q[g_td_n].src = src; g_td_n++;
+            logf_("true death of 0x%llX: another one (0x%llX) was noted %llu ms ago -> its turn comes next", (unsigned long long)who, (unsigned long long)g_td_last, now - g_td_last_at); }
+    } else { g_td_last = who; g_td_last_at = now; write_true_death(who, src); }
+    LeaveCriticalSection(&g_td_lock);
+}
+static void true_death_pump(void) {
+    char b[48];
+    if (!g_td_n) return;
+    td_lock();
+    int freed = read_small_file("CoopNative.truedead", b, sizeof b) && strtoull(b, NULL, 16) == 0;
+    if (g_td_n && (freed || GetTickCount64() - g_td_last_at >= 3000)) {
+        uintptr_t who = g_td_q[0].who; char src = g_td_q[0].src;
+        g_td_n--; memmove(&g_td_q[0], &g_td_q[1], g_td_n * sizeof g_td_q[0]);
+        if (is_protected(who)) { g_td_last = who; g_td_last_at = GetTickCount64(); write_true_death(who, src); logf_("true death of 0x%llX: noted now (%s)", (unsigned long long)who, freed ? "the one before is done" : "3 s later"); }
+        else logf_("true death of 0x%llX: not in the session any more -> dropped", (unsigned long long)who);
+    }
+    LeaveCriticalSection(&g_td_lock);
+}
+static void write_true_death(uintptr_t who, char src) {
     char path[MAX_PATH];
     snprintf(path, sizeof path, "%sCoopNative.truedead", g_dir);
     FILE *f = _fsopen(path, "w", _SH_DENYNO);
@@ -6114,9 +6190,7 @@ static void note_true_death(uintptr_t who, char src) {
 }
 static uint8_t detour_try_death(void *world, void *target, uint8_t a3, uint8_t a4, uint8_t a5) {
     if (is_protected((uintptr_t)target)) {
-        ULONGLONG now = GetTickCount64();
-        if (now - g_last_death_veto_log > 1000) {
-            g_last_death_veto_log = now;
+        if (td_first_in_second((uintptr_t)target)) {
             logf_("TryExecuteDeath on 0x%llX (args %u %u %u)  *** VETOED (keep_dying) ***",
                   (unsigned long long)(uintptr_t)target, a3, a4, a5);
             note_true_death((uintptr_t)target, 'T');
@@ -6464,9 +6538,7 @@ static void detour_death_process(void *component, void *arg) {
     uintptr_t c = (uintptr_t)component, who = 0;
     if (c && readable(c + 0xE8, 8)) who = *(uintptr_t *)(c + 0xE8);
     if (is_protected(who)) {
-        ULONGLONG now = GetTickCount64();
-        if (now - g_last_proc_veto_log > 1000) {
-            g_last_proc_veto_log = now;
+        if (td_first_in_second(who)) {
             logf_("DeathProcess for 0x%llX  *** VETOED (keep_dying) ***", (unsigned long long)who);
             note_true_death(who, 'P');
         }
@@ -6494,10 +6566,53 @@ static void sync_backtrace(int i) {
     for (USHORT k = 0; k < n; k++) { char one[20]; snprintf(one, sizeof one, " %llX", (unsigned long long)(uintptr_t)frames[k]); strcat_s(bt, sizeof bt, one); }
     logf_("SYNC   backtrace:%s", bt);
 }
+// (2027-01-01, test copies only, "simguest") the simulated guest's level and blood code: every such message of a real character
+// (FSyncData = 8 lists) is kept as a copy per component class, and the simulated character's own, sent empty by tools/simguest.lua, is
+// answered with that copy. Call frame: +0x28 = the parameters. No copy yet = his call is left out (empty lists crash the game's reader).
+static struct { uintptr_t cls; uint8_t *d; } g_sim_sync[8];
+static int sim_sync(void *c, void *st, uintptr_t *was) {
+    static const int es[8] = {4, 4, 1, 0x18, 0x10, 8, 8, 1};   // int, float, bool, text, string, name, object, enum
+    uintptr_t comp = (uintptr_t)c; *was = 0;
+    if (!g_sim_guests || !comp || !readable(comp, 0x28) || !readable((uintptr_t)st + 0x28, 8)) return 1;
+    uintptr_t cls = *(uintptr_t *)(comp + 0x10), loc = *(uintptr_t *)((uintptr_t)st + 0x28);
+    int slot = -1;
+    for (int k = 0; k < 8 && slot < 0; k++) if (g_sim_sync[k].cls == cls || !g_sim_sync[k].cls) slot = k;
+    if (slot < 0) return 1;
+    int all = 0; if (loc && readable(loc, 0x88)) for (int k = 0; k < 8; k++) all += *(int *)(loc + k * 0x10 + 8);
+    if (!all || *(uintptr_t *)(comp + 0x20) == g_sim_char) {   // a real message is never empty
+        if (!g_sim_sync[slot].cls) { logf_("sim guest: no recorded data for component 0x%llX -> call left out", (unsigned long long)comp); return 0; }
+        *was = loc; *(uintptr_t *)((uintptr_t)st + 0x28) = (uintptr_t)g_sim_sync[slot].d;
+        logf_("sim guest: component 0x%llX gets the recorded data", (unsigned long long)comp);
+        return 1;
+    }
+    if (!loc || !readable(loc, 0x88)) return 1;
+    // only a guest's (RemoteRole 2 = played on another PC): the host's blood code data on a guest's character crashed the look handler
+    { uintptr_t own = *(uintptr_t *)(comp + 0x20); if (!own || !readable(own + 0x8F, 1) || *(uint8_t *)(own + 0x8F) != 2) return 1; }
+    uint8_t *d = calloc(1, 0x88);   // kept for good: a few hundred bytes per respawn, test copies only
+    if (!d) return 1;
+    for (int k = 0; k < 8; k++) {
+        uint8_t *src = *(uint8_t **)(loc + k * 0x10); int n = *(int *)(loc + k * 0x10 + 8);
+        if (!src || n <= 0 || n > 4096 || !readable((uintptr_t)src, (size_t)n * es[k])) continue;
+        uint8_t *q = malloc((size_t)n * es[k]); if (!q) continue;
+        memcpy(q, src, (size_t)n * es[k]);
+        for (int e = 0; e < n; e++) {
+            if (es[k] == 0x18) { uintptr_t rc = *(uintptr_t *)(q + e * 0x18 + 8); if (rc && readable(rc + 8, 4)) InterlockedIncrement((volatile LONG *)(rc + 8)); }
+            if (es[k] == 0x10) { uint8_t *w = *(uint8_t **)(q + e * 0x10); int wn = *(int *)(q + e * 0x10 + 8);
+                uint8_t *wc = (w && wn > 0 && wn < 4096 && readable((uintptr_t)w, (size_t)wn * 2)) ? malloc((size_t)wn * 2) : NULL;
+                if (wc) memcpy(wc, w, (size_t)wn * 2);
+                *(uint8_t **)(q + e * 0x10) = wc; *(int *)(q + e * 0x10 + 8) = *(int *)(q + e * 0x10 + 12) = wc ? wn : 0; }
+        }
+        *(uint8_t **)(d + k * 0x10) = q; *(int *)(d + k * 0x10 + 8) = n; *(int *)(d + k * 0x10 + 12) = n;
+    }
+    g_sim_sync[slot].d = d; g_sim_sync[slot].cls = cls;
+    return 1;
+}
 #define SYNC_DETOUR(i) static void sync_det_##i(void *c, void *st, void *r) { \
+    uintptr_t sim_was = 0; if (i == 2 && !sim_sync(c, st, &sim_was)) return; \
     if (i == 1 && g_tp_pending && InterlockedExchange(&g_tp_pending, 0)) { logf_("teleport: characters re-spawned (arrived)"); write_teleport_marker("arrived"); g_tp_arrived_at = GetTickCount64(); } \
     if (InterlockedIncrement(&g_sync_count[i]) <= 400) { logf_("SYNC %s on 0x%llX", g_sync_name[i], (unsigned long long)(uintptr_t)c); sync_backtrace(i); } \
-    g_sync_orig[i](c, st, r); }
+    g_sync_orig[i](c, st, r); \
+    if (sim_was) *(uintptr_t *)((uintptr_t)st + 0x28) = sim_was; }
 SYNC_DETOUR(0)
 SYNC_DETOUR(1)
 SYNC_DETOUR(2)
@@ -8643,6 +8758,7 @@ static DWORD WINAPI worker(LPVOID unused) {
         clamp_lock_counters();
         Sleep(200);
         read_settings();
+        true_death_pump();
         run_commands();
         if (g_seats_on) head_read();
         if (g_fade_hold && GetTickCount64() - g_fade_hold_at > 120000)   /* last resort (teleport gate caps itself at 110 s) */ { g_fade_release_ctx = 0; InterlockedExchange(&g_fade_release_pending, 1); g_fade_hold_at = GetTickCount64(); }

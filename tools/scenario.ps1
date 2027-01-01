@@ -90,9 +90,14 @@ function Since($who, [long]$from, [string]$expect, [int]$timeout = 20) {
     return $null
 }
 # (12-31) any log of a PC (CoopNative.log for the screen watch) from a byte offset
-function FileLen($who, [string]$file) { $p = Join-Path $PC[$who].Win64 $file; if (Test-Path $p) { (Get-Item $p).Length } else { 0 } }
-function FileLines($who, [string]$file, [long]$from) {
+# (2027-01-01) a crashed game can still hold CoopNative.log: the next one then writes CoopNative.log.1 (false FAILs) -> the newer of the two
+function NewerLog($who, [string]$file) {
     $p = Join-Path $PC[$who].Win64 $file
+    if ((Test-Path "$p.1") -and (-not (Test-Path $p) -or (Get-Item "$p.1").LastWriteTime -gt (Get-Item $p).LastWriteTime)) { "$p.1" } else { $p }
+}
+function FileLen($who, [string]$file) { $p = NewerLog $who $file; if (Test-Path $p) { (Get-Item $p).Length } else { 0 } }
+function FileLines($who, [string]$file, [long]$from) {
+    $p = NewerLog $who $file
     if (-not (Test-Path $p)) { return @() }
     $fs = [System.IO.File]::Open($p, 'Open', 'Read', 'ReadWrite')
     try {
@@ -253,7 +258,7 @@ function GuestWalkIn {
     GuardOn $false
     $f = LogLen 'host'
     Step 'host' 't_wipe' 'test: wipe:' 15 | Out-Null
-    Since 'host' $f 'STATE role=3 .*boss=0 .*players=\[[^\]:]*:ok,[^\]:]*:ok\]' 60 | Out-Null
+    Since 'host' $f 'STATE role=3 .*boss=0 .*players=\[[^\]:]*:ok(,[^\]:]*:ok)+\]' 60 | Out-Null
     Start-Sleep -Seconds 3
     Step 'host' 'tp' 'tp \(' 15 | Out-Null
     Start-Sleep -Seconds 3
@@ -358,7 +363,7 @@ function Wipe-Steps([string]$wipeCmd = 't_wipe', [string]$tag = '') {
         Check ($tag + 'wipe noticed as a lost fight') ([bool]$lost) "$lost"
     }
     $reset = Since 'host' $from 'lost boss fight: the boss area is reset|STATE role=3 .*boss=0' 120
-    $alive = Since 'host' $from 'STATE role=3 .*boss=0 .*players=\[[^\]:]*:ok,[^\]:]*:ok\]' 150
+    $alive = Since 'host' $from 'STATE role=3 .*boss=0 .*players=\[[^\]:]*:ok(,[^\]:]*:ok)+\]' 150
     $back = NewLines 'host' $from | Where-Object { $_ -match 'revive: after the lost boss fight|group respawn for .* done|spawn queue: .* done' } | Select-Object -Last 1
     Check ($tag + 'boss area reset after the respawn') ([bool]$reset) "$reset"
     Check ($tag + 'both players alive again (no softlock)') ([bool]$alive) "$alive"
