@@ -2656,6 +2656,128 @@ function pbMake(hud, gi, bi)
     log("player bar: extra bar made above the guest bar: " .. how)
     return w
 end
+-- Player icons (the game's co-op reward icons). The one table is DT_MultiplayReward_Coop: 30 rows, 14 with an icon of their own, the
+-- others are titles and share T_TitleIcon_01. A player's choice is a row name in his HumanContextComponent (RewardIcon), on every PC.
+function iconOfRow(row)
+    local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local out = {}
+    if not valid(h) or not pcall(function() h:GetMultiplayRewardInfo(0, FName(row), out) end) then return nil end
+    local t = out.RewardIcon
+    return valid(t) and t or nil
+end
+-- (2027-01-01, owner: "I'd prefer if all of them were unlocked so that each player can pick their own. It'd make knowing who is who
+-- easier") the icon page of the menu (WDT_MultiIconList) offers only earned icons, in its array Thumbnail. UE4SS cannot hook the page's
+-- function, so the open page is watched: the missing icons are added and the game builds its grid again. Only the offer grows: no
+-- rank, flag or reward item is touched, and the choice takes the game's own way (row looked up by the picture). icons_all=0 = off
+iconPage, iconPageAt, iconPageN = nil, -1000, nil
+function iconFill(page)
+    local arr = page.Thumbnail
+    local have, n0 = {}, #arr
+    for i = 1, n0 do local t = arr[i]; if valid(t) then have[name(t)] = true end end
+    for r = 1, 60 do
+        local t = iconOfRow(tostring(r))
+        if t and not have[name(t)] and name(t):find("^T_OmertaIcon") then
+            have[name(t)] = true
+            arr[#arr + 1] = t
+        end
+    end
+    local n1 = #arr
+    if n1 > n0 then
+        page.OmertaGridBox:RebuildWidgets(n1)
+        pcall(function() page.Text_ListEmpty:SetVisibility(1) end)
+    end
+    return n0, n1
+end
+function iconTick()
+    local now = os.clock()
+    if not valid(iconPage) then
+        if now - iconPageAt < 1 then return end
+        iconPageAt, iconPageN = now, nil
+        iconPage = FindFirstOf("WDT_MultiIconList_C")
+        if not valid(iconPage) then return end
+    end
+    local n = try(function() return #iconPage.Thumbnail end) or 0
+    if n == iconPageN then return end
+    iconPageN = n
+    if n == 0 then return end
+    local ok, n0, n1 = pcall(iconFill, iconPage)
+    iconPageN = try(function() return #iconPage.Thumbnail end) or n
+    log("icons: the page offers " .. n .. " earned icon(s) -> " .. (ok and (tostring(n1) .. " to choose from") or ("FAILED: " .. tostring(n0))))
+end
+-- (2027-01-01, owner: "add the portrait to the third player's hp bar too") the picture on the game's bars is the player's own icon
+-- (Image_AnotherIcon, set with SetRewardIcon). Looked up every second: it arrives after the character and can change. bar_icon=0 = off
+pbIconAt, pbIconKey = -1000, nil
+function iconRow(q)
+    local cls = StaticFindObject("/Script/Extensions.HumanContextComponent")
+    local hc = valid(cls) and valid(q) and try(function() return q:GetComponentByClass(cls) end) or nil
+    return valid(hc) and try(function() return hc.RewardIcon.RowName:ToString() end) or nil
+end
+-- (2027-01-01, seen after a wipe with three players) a guest's new character starts with the HOST's icon and title, and his next save
+-- would keep them. Our own choice is remembered (alone, hosting, or changed by us on a settled character) and, as a guest, set again on
+-- each new character through the game's own function, which also tells the host. icon_keep=0 = off
+ikAt, ikPawn, ikPawnAt, ikOwn, ikDone = -1000, nil, 0, nil, false
+function iconKeep()
+    local now = os.clock()
+    if now - ikAt < 0.5 then return end
+    ikAt = now
+    local pc, gs = localPC(), appGS()
+    local mine = valid(pc) and try(function() return pc.Pawn end) or nil
+    if not (valid(gs) and valid(mine) and name(mine):find("BP_Player_C", 1, true)) then return end
+    local a = try(function() return mine:GetAddress() end)
+    if a ~= ikPawn then ikPawn, ikPawnAt, ikDone = a, now, false end
+    local cls = StaticFindObject("/Script/Extensions.HumanContextComponent")
+    local hc = valid(cls) and try(function() return mine:GetComponentByClass(cls) end) or nil
+    local icon = valid(hc) and try(function() return hc.RewardIcon.RowName:ToString() end) or nil
+    local title = valid(hc) and try(function() return hc.RewardAnotherName.RowName:ToString() end) or nil
+    if not (icon and title) then return end
+    local age = now - ikPawnAt
+    if try(function() return gs.Role end) ~= 1 then
+        if age > 3 then ikOwn = { icon = icon, title = title } end
+        return
+    end
+    if not ikDone then
+        if age < 2 then return end   -- the new character's data has arrived by then
+        if ikOwn and (ikOwn.icon ~= icon or ikOwn.title ~= title) then
+            local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+            local ok = pcall(function()
+                if ikOwn.icon ~= icon then h:SetRewardIconRowName(mine, 0, FName(ikOwn.icon)) end
+                if ikOwn.title ~= title then h:SetRewardAnotherNameRowName(mine, 0, FName(ikOwn.title)) end
+            end)
+            log(string.format("icons: our new character had icon %s, title %s -> our own again (icon %s, title %s) %s", icon, title, ikOwn.icon, ikOwn.title, ok and "ok" or "FAILED"))
+        end
+        ikDone = now
+        return
+    end
+    if now - ikDone > 3 then ikOwn = { icon = icon, title = title } end
+end
+function pbIcon(q, pick, gi, other)
+    local now = os.clock()
+    if now - pbIconAt < 1 then return end
+    pbIconAt = now
+    -- the game's own guest bar is fed by every guest: name and health of one, the icon of whoever's came last (seen with two guests).
+    -- It gets the icon of the player whose name it shows
+    local ot = valid(other) and iconRow(other) or nil
+    ot = ot and iconOfRow(ot)
+    if ot and try(function() return name(gi.WDT_NPCIndicatorFixPositionPiece.Image_AnotherIcon.Brush.ResourceObject) end) ~= name(ot) then
+        log("player bar: the game's bar had another player's icon -> " .. name(ot) .. (pcall(function() gi:SetRewardIcon(ot) end) and "" or " FAILED"))
+    end
+    local cls = StaticFindObject("/Script/Extensions.HumanContextComponent")
+    local hc = valid(cls) and try(function() return q:GetComponentByClass(cls) end) or nil
+    local row = valid(hc) and try(function() return hc.RewardIcon.RowName:ToString() end) or nil
+    if not row then return end
+    local vt = try(function() return hc.RewardViewType end)
+    local key = pick .. " " .. row .. " " .. tostring(vt)
+    if key == pbIconKey then return end
+    pbIconKey = key
+    local t = iconOfRow(row)
+    local ok = pcall(function()
+        if type(vt) == "number" then pbBar:SetRewardViewType(vt) end
+        if t then pbBar:SetRewardIcon(t) end
+        -- shown for "all" (0) and "icon only" (1), as on the game's own bars
+        pbBar.WDT_NPCIndicatorFixPositionPiece.Overlay_AnotherIconView:SetVisibility((t and vt ~= 2) and 4 or 1)
+    end)
+    log("player bar: portrait of " .. pick .. ": row " .. row .. " = " .. (t and name(t) or "none") .. ", view type " .. tostring(vt) .. (ok and "" or " FAILED"))
+end
 function pbTick()
     local want = pbForce or ptMulti()
     if not want then
@@ -2671,7 +2793,7 @@ function pbTick()
     if not (valid(gi) and valid(bi)) then return end
     if not valid(pbBar) then
         if pbFailAt and now - pbFailAt < 30 then return end   -- (12-10) a failed attempt is retried after 30 s, not 4 times a second
-        pbBar = pbMake(hud, gi, bi); pbShown = nil
+        pbBar = pbMake(hud, gi, bi); pbShown = nil; pbIconKey = nil
         if not valid(pbBar) then pbFailAt = now; return end
         pbFailAt = nil
     end
@@ -2693,8 +2815,10 @@ function pbTick()
         pbShown = pick
         pcall(function() pbBar:SetVisibility(4) end)
         pcall(function() pbBar:UpdateCharacterNameIndicator(FText(pick)) end)
+        pcall(function() pbBar.WDT_NPCIndicatorFixPositionPiece.Name:SetText(FText(pick)) end)   -- (2027-01-01) the call above left it empty
         log("player bar: the extra bar shows " .. pick .. " (the game's guest bar shows " .. tostring(shown) .. ")")
     end
+    if not iniHas("bar_icon=0") then pbIcon(q, pick, gi, byName[shown]) end
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local hp, mx = try(function() return helper:GetHealth(q) end), try(function() return helper:GetMaxHealth(q) end)
     if type(hp) == "number" and type(mx) == "number" and mx > 0 then pcall(function() pbBar:UpdateHPIndicator(hp, mx) end) end
@@ -9385,6 +9509,8 @@ local function groupTeleport()
     pcall(lookTick)
     pcall(joinCheckTick)
     pcall(pbTick)
+    if not iniHas("icons_all=0") then pcall(iconTick) end
+    if not iniHas("icon_keep=0") then pcall(iconKeep) end
     pcall(voteTick)
     pcall(droppedRpcTick)
     pcall(tgSettleTick)
