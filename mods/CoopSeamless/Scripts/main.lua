@@ -20,6 +20,8 @@ local FIELD, BOSSAREA, CINEMATICS, ENEMYRESET = 1, 2, 4, 8   -- ESessionOpenness
 local ROLE_AUTHORITY = 3
 
 local MOD_DIR = debug.getinfo(1, "S").source:match("^@(.*)[/\\]Scripts[/\\]main%.lua$") or "."
+WIN64_DIR = MOD_DIR:match("^(.*)[/\\]ue4ss[/\\]Mods[/\\]") or "."   -- (12-10) the game's Win64 folder (plugins\CoopNative.cmd)
+gameOpenSent, gameOpenAt = nil, nil
 local function log(s) print(TAG .. os.date("%H:%M:%S ") .. tostring(s) .. "\n") end
 local function valid(o) return o ~= nil and o:IsValid() end
 local function try(f, ...) local ok, v = pcall(f, ...); if ok then return v end return nil end
@@ -492,6 +494,13 @@ local function tick()
             local others = {}
             for _, n in ipairs(names) do if n ~= me then others[#others + 1] = n end end
             savedHost = #others == 1 and others[1] or nil
+            -- (12-10, party framework) with two guests there are two other names: the host is the game's own host actor
+            if not savedHost then
+                local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+                local h = valid(helper) and try(function() return helper:GetHostActor(s.gs) end) or nil
+                local hn = valid(h) and try(function() return h.PlayerState.PlayerName:ToString() end) or nil
+                if type(hn) == "string" and hn ~= "" and hn ~= me then savedHost = hn end
+            end
             saveState("guest", savedHost)
         end
     end
@@ -500,6 +509,15 @@ local function tick()
 
     local line = stateLine(s)
     if line ~= lastLine then log("STATE " .. line); lastLine = line end
+    -- (12-10, party framework) the host's game's own wish for the session (public, every channel open) for CoopNative's lobby rules:
+    -- room for another guest only while the game itself would take one; on change and every 3 s
+    if s.authority then
+        local open = s.public == true and s.ch[FIELD] == true and s.ch[BOSSAREA] == true and s.ch[CINEMATICS] == true and s.ch[ENEMYRESET] == true
+        if open ~= gameOpenSent or now - (gameOpenAt or 0) >= 3 then
+            local f = io.open(WIN64_DIR .. "\\plugins\\CoopNative.cmd", "a")
+            if f then f:write("gameopen " .. (open and "1" or "0") .. "\n"); f:close(); gameOpenSent, gameOpenAt = open, now end
+        end
+    end
 
     -- un-grey the menu entry wherever hosting makes sense, also before the first (manual) signal
     allowSend = cfg.host ~= "off" and s.online and s.prohib == false and s.boss == 0
