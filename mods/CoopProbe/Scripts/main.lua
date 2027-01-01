@@ -10331,6 +10331,51 @@ function difficultyTick()
     end
     for a in pairs(diffRec) do if not seen[a] then diffRec[a] = nil end end
 end
+-- Share health cooldown (2027-01-01, owner: "double the cooldown for the revive / share hp thing", "a balance change that can be adjusted in
+-- the .ini file"). share_health_cooldown in seamless_coop_settings.ini [Difficulty], in seconds: 15 = the game's own, 30 when the line is
+-- missing. The skill is BP_RenketsuFunction_GiftHeal; its data DA_RenketsuArticle_GiftHeal holds ArticleContext.RecastTime. Only while
+-- players are together; the host's number counts and goes to the guests ("CoopShare:<seconds>", on a change and every 10 s). Alone again:
+-- the game's own number. An AI partner uses the same data.
+shCfg, shBase, shIn, shInAt, shAt, shSentAt, shSent, shLast = nil, nil, nil, -1000, -1000, -1000, nil, nil
+function shareHealthTick()
+    local now = os.clock()
+    if now - shAt < 2 then return end
+    shAt = now
+    if not shCfg then
+        local f = io.open(WIN64 .. "\\seamless_coop_settings.ini", "r")
+        local t = f and ("\n" .. (f:read("*a") or "")) or "\n"
+        if f then f:close() end
+        local v = tonumber((t:match("\n%s*share_health_cooldown%s*=%s*([%d%.]+)")))
+        shCfg = (v and v >= 1 and v <= 600) and v or 30
+        log(string.format("share health: cooldown %g s from the settings file%s", shCfg, v == shCfg and "" or " (line missing or not 1 to 600 -> 30)"))
+    end
+    local gs = appGS()
+    if not valid(gs) then return end
+    local want
+    if try(function() return gs.Role end) == 3 then
+        local guests = {}
+        for _, c in ipairs(FindAllOf("ActionPlayerController_C") or {}) do
+            if valid(c) and not try(function() return c:IsLocalController() end) then guests[#guests + 1] = c end
+        end
+        if #guests > 0 then
+            want = shCfg
+            if shSent ~= #guests or now - shSentAt > 10 then
+                shSent, shSentAt = #guests, now
+                for _, c in ipairs(guests) do pcall(function() c:ClientMessage(string.format("CoopShare:%g", shCfg), FName("None"), 0) end) end
+            end
+        else shSent = nil end
+    elseif shIn and now - shInAt < 40 then want = shIn end
+    local a = StaticFindObject("/Game/Characters/Blueprints/Player/Ketsugi/DA_RenketsuArticle_GiftHeal.DA_RenketsuArticle_GiftHeal")
+    if not valid(a) then return end
+    local cur = try(function() return a.ArticleContext.RecastTime end)
+    if type(cur) ~= "number" or cur <= 0 then return end
+    if not shBase then shBase = cur end
+    want = want or shBase
+    if math.abs(cur - want) > 0.01 then
+        local ok = pcall(function() a.ArticleContext.RecastTime = want end)
+        log(string.format("share health: cooldown %g -> %g s %s (read back %s)", cur, want, ok and "set" or "FAILED", tostring(try(function() return a.ArticleContext.RecastTime end))))
+    end
+end
 -- 2026-11-25 playthrough (owner, as the guest: "cant see weapon after cutscene ... i couldnt see his weapon"; switching weapons brought
 -- it back before). A cutscene hides the players' weapons on each PC and shows them again for the own character; the other player's copy
 -- stays without one. When a cutscene has been over for 2 s (no level sequence playing, not in Home Base, not in a memory, no group
@@ -10668,6 +10713,7 @@ pcall(function()
     RegisterHook("/Script/Engine.PlayerController:ClientMessage", function(ctx, s)
         local text = try(function() return s:get():ToString() end)
         if text and text:find("^CoopVis:") then visIn[#visIn + 1] = text:sub(9) end
+        if text and text:find("^CoopShare:") then shIn, shInAt = tonumber(text:match("^CoopShare:([%d%.]+)")), os.clock() end
         if text and text:find("^CoopRec") then recIn[#recIn + 1] = text end
         if text and text:find("^CoopFS:piano:") then pcall(pnIn, text)
         elseif text and text:find("^CoopFS:") then fsIn[#fsIn + 1] = text end
@@ -16212,7 +16258,7 @@ coopLoopGT(200, function()
         if next(introBaseCheck) then pcall(introBaseCheckTick) end
         if not coopLoading then pcall(namesTick) end
         if not coopLoading then pcall(enemyStateTick) end
-        if not coopLoading then pcall(difficultyTick) end
+        if not coopLoading then pcall(difficultyTick); pcall(shareHealthTick) end
         if rested then reviveDue = { why = "the host's rest", at = os.clock() } end
         local ok, e = pcall(groupRest, rested)
         if not ok and not groupRestErr then groupRestErr = true; log("group rest ERROR " .. tostring(e):sub(1, 160)) end

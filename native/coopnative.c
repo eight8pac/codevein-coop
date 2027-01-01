@@ -5356,23 +5356,23 @@ static LRESULT CALLBACK gs_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     return CallWindowProcW(g_orig_wndproc, h, m, w, l);
 }
-static BOOL CALLBACK gs_find_window(HWND h, LPARAM lp) {
-    DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
-    char cls[64] = "";
-    if (pid == GetCurrentProcessId() && IsWindowVisible(h) && GetClassNameA(h, cls, sizeof cls) && strcmp(cls, "UnrealWindow") == 0) { *(HWND *)lp = h; return FALSE; }
-    return TRUE;
-}
+// (01-01, I-24) the window by its size, not its class: the class is a GUID here, not "UnrealWindow", so this never ran before.
+// Checked every second: a window that is gone (the start picture) is replaced by the next one
+static BOOL CALLBACK sw_find_window(HWND h, LPARAM lp);
 static DWORD WINAPI gs_window_thread(LPVOID unused) {
     (void)unused;
-    for (int i = 0; i < 600 && !g_gs_hwnd; i++) {
-        HWND h = NULL; EnumWindows(gs_find_window, (LPARAM)&h);
-        if (h) {
-            g_orig_wndproc = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)gs_wndproc);
-            g_gs_hwnd = h;
-            logf_("guest save: our game window 0x%llX watched (closing it saves first while we are a guest)", (unsigned long long)(uintptr_t)h);
-        } else Sleep(1000);
+    for (;; Sleep(1000)) {
+        if (g_close_pass) return 0;
+        if (g_gs_hwnd && IsWindow(g_gs_hwnd)) continue;
+        HWND h = NULL; EnumWindows(sw_find_window, (LPARAM)&h);
+        if (!h) continue;
+        WNDPROC was = (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC);
+        if (!was || was == gs_wndproc) continue;
+        g_orig_wndproc = was;   // before ours is in: a message can come at once
+        g_gs_hwnd = h;
+        SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)gs_wndproc);
+        logf_("guest save: our game window 0x%llX watched (closing it saves first while we are a guest)", (unsigned long long)(uintptr_t)h);
     }
-    return 0;
 }
 // ---- Screen watch (12-31, owner: "go ahead with the jank measuring and the mark key") screen_watch=1 (test copies): the brightness of
 // our own game window 10 times a second, from a copy of what the window shows (PrintWindow with PW_CLIENTONLY | PW_RENDERFULLCONTENT:
@@ -9163,6 +9163,8 @@ static void settings_apply(void) {
             char *end; long pct = strtol(val, &end, 10);
             if (end == val || *st_trim(end) || pct < 0 || pct > 1000) logf_("settings: %s = '%s' is not a percentage from 0 to 1000 -> 0 is used", key, val);
             else logf_("settings: %s = %ld %% (the host's CoopProbe applies it)", key, pct);
+        } else if (!_stricmp(key, "share_health_cooldown")) {
+            logf_("settings: share_health_cooldown = %s s (the host's CoopProbe applies it)", val);
         } else {
             logf_("settings: unknown setting '%s' in [%s] -> ignored", key, section);
         }

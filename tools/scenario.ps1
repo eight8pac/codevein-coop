@@ -234,6 +234,56 @@ function Scenario-Wipe2 {
         Step 'host' 't_mark' 'MARK \S+ \(' 15 | Out-Null
     } finally { [System.IO.File]::WriteAllText($hini, $iniOrig) }
 }
+# (01-01, owner: "skip cutscenes to save up on time") the arena's story scene, skipped as a player would (the game's own skip) once it
+# has played for 4 s; no scene within 10 s (seen before, or the boss beaten) = nothing to do
+function SkipArenaScene([long]$from) {
+    $s = Since 'host' $from 'story scene: our game started' 10
+    if (-not $s) { return }
+    Start-Sleep -Seconds 4
+    Step 'host' 't_skip' 'test: skip:' 10 | Out-Null
+}
+# (01-01) the guest's walk through the boss wall. Right after the arena's first story scene the wall lets him through only with a dash
+# (owner 12-26), which the test walk cannot do; without the scene walking is enough. So: 12 s, and if he stands at the wall one wipe and
+# both walk in again. The host (standing still beside the boss meanwhile) would die alone otherwise
+function GuestWalkIn {
+    $gw = Step 'guest' 't_walkin 12' 'test: walkin: (done|FAIL)' 20
+    if ($gw -match '\((inside the arena|at the arena)') { return $gw }
+    Say 'the guest is held at the wall after the scene (a dash would be needed) -> one wipe, then both walk in again'
+    $guard = $script:GuardDeath
+    GuardOn $false
+    $f = LogLen 'host'
+    Step 'host' 't_wipe' 'test: wipe:' 15 | Out-Null
+    Since 'host' $f 'STATE role=3 .*boss=0 .*players=\[[^\]:]*:ok,[^\]:]*:ok\]' 60 | Out-Null
+    Start-Sleep -Seconds 3
+    Step 'host' 'tp' 'tp \(' 15 | Out-Null
+    Start-Sleep -Seconds 3
+    Step 'host' 'bringspawn' 'spawn queue: bringspawn for .* done' 25 | Out-Null
+    Start-Sleep -Seconds 4
+    Step 'host' 't_walkin 40' 'test: walkin: (done|FAIL)' 45 | Out-Null
+    if ($guard) { GuardOn $true }
+    return (Step 'guest' 't_walkin 40' 'test: walkin: (done|FAIL)' 45)
+}
+function Scenario-Leave {
+    # (01-01, I-24 / I-26) the guest closes his game window (the window's own close, as the X does): his game must save before it goes.
+    # Last scenario of a run: his game is closed afterwards
+    $f0 = GuestSaveFile; $t0 = Get-Date
+    Say "guest save before: $(SaveWhere $f0)"
+    $n = Join-Path $PC.guest.Win64 'plugins\CoopNative.log'
+    $w = Get-Content $n | Where-Object { $_ -match 'guest save: our game window .* watched' } | Select-Object -Last 1
+    Check 'leave: the guest game watches its window' ([bool]$w) "$w"
+    $p = Get-Process CodeVein-Win64-Shipping | Where-Object { $_.Path -and $_.Path.StartsWith($PC.guest.Win64, 'OrdinalIgnoreCase') }
+    $from = FileLen 'guest' 'plugins\CoopNative.log'
+    Say "window close sent: $($p.CloseMainWindow())"
+    $gone = $p.WaitForExit(30000)
+    $secs = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
+    $l = @(FileLines 'guest' 'plugins\CoopNative.log' $from | Where-Object { $_ -match 'guest save:' })
+    $l | ForEach-Object { Say "  guest: $_" }
+    Check 'leave: he saves because the window closes' ([bool]($l -match 'window is being closed -> our game saves now')) "$($l | Select-Object -First 1)"
+    Check 'leave: the save was on disk before the window closed' ([bool]($l -match 'our save is written')) "$($l | Select-Object -Last 1)"
+    $f1 = GuestSaveFile
+    Check 'leave: a newer save file' ($f1 -and $f1.LastWriteTime -gt $t0) "$(SaveWhere $f1)"
+    Check 'leave: his game closed by itself' $gone "after $secs s"
+}
 function Wipe-Steps([string]$wipeCmd = 't_wipe', [string]$tag = '') {
     GuardOn $false
     $jf = JankFrom
@@ -249,7 +299,8 @@ function Wipe-Steps([string]$wipeCmd = 't_wipe', [string]$tag = '') {
     $from = LogLen 'host'
     $gfrom = LogLen 'guest'
     $wk = Step 'host' 't_walkin 40' 'test: walkin: (done|FAIL)' 60
-    $gw = Step 'guest' 't_walkin 150' 'test: walkin: (done|FAIL)' 170
+    SkipArenaScene $from
+    $gw = GuestWalkIn
     Say "walk-in: host $wk / guest $gw"
     NewLines 'guest' $gfrom | Where-Object { $_ -match 'test: walkin: (blocked|moving again|our character is now)' } |
         ForEach-Object { Say ("  guest walk: " + ($_ -replace '^\[[^\]]*\]\s*', '')) }
@@ -432,7 +483,8 @@ function BossKill-Steps([string]$hini, [string]$iniOrig) {
     Step 'host' 'bringspawn' 'spawn queue: bringspawn for .* done' 25 | Out-Null
     Start-Sleep -Seconds 4
     $wk = Step 'host' 't_walkin 40' 'test: walkin: (done|FAIL)' 60
-    $gw = Step 'guest' 't_walkin 150' 'test: walkin: (done|FAIL)' 170
+    SkipArenaScene $from
+    $gw = GuestWalkIn
     Check 'host walked into the arena' ($wk -match '\((inside the arena|at the arena)') "$wk"
     Check 'guest walked into the arena after the host' ($gw -match '\((inside the arena|at the arena)') "$gw"
     [System.IO.File]::WriteAllText($hini, $iniOrig)
@@ -467,6 +519,7 @@ switch ($Scenario) {
     'wipe2'  { Scenario-Wipe2 }
     'bosskill' { Scenario-BossKill }
     'marks'  { Scenario-Marks }
+    'leave'  { Scenario-Leave }
     'ridge'  { Scenario-Ridge }
     'all'    { Scenario-Join; Scenario-Marks; Scenario-Items; Scenario-Ladder; Scenario-Wipe; Scenario-BossKill }
     default  { Say "unknown scenario $Scenario"; exit 1 }

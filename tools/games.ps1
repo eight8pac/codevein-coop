@@ -27,9 +27,18 @@ function StartGames {
     }
     $log = Join-Path $W.guest 'ue4ss\UE4SS.log'
     Start-Sleep -Seconds 40
-    $t = 0; $joined = $null
+    $t = 0; $joined = $null; $again = $false
     do {
         Start-Sleep -Seconds 5; $t++
+        # (I-36) the boxed game sometimes closes in its first second: its log is there, the process is not -> started once more
+        if (-not $again -and (Test-Path $log) -and -not (GameProc 'guest')) {
+            Start-Sleep -Seconds 3
+            if (-not (GameProc 'guest')) {
+                $again = $true; Say 'the guest game closed right after its start -> started once more'
+                Start-Process powershell -WindowStyle Minimized -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$Root\tools\start-guest-box.ps1"
+                Start-Sleep -Seconds 20
+            }
+        }
         $joined = Select-String -Path $log -Pattern 'CoopSeamless\] .*STATE auth=0 .*busy=0 .*multi=1' -ErrorAction SilentlyContinue | Select-Object -Last 1
         if ($joined -and $joined.Line -match '^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)') {
             if ([datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', $null) -lt $startedAt) { $joined = $null }

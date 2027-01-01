@@ -73,7 +73,7 @@ try {
         } else { Note "FAIL  $sc  (the scenario wrote no file)" }
         Start-Sleep -Seconds 5
         foreach ($who in 'host', 'guest') {
-            if (-not (GameProc $who)) { Note "FAIL  $sc | the $who game is gone after it  (crash lines: $(CrashLines $who))" }
+            if (-not (GameProc $who) -and -not ($sc -eq 'leave' -and $who -eq 'guest')) { Note "FAIL  $sc | the $who game is gone after it  (crash lines: $(CrashLines $who))" }
         }
     }
 } finally {
