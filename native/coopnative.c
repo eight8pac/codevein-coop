@@ -3456,6 +3456,14 @@ static void run_command(char *buf) {
         uintptr_t fn = *(uintptr_t *)(vt + (uintptr_t)b);
         logf_("vfunc: object 0x%llX vtable 0x%llX [+0x%llX] = 0x%llX", a, (unsigned long long)vt, b, (unsigned long long)fn);
         log_code_at("vfunc target", fn);
+    } else if (sscanf(buf, "giftrecast %llx %llu", &a, &b) == 2) {
+        // (01-01, I-37) a skill object (KetsugiFunctionBase) copies its article's RecastTime when it is made, to +0x550: CoopProbe's
+        // share_health_cooldown sets the article for new ones and, through this, the copies already there (b = seconds x 100)
+        float *f = (float *)((uintptr_t)a + 0x550);
+        if (b < 100 || b > 60000 || !readable((uintptr_t)f, 4) || !obj_alive((uintptr_t)a) || !(*f >= 1.0f && *f <= 600.0f)) {
+            logf_("share health: 0x%llX not changed (not a skill object as expected)", a); return; }
+        float was = *f; *f = (float)b / 100.0f;
+        logf_("share health: cooldown of skill object 0x%llX %.1f -> %.1f s", a, was, *f);
     } else if (sscanf(buf, "peek %llx %llu", &a, &b) == 2) {
         if (b > 64) b = 64;
         if (!readable((uintptr_t)a, (size_t)b)) { logf_("peek: 0x%llX not readable", a); return; }

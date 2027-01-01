@@ -59,6 +59,11 @@ enemy_damage_per_player = 0
 boss_health_per_player = 0
 boss_damage_per_player = 0
 
+; Seconds before a player can share health with a partner (or get them back up) again. The game's own
+; cooldown is 15; the default here is double that. The host's number counts for everyone in the session.
+; Values from 1 to 600. Alone, and in your own world without guests, it is always the game's own 15.
+share_health_cooldown = 30
+
 [Story]
 ; Whose story counts in a session.
 ;   host = the host's story: a conversation the host has is kept for the guest until he has heard it himself (his
@@ -86,8 +91,3 @@ rest_resets_enemies = on
 ; Key names: F1 to F12, A to Z, or gamepad buttons such as Gamepad_LeftThumbstick; several joined with + are pressed
 ; together, for example Gamepad_LeftThumbstick+Gamepad_RightThumbstick (both sticks pressed in). off = no unstuck key.
 unstuck_key = F8
-
-; Seconds before a player can share health with a partner (or get them back up) again. The game's own
-; cooldown is 15; the default here is double that. The host's number counts for everyone in the session.
-; Values from 1 to 600. Alone, and in your own world without guests, it is always the game's own 15. (New, still being tested.)
-share_health_cooldown = 30

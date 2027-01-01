@@ -284,6 +284,13 @@ function Scenario-Leave {
     Check 'leave: a newer save file' ($f1 -and $f1.LastWriteTime -gt $t0) "$(SaveWhere $f1)"
     Check 'leave: his game closed by itself' $gone "after $secs s"
 }
+function Scenario-Wipe3 {
+    # (01-01) the host goes down for good first and watches, the guest falls 8 s later: nobody respawned before lostfight_spectate
+    $hini = Join-Path $PC.host.Win64 'plugins\CoopNative.ini'
+    $iniOrig = [System.IO.File]::ReadAllText($hini)
+    if ($iniOrig -match 'auto_boss_hp1=1') { [System.IO.File]::WriteAllText($hini, ($iniOrig -replace 'auto_boss_hp1=1', 'auto_boss_hp1=0')) }
+    try { Wipe-Steps 't_wipe -10' 'host first: ' } finally { [System.IO.File]::WriteAllText($hini, $iniOrig) }
+}
 function Wipe-Steps([string]$wipeCmd = 't_wipe', [string]$tag = '') {
     GuardOn $false
     $jf = JankFrom
@@ -517,6 +524,7 @@ switch ($Scenario) {
     'ladder' { Scenario-Ladder }
     'wipe'   { Scenario-Wipe }
     'wipe2'  { Scenario-Wipe2 }
+    'wipe3'  { Scenario-Wipe3 }
     'bosskill' { Scenario-BossKill }
     'marks'  { Scenario-Marks }
     'leave'  { Scenario-Leave }

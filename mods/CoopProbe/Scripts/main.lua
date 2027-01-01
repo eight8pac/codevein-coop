@@ -857,6 +857,30 @@ function lostFightCheck(p, helper)
     vmCmd("lostfight" .. (la and string.format(" %X", la) or ""))
     log("lost boss fight: we died and nobody else is alive -> our respawn resets the area as in single player; the guests come back beside us")
 end
+-- (01-01 12:40, kit settings: both dead, nobody respawned) we went down for good first and watched the guest: our death is held back
+-- (keep_dying), so we are "dying", never "dead", and the check above did not see us when the guest fell too. Everyone down -> the fight is
+-- lost, and our held death is let go: the respawn then resets the area. Guests who are only "dying" may still be brought back by the AI
+-- partner: then only after 12 s with nobody up. lostfight_spectate=0 = off
+lostFightDownAt = nil
+function lostFightHeldDeath(p, h, gs)
+    if iniHas("lostfight_spectate=0") or try(function() return h:IsDying(p) end) ~= true or swDeadWorld ~= name(gs) then lostFightDownAt = nil; return end
+    local dying = false
+    for _, c in ipairs(voteGuests()) do
+        local q = try(function() return c.Pawn end)
+        if valid(q) and name(q):find("BP_Player", 1, true) and try(function() return h:IsDeath(q) end) ~= true then
+            if try(function() return h:IsDying(q) end) ~= true then lostFightDownAt = nil; return end   -- someone still fights
+            dying = true
+        end
+    end
+    lostFightDownAt = lostFightDownAt or os.clock()
+    if os.clock() - lostFightDownAt < (dying and 12 or 1.5) then return end
+    lostFightDownAt = nil
+    lostFightCheck(p, h)
+    if not lostFightArea then return end
+    local r = try(function() return h:RequestTryExecuteDeath(p, p, 0, false, true) end)
+    log("lost boss fight: we were down first and watching -> our held death goes on now (" .. tostring(r) .. ")")
+    if r ~= true then lostFightAt, lostFightArea, lostFightFor = nil, false, nil end   -- refused: again in a moment
+end
 function lostFightTick()
     if lostFightArea then
         local gs = appGS()
@@ -882,7 +906,10 @@ function lostFightTick()
         if valid(gs) and try(function() return gs.Role end) == 3 and (try(function() return gs.BossAreaState end) or 0) ~= 0 then
             local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
             local p = try(function() return localPC().Pawn end)
-            if valid(p) and name(p):find("BP_Player", 1, true) and try(function() return h:IsDeath(p) end) == true then pcall(lostFightCheck, p, h) end
+            if valid(p) and name(p):find("BP_Player", 1, true) then
+                if try(function() return h:IsDeath(p) end) == true then lostFightDownAt = nil; pcall(lostFightCheck, p, h)
+                else pcall(lostFightHeldDeath, p, h, gs) end
+            end
         end
         return
     end
@@ -4084,9 +4111,18 @@ function testCommand(c)
         -- (12-31) the AI partners first (ActionNPC_*): Louis revived the host twice in the 09:35 run, so the wipe never happened
         local partners = {}
         for _, q in ipairs(FindAllOf("Character") or {}) do
-            if valid(q) and name(q):find("^ActionNPC_") and try(function() return helper:IsDeath(q) end) ~= true then partners[#partners + 1] = q end
+            if valid(q) and name(q):find("ActionNPC_", 1, true) and try(function() return helper:IsDeath(q) end) ~= true then partners[#partners + 1] = q end
         end
         for i = #partners, 1, -1 do table.insert(list, 1, partners[i]) end
+        -- (01-01) "t_wipe -<s>": the partners now and our health to 0 (down, then held: we watch), the guests' health to 0 s seconds later
+        local hostFirst = tonumber(c:match("^t_wipe%s+%-([%d.]+)"))
+        if hostFirst and mine then
+            for _, q in ipairs(partners) do pcall(function() helper:RequestTryExecuteDeath(q, q, 0, false, true) end) end
+            pcall(function() helper:SetHealth(mine, 0) end)
+            tcWipeGuests = os.clock() + hostFirst
+            log(string.format("test: wipe: our %s goes down now, the guests in %.0f s, %d partner(s) out", name(mine), hostFirst, #partners))
+            return
+        end
         if mine and later then tcWipeHost = { p = mine, at = os.clock() + later }; mine = nil end
         if mine then list[#list + 1] = mine end
         local done = {}
@@ -4124,6 +4160,14 @@ function tcDelayedChecks()
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local me = try(function() return localPC().Pawn end)
     if dkLater and os.clock() >= dkLater then dkLater = nil; dkCmd("bringspawn") end
+    if tcWipeGuests and os.clock() >= tcWipeGuests then
+        tcWipeGuests = nil
+        local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+        for _, c in ipairs(voteGuests()) do
+            local q = try(function() return c.Pawn end)
+            if valid(q) then log("test: wipe: guest " .. name(q) .. " goes down now " .. tostring(pcall(function() h:SetHealth(q, 0) end))) end
+        end
+    end
     if tcWipeHost and os.clock() >= tcWipeHost.at then
         local w = tcWipeHost
         tcWipeHost = nil
@@ -10336,6 +10380,7 @@ end
 -- missing. The skill is BP_RenketsuFunction_GiftHeal; its data DA_RenketsuArticle_GiftHeal holds ArticleContext.RecastTime. Only while
 -- players are together; the host's number counts and goes to the guests ("CoopShare:<seconds>", on a change and every 10 s). Alone again:
 -- the game's own number. An AI partner uses the same data.
+shDone = {}   -- skill object -> the cooldown its copy was set to
 shCfg, shBase, shIn, shInAt, shAt, shSentAt, shSent, shLast = nil, nil, nil, -1000, -1000, -1000, nil, nil
 function shareHealthTick()
     local now = os.clock()
@@ -10375,6 +10420,17 @@ function shareHealthTick()
         local ok = pcall(function() a.ArticleContext.RecastTime = want end)
         log(string.format("share health: cooldown %g -> %g s %s (read back %s)", cur, want, ok and "set" or "FAILED", tostring(try(function() return a.ArticleContext.RecastTime end))))
     end
+    -- every skill object holds its own copy, made when its character appeared (12:28: the partner's still counted 15 s): set there too
+    local seen = {}
+    for _, o in ipairs(FindAllOf("BP_RenketsuFunction_GiftHeal_C") or {}) do
+        local ad = valid(o) and try(function() return o:GetAddress() end)
+        if ad then
+            local k = string.format("%X %s", ad, name(o))
+            seen[k] = true
+            if shDone[k] ~= want and (shDone[k] or want ~= shBase) then shDone[k] = want; vmCmd(string.format("giftrecast %X %d", ad, math.floor(want * 100 + 0.5))) end
+        end
+    end
+    for k in pairs(shDone) do if not seen[k] then shDone[k] = nil end end
 end
 -- 2026-11-25 playthrough (owner, as the guest: "cant see weapon after cutscene ... i couldnt see his weapon"; switching weapons brought
 -- it back before). A cutscene hides the players' weapons on each PC and shows them again for the own character; the other player's copy
