@@ -1,7 +1,7 @@
 # Starting and stopping both test copies (12-31: shared by suite.ps1 and stage.ps1; dot-source it after $Root, $W and Say exist).
 # Host = game through the runner with the test saves swapped in (the real saves parked and put back), guest = game2 in the Sandboxie
 # box CoopGuest. No keyboard or mouse input.
-function GameProc($who) { Get-Process CodeVein-Win64-Shipping -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($W[$who], 'OrdinalIgnoreCase') } }
+function GameProc($who) { Get-Process CodeVein-Win64-Shipping -ErrorAction SilentlyContinue | Where-Object { $q = $_.Path; $q -and $q.StartsWith($W[$who], 'OrdinalIgnoreCase') } }
 function StopGames {
     foreach ($who in 'guest', 'host') { foreach ($p in @(GameProc $who)) { [void]$p.CloseMainWindow() } }
     $t = 0

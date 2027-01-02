@@ -9,6 +9,7 @@
 #include <time.h>
 #include <stdint.h>
 #include <share.h>
+#include <io.h>
 #include <string.h>
 #include <ctype.h>
 #include <math.h>
@@ -17,6 +18,7 @@
 #define ADDR_EXEC_GET_RESCUE_SIGNAL_STATE 0x140A04EC0ULL
 
 static FILE *g_log;
+static char g_log_name[24] = "CoopNative.log";   // the file this session writes (CoopNative.log.1 when the first one is held)
 static CRITICAL_SECTION g_log_lock;
 
 static void logf_(const char *fmt, ...) {
@@ -674,6 +676,11 @@ static uintptr_t first_protected(void) {
 typedef void (*unfade_fn)(void *iface, void *caller, uint8_t usage, uint8_t down_count, float time);
 static volatile uintptr_t g_unfade_obj, g_unfade_caller;   // caller 0 = the component itself
 static volatile LONG g_unfade_pending, g_unfade_usage = 102;
+// (2027-01-02, seen in the frames) the death screen was lifted as soon as our new character existed; with levels still loading he appeared
+// 3-4 s later: a picture without him and without the HUD. "unfade <component> <time> <pawn>" waits until the pawn's appear is through
+// (+0xC12 clears in the moment the game lifts its own screen, see detour_appear_finish), at most 10 s
+static volatile uintptr_t g_unfade_wait;
+static volatile ULONGLONG g_unfade_wait_at;
 // (11-29 15:45 study, test command "scenready <ctx> <own>") the scene handshake's ready flags set on this PC the way a game without the
 // scenario player component does (0x140914130(ctx, own): scenario manager +0x20C own / +0x20D partner)
 static volatile LONG g_scenready_pending, g_scenready_own;
@@ -1356,7 +1363,14 @@ static void game_thread_work(void) {
     if (g_memgate_arm_pending && InterlockedExchange(&g_memgate_arm_pending, 0)) memgate_arm();
     if (g_memgate_at) memgate_tick();
     if (g_arr_state) arr_tick();
-    if (g_unfade_pending && InterlockedExchange(&g_unfade_pending, 0)) run_unfade();
+    if (g_unfade_pending) {
+        uintptr_t wp = g_unfade_wait;
+        ULONGLONG waited = wp ? GetTickCount64() - g_unfade_wait_at : 0;
+        if (!(wp && waited < 10000 && readable(wp + 0xC12, 1) && *(volatile uint8_t *)(wp + 0xC12) == 1) && InterlockedExchange(&g_unfade_pending, 0)) {
+            if (wp) logf_("unfade: our new character has appeared (waited %llu ms)", (unsigned long long)waited);
+            run_unfade();
+        }
+    }
     if (g_dfade_pending && InterlockedExchange(&g_dfade_pending, 0)) run_deathfade();
     if (g_scenready_pending && InterlockedExchange(&g_scenready_pending, 0)) {
         uintptr_t c = g_scenready_ctx;
@@ -3580,6 +3594,10 @@ static void run_command(char *buf) {
         float ut = 0.3f;
         if (sscanf(buf, "unfade %llx %f", &a, &ut) < 2 || ut <= 0.0f || ut > 5.0f) ut = 0.3f;
         g_unfade_time = ut;
+        unsigned long long uw = 0;
+        if (sscanf(buf, "unfade %*x %*f %llx", &uw) != 1) uw = 0;
+        g_unfade_wait_at = GetTickCount64(); g_unfade_wait = (uintptr_t)uw;
+        if (uw) logf_("unfade: waits for our new character 0x%llX (appear pending %d)", uw, readable((uintptr_t)uw + 0xC12, 1) ? *(volatile uint8_t *)((uintptr_t)uw + 0xC12) : -1);
         g_unfade_obj = (uintptr_t)a; g_unfade_caller = 0; g_unfade_usage = 102; InterlockedExchange(&g_unfade_pending, 1);
         logf_("unfade requested for component 0x%llX (%.1f s)", a, ut);
     } else if (strncmp(buf, "deathfade ", 10) == 0) {
@@ -5535,9 +5553,19 @@ static void fr_take(const unsigned char *bits, int bw, int bh, ULONGLONG now) {
     LONG i = g_fr_n % FR_RING;
     unsigned char *dst = g_fr_buf + (size_t)i * FR_W * FR_H * 3;
     for (int y = 0; y < FR_H; y++) {
-        const unsigned char *src = bits + (size_t)(y * bh / FR_H) * (size_t)bw * 4;
+        // (2027-01-02) the average of the whole block, not one pixel of it: thin HUD lines came out white or black by chance
+        int y0 = y * bh / FR_H, y1 = (y + 1) * bh / FR_H; if (y1 <= y0) y1 = y0 + 1; if (y1 > bh) y1 = bh;
         unsigned char *d = dst + (size_t)y * FR_W * 3;
-        for (int x = 0; x < FR_W; x++) { const unsigned char *q = src + (size_t)(x * bw / FR_W) * 4; d[0] = q[0]; d[1] = q[1]; d[2] = q[2]; d += 3; }
+        for (int x = 0; x < FR_W; x++) {
+            int x0 = x * bw / FR_W, x1 = (x + 1) * bw / FR_W; if (x1 <= x0) x1 = x0 + 1; if (x1 > bw) x1 = bw;
+            unsigned int c0 = 0, c1 = 0, c2 = 0, n = 0;
+            for (int yy = y0; yy < y1; yy++) {
+                const unsigned char *q = bits + ((size_t)yy * (size_t)bw + (size_t)x0) * 4;
+                for (int xx = x0; xx < x1; xx++) { c0 += q[0]; c1 += q[1]; c2 += q[2]; n++; q += 4; }
+            }
+            if (!n) n = 1;
+            d[0] = (unsigned char)(c0 / n); d[1] = (unsigned char)(c1 / n); d[2] = (unsigned char)(c2 / n); d += 3;
+        }
     }
     g_fr_t[i] = now;
     InterlockedIncrement(&g_fr_n);
@@ -7336,17 +7364,19 @@ static void cl_snapshot(void);
 // CoopLogs\\CoopLogs-<date>-<time>.zip (newest 5 kept) and, with log_share=<folder> in CoopNative.ini (a LAN share on the host's
 // PC), copies the zip there. Nothing goes to the internet.
 static const char *g_exit_ps =
-    "param([int]$GamePid, [string]$Plugins, [string]$Share)\n"
+    "param([int]$GamePid, [string]$Plugins, [string]$Share, [string]$Log = 'CoopNative.log')\n"
     "Start-Transcript -Path (Join-Path $env:TEMP 'codevein-coop-logs.log') -Force | Out-Null\n"
     "$start = Get-Date\n"
     "try { Wait-Process -Id $GamePid -ErrorAction Stop } catch {}\n"
-    "Start-Sleep -Seconds 8\n"
+    "Start-Sleep -Seconds 1\n"
     "$root = Join-Path $Plugins 'CoopLogs'\n"
     "$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'\n"
     "$tmp = Join-Path $root ('exit-' + $stamp)\n"
     "New-Item -ItemType Directory -Force -Path $tmp | Out-Null\n"
-    "Copy-Item (Join-Path $Plugins 'CoopNative.log') $tmp -ErrorAction SilentlyContinue\n"
+    "# (2027-01-02) both logs at once: 8 s later a quick restart had already overwritten them, and the package held the next session\n"
+    "Copy-Item (Join-Path $Plugins $Log) (Join-Path $tmp 'CoopNative.log') -ErrorAction SilentlyContinue\n"
     "Copy-Item (Join-Path (Split-Path $Plugins -Parent) 'ue4ss\\UE4SS.log') $tmp -ErrorAction SilentlyContinue\n"
+    "Start-Sleep -Seconds 7\n"
     "$saved = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'CodeVein\\Saved'\n"
     "Copy-Item (Join-Path $saved 'Logs\\CodeVein.log') $tmp -ErrorAction SilentlyContinue\n"
     "$crash = Get-ChildItem (Join-Path $saved 'Crashes') -Directory -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt $start } | Sort-Object LastWriteTime -Descending | Select-Object -First 1\n"
@@ -7400,8 +7430,8 @@ static void start_exit_package(void) {
     size_t pl = strlen(plugins);
     if (pl && plugins[pl - 1] == '\\') plugins[pl - 1] = 0;
     GetSystemDirectoryA(sysdir, sizeof sysdir);
-    snprintf(cmd, sizeof cmd, "\"%s\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%s\" -GamePid %lu -Plugins \"%s\" -Share \"%s\"",
-             sysdir, ps1, GetCurrentProcessId(), plugins, share);
+    snprintf(cmd, sizeof cmd, "\"%s\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%s\" -GamePid %lu -Plugins \"%s\" -Share \"%s\" -Log \"%s\"",
+             sysdir, ps1, GetCurrentProcessId(), plugins, share, g_log_name);
     STARTUPINFOA si; PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si); si.cb = sizeof si; si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
@@ -8385,7 +8415,7 @@ static DWORD WINAPI live_thread(LPVOID unused) {
         snprintf(dir, sizeof dir, "%s\\live", share);
         CreateDirectoryA(dir, NULL);
         snprintf(a, sizeof a, "%s..\\ue4ss\\UE4SS.log", g_dir); snprintf(b, sizeof b, "%s\\guest-UE4SS.log", dir);
-        snprintf(c, sizeof c, "%sCoopNative.log", g_dir); snprintf(d, sizeof d, "%s\\guest-CoopNative.log", dir);
+        snprintf(c, sizeof c, "%s%s", g_dir, g_log_name); snprintf(d, sizeof d, "%s\\guest-CoopNative.log", dir);
         live_copy(a, b, &o1, &s1);
         live_copy(c, d, &o2, &s2);
         if (!said && s1) { said = 1; logf_("live logs: mirrored to %s every 5 s", dir); }
@@ -9359,8 +9389,14 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
             // The alternate name keeps the session's lines.
             snprintf(path, sizeof path, "%sCoopNative.log.1", g_dir);
             g_log = _fsopen(path, "w", _SH_DENYWR);
-            if (g_log) logf_("CoopNative.log was held by another process -> this session logs to CoopNative.log.1");
+            if (g_log) { strcpy(g_log_name, "CoopNative.log.1"); logf_("CoopNative.log was held by another process -> this session logs to CoopNative.log.1"); }
+        } else {
+            // the other name's file is from an older session now
+            snprintf(path, sizeof path, "%sCoopNative.log.1", g_dir); DeleteFileA(path);
         }
+        // (2027-01-02, I-48) the game starts its crash reporter with inherited handles: a reporter left open kept this file locked, and
+        // every later session went to CoopNative.log.1. Not inheritable -> only this process holds it
+        if (g_log) SetHandleInformation((HANDLE)_get_osfhandle(_fileno(g_log)), HANDLE_FLAG_INHERIT, 0);
         logf_("CoopNative loaded (probes: GetRescueSignalState, SessionStateHandler; EndCooperativeMode veto and Mistle rest are off unless enabled)");
         {   // the kit number in every log (2026-11-04: nothing showed which kit the guest really ran)
             char kp[MAX_PATH + 32], kv[80] = "none";

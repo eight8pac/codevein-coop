@@ -138,6 +138,8 @@ Say "scenario $Scenario starts"
 
 function AllLines($who, [string]$file = 'ue4ss\UE4SS.log') {
     $p = Join-Path $PC[$who].Win64 $file
+    # (2027-01-02) the newer of CoopNative.log and .log.1: a leftover crash reporter held the first, the crash check read an old log
+    if ((Test-Path "$p.1") -and (-not (Test-Path $p) -or (Get-Item "$p.1").LastWriteTime -gt (Get-Item $p).LastWriteTime)) { $p = "$p.1" }
     if (-not (Test-Path $p)) { return @() }
     $fs = [System.IO.File]::Open($p, 'Open', 'Read', 'ReadWrite')
     try { return (New-Object System.IO.StreamReader($fs)).ReadToEnd() -split "`r?`n" } finally { $fs.Close() }
@@ -297,7 +299,7 @@ function Scenario-Wipe3 {
     $hini = Join-Path $PC.host.Win64 'plugins\CoopNative.ini'
     $iniOrig = [System.IO.File]::ReadAllText($hini)
     if ($iniOrig -match 'auto_boss_hp1=1') { [System.IO.File]::WriteAllText($hini, ($iniOrig -replace 'auto_boss_hp1=1', 'auto_boss_hp1=0')) }
-    try { Wipe-Steps 't_wipe -10' 'host first: ' } finally { [System.IO.File]::WriteAllText($hini, $iniOrig) }
+    try { Wipe-Steps 't_wipe -20' 'host first: ' } finally { [System.IO.File]::WriteAllText($hini, $iniOrig) }
 }
 function Scenario-Wipe4 {
     # (01-01, I-35) the guest goes down for good first and watches, the host 6 s later: the guest gets the game's death screen too
@@ -305,7 +307,7 @@ function Scenario-Wipe4 {
     $iniOrig = [System.IO.File]::ReadAllText($hini)
     if ($iniOrig -match 'auto_boss_hp1=1') { [System.IO.File]::WriteAllText($hini, ($iniOrig -replace 'auto_boss_hp1=1', 'auto_boss_hp1=0')) }
     $from = FileLen 'guest' 'plugins\CoopNative.log'
-    try { Wipe-Steps 't_wipe guest 6' 'guest first: ' } finally { [System.IO.File]::WriteAllText($hini, $iniOrig) }
+    try { Wipe-Steps 't_wipe guest 20' 'guest first: ' } finally { [System.IO.File]::WriteAllText($hini, $iniOrig) }
     Start-Sleep -Seconds 4
     $l = @(FileLines 'guest' 'plugins\CoopNative.log' $from)
     $f = $l | Where-Object { $_ -match 'deathfade: the game' } | Select-Object -Last 1

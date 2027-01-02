@@ -208,11 +208,20 @@ end
 -- Boss fights (owner 2026-11-06): nobody really dies while someone else lives. A real host death aborted the fight (no rewards, no banner,
 -- a stalemate), so the final death is vetoed for everyone (CoopNative.protect) and the player stays dying and spectates. The veto's
 -- marker (CoopNative.truedead) tells "down for good" from a normal dying player, whom Io or a partner can still revive.
+-- (2027-01-02) the marker holds ONE character: a guest who went down after the host took the host's mark away, and the host, down for good,
+-- counted as standing (camera back to the own body while the third player still fought; a guest who fell last watched the dead host and his
+-- death screen was hidden for it). Whoever had the mark once stays down for good until he is no longer dying. down_set=0 = off
+downSet = {}
 local function isDownFinal(helper, p)
     if try(function() return helper:IsDeath(p) end) then return true end
-    if not try(function() return helper:IsDying(p) end) then return false end
+    local n = name(p)
+    if not try(function() return helper:IsDying(p) end) then downSet[n] = nil; return false end
     local td = trueDeadAddr()
-    return td ~= nil and td == try(function() return p:GetAddress() end)
+    if td ~= nil and td == try(function() return p:GetAddress() end) then
+        if not downSet[n] then downSet[n] = true; log("down for good: " .. n) end
+        return true
+    end
+    return downSet[n] == true and not iniHas("down_set=0")
 end
 local function fieldWindow(gs, helper)
     keepDyingOn = iniHas("keep_dying=1")
@@ -391,7 +400,42 @@ end
 -- Session 7: spectating works, but the dead player keeps his own low-health effects: a bloody screen filter (screen effects)
 -- and the crisis heartbeat (ExcitingBgmManager). Remove the screen effects and switch the crisis mode off while spectating.
 local bgmSaved, fxLogged = nil, false
-local function quietDeathEffects()
+-- The red edge and the milky picture of low health are the HUD's WDT_ExcitingPanel (its fade runs in its Tick: the HUD is open while we
+-- watch, specHp). (2027-01-02, seen in the frames) switching the crisis manager off below left our own on for good when it was shown.
+-- (owner, same day: "I'd prefer that they keep the effect, and once they really are dead and can't be revived anymore, they swap over to the
+-- spectate camera and no low hp effect. if whoever they're spectating is also low, then plaster in the effect") While we watch, the
+-- picture follows the health of the one we watch, at the game's own limit. Our own stays until the camera switches: this runs only then.
+-- crisis_hide=0 = off, crisis_follow=0 = always hidden while watching
+crisisHideAt, crisisOn = -1000, nil
+function crisisFollow(target)
+    if iniHas("crisis_hide=0") then return end
+    local hud = FindFirstOf("WDT_PlayerIndicator_C")
+    local panel = valid(hud) and try(function() return hud.WDT_ExcitingPanel end) or nil
+    if not valid(panel) then return end
+    local low, share = false, nil
+    if valid(target) and not iniHas("crisis_follow=0") then
+        local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+        local hp, mx = try(function() return h:GetHealth(target) end), try(function() return h:GetMaxHealth(target) end)
+        local limit = bgmSaved and tonumber(bgmSaved[3]) or nil
+        if not limit then local m = FindFirstOf("ExcitingBgmManager"); limit = valid(m) and tonumber(try(function() return m.CrisisHealthRatio end)) or nil end
+        if not limit or limit <= 0 then limit = 0.33 end
+        if type(hp) == "number" and type(mx) == "number" and mx > 0 then share = hp / mx; low = share <= limit end
+    end
+    local w = tonumber(try(function() return panel.CurrentPostProcessWeight end)) or 0
+    if low ~= crisisOn then
+        local ok, e = true, nil
+        if low then
+            if w < 0.5 then ok, e = pcall(function() panel:ShowCrisisIndication({}) end) end   -- already on (ours): it just stays
+        else ok, e = pcall(function() panel:HideCrisisIndication({}) end) end
+        log(string.format("spectate: low-health picture %s (the one we watch has %s, weight was %.2f) %s", low and "ON" or "off",
+            share and string.format("%.0f%%", share * 100) or "?", w, ok and "ok" or ("FAILED " .. tostring(e):sub(1, 120))))
+        crisisOn, crisisHideAt = low, os.clock()
+    elseif not low and w > 0.01 and os.clock() - crisisHideAt > 1 and try(function() return panel.IsPostProcessFading end) ~= true then
+        crisisHideAt = os.clock()
+        pcall(function() panel:HideCrisisIndication({}) end)
+    end
+end
+local function quietDeathEffects(target)
     local n = 0
     for _, c in ipairs(FindAllOf("ScreenEffectManagerComponent") or {}) do
         if valid(c) and try(function() return c:IsActiveInstanceExists() end) ~= false then
@@ -399,6 +443,7 @@ local function quietDeathEffects()
         end
     end
     if not fxLogged then fxLogged = true; log("spectate: cleared screen effects on " .. n .. " component(s)") end
+    step("low-health picture", function() crisisFollow(target) end)
     local bgm = FindFirstOf("ExcitingBgmManager")
     if valid(bgm) and not bgmSaved then
         bgmSaved = { bgm, bgm.bEnable, bgm.CrisisHealthRatio }
@@ -479,7 +524,9 @@ local function unlockInput()
         if memHeld then e = "memory start: no unfade" end
         if addr and not iniHas("keep_dying=1") and not memHeld then   -- with keep_dying no death fade ever starts: nothing to end
             local c = io.open(WIN64 .. "\\plugins\\CoopNative.cmd", "a")
-            if c then c:write(string.format("unfade %X%s\n", addr, iniHas("respawn_fade=1") and " 1.2" or "")); c:close(); e = string.format("unfade sent for 0x%X", addr) end
+            -- (2027-01-02) with our new character: CoopNative lifts the screen when he has appeared, not before. unfade_wait=0 = at once
+            local wp = not iniHas("unfade_wait=0") and try(function() return mine:GetAddress() end) or nil
+            if c then c:write(string.format("unfade %X %s%s\n", addr, iniHas("respawn_fade=1") and "1.2" or "0.3", wp and string.format(" %X", wp) or "")); c:close(); e = string.format("unfade sent for 0x%X", addr) end
         else
             e = "no fade component"
         end
@@ -507,7 +554,7 @@ local function spectateCam(window)
         local pcw = localPC()
         local pw = valid(pcw) and try(function() return pcw.Pawn end) or nil
         local hw = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
-        if valid(pw) and name(pw):find("BP_Player_C", 1, true) and not try(function() return hw:IsDeath(pw) end) then
+        if valid(pw) and name(pw):find("BP_Player_C", 1, true) and not try(function() return hw:IsDeath(pw) end) and not isDownFinal(hw, pw) then
             fieldDied = false
             unlockUntil, unlockedPawn = os.clock() + 15, nil
             log("field death: back in the world as " .. name(pw) .. ", lifting the death fade and input lock")
@@ -517,7 +564,8 @@ local function spectateCam(window)
         local pc = localPC()
         local mine = valid(pc) and try(function() return pc.Pawn end) or nil
         local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
-        local respawned = valid(mine) and not try(function() return helper:IsDeath(mine) end)
+        -- (2027-01-02) held down for good (dying) is not respawned either: his death screen stayed hidden
+        local respawned = valid(mine) and not try(function() return helper:IsDeath(mine) end) and not isDownFinal(helper, mine)
         -- give the camera back to our own pawn (2026-10-28: a window that closed without a death left the view on the host)
         if camTarget and valid(pc) and valid(mine) and name(mine):find("BP_Player_C", 1, true) then
             pcall(function() pc:SetViewTargetWithBlend(mine, 0.3, 0, 0, false) end)
@@ -534,6 +582,9 @@ local function spectateCam(window)
             restoreOverlays(); keepHiddenWorld = nil
         end
         if bgmSaved then restoreDeathEffects() end
+        -- the game's manager shows our own again by itself when we are low
+        if crisisOn == true then crisisFollow(nil) end
+        crisisOn = nil
         camTarget, census, spectateStart, camCleared, errs = nil, 0, nil, false, {}
         return
     end
@@ -542,7 +593,8 @@ local function spectateCam(window)
     if not valid(pc) then return end
     local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local mine = try(function() return pc.Pawn end)
-    local mineDead = not valid(mine) or isTrueDead(helper, mine)
+    -- (2027-01-02) isDownFinal, as the window itself: isTrueDead needs keep_dying=1, so a host down for good never got the camera
+    local mineDead = not valid(mine) or isTrueDead(helper, mine) or isDownFinal(helper, mine)
     if not mineDead then return end
     -- (12-10, party) with two others the camera goes to one still standing (not one lying down waiting for help) and stays on it
     -- while it stands
@@ -559,7 +611,7 @@ local function spectateCam(window)
     if not target then return end
     step("overlays", hideOverlays)
     step("camera fade", function() clearCameraFade(pc) end)
-    step("death effects", quietDeathEffects)
+    step("death effects", function() quietDeathEffects(target) end)
     step("view target", function()
         local vt = try(function() return pc:GetViewTarget() end)
         if camTarget ~= name(target) or not valid(vt) or name(vt) ~= name(target) then
@@ -571,6 +623,143 @@ local function spectateCam(window)
     spectateStart = spectateStart or os.clock()
     if census == 0 or (census == 1 and os.clock() - spectateStart > 8) then
         census = census + 1; step("census", function() screenCensus(pc) end)
+    end
+end
+
+-- (2027-01-02, owner: "make it more obvious that the players are dead and now spectating someone else ... a 'now spectating:' on the top
+-- left (white text)") a text of our own, just below the game's small symbols in that corner. The game hides its whole HUD while we are
+-- dead (seen in the frames: a text in the HUD's canvas was "shown" but not on the screen), so it sits in a viewport layer of its own: an
+-- empty copy of the guest bar page (the engine refuses a bare UserWidget: abstract). Shown while our character is dead and the camera
+-- is on another player. spectate_text=0 = off
+specTb, specShown, specErrAt, specPage = nil, nil, -1000, nil
+function specText(canvas, src, size, x, y)
+    local tb = StaticConstructObject(StaticFindObject("/Script/UMG.TextBlock"), canvas)
+    if not valid(tb) then return nil end
+    pcall(function() tb:SetFont(src.Font); tb.Font.Size = size; tb:SetFont(tb.Font) end)
+    pcall(function() tb:SetShadowOffset({ X = 2, Y = 2 }); tb:SetShadowColorAndOpacity({ R = 0, G = 0, B = 0, A = 0.8 }) end)
+    local slot = try(function() return canvas:AddChildToCanvas(tb) end)
+    if not valid(slot) then return nil end
+    slot:SetAutoSize(true); slot:SetPosition({ X = x, Y = y }); slot:SetZOrder(50)
+    return tb
+end
+function specMake()
+    local hud = FindFirstOf("WDT_PlayerIndicator_C")
+    local gi = valid(hud) and try(function() return hud.WDT_GuestIndicator end) or nil
+    local src = valid(gi) and try(function() return gi.WDT_NPCIndicatorFixPositionPiece.Name end) or nil
+    local wbl, pc = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary"), localPC()
+    local cls = valid(gi) and try(function() return gi:GetClass() end) or nil
+    if not (valid(src) and valid(cls) and valid(wbl) and valid(pc)) then return nil, "no HUD yet" end
+    local page = try(function() return wbl:Create(pc, cls, pc) end)
+    local piece = valid(page) and try(function() return page.WDT_NPCIndicatorFixPositionPiece end) or nil
+    local canvas = valid(piece) and try(function() return piece:GetParent() end) or nil
+    if not valid(canvas) or try(function() return canvas:GetClass():GetFName():ToString() end) ~= "CanvasPanel" then return nil, "no canvas in the page" end
+    pcall(function() for i = 0, canvas:GetChildrenCount() - 1 do canvas:GetChildAt(i):SetVisibility(1) end end)
+    local tb = specText(canvas, src, 26, 80, 115)
+    if not valid(tb) then return nil, "no text" end
+    page:SetVisibility(4)
+    page:AddToViewport(60)
+    specPage = page
+    return tb
+end
+function specLabel()
+    local who
+    if camTarget and not iniHas("spectate_text=0") then
+        local pc = localPC()
+        local mine = valid(pc) and try(function() return pc.Pawn end) or nil
+        local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+        if valid(pc) and (not valid(mine) or isTrueDead(helper, mine) or isDownFinal(helper, mine)) then
+            local vt = try(function() return pc:GetViewTarget() end)
+            if valid(vt) and name(vt) == camTarget then
+                who = try(function() return vt.PlayerState.PlayerName:ToString() end)
+                if not who or who == "" then who = "your partner" end
+            end
+        end
+    end
+    if not who then
+        if specShown then
+            specShown = nil
+            if valid(specPage) then pcall(function() specPage:SetVisibility(1) end) end
+            log("spectate text: hidden")
+        end
+        return
+    end
+    if who == specShown and valid(specTb) then return end
+    if not (valid(specTb) and valid(specPage) and try(function() return specPage:IsInViewport() end)) then
+        if os.clock() - specErrAt < 5 then return end
+        local okm, tb, why = pcall(specMake)
+        specTb = okm and tb or nil
+        if not valid(specTb) then specErrAt = os.clock(); log("spectate text: could not be made (" .. tostring(okm and why or tb):sub(1, 120) .. ")"); return end
+    end
+    local ok = pcall(function() specTb:SetText(FText("Now spectating: " .. who)); specPage:SetVisibility(4) end)
+    specShown = who
+    log("spectate text: now spectating " .. who .. (ok and "" or " FAILED"))
+end
+
+-- (2027-01-02, owner: "draw the hp of the spectatee ... putting yourself in their shoes and seeing the game as they see it (with their hp
+-- bar etc)") The game folds its HUD away (ScaleBox_0 collapsed) when our character is gone for good, and keeps it with our own 0 health
+-- while we are held down. While we watch: the HUD is open, with the health and Focus of the one we watch (both are known on every PC), the
+-- boss's health and the team's bars. What only his own PC knows (stamina, gifts, items, haze, ailments) is left out: ours would be wrong.
+-- Afterwards every part is as it was, with our own values. spectate_hp=0 = off
+specHudOn, specHudAt, specHudKey, specHudBack, specHudFedAt, specHudErr = nil, -1000, nil, nil, -1000, nil
+SPEC_HUD_OFF = { "WDT_PlayerStaminaBarPage_79", "WDT_PlayerStatusPage", "WDT_Ketsugi_InfoPanel_13", "WDT_ItemShortcutPanel_86", "WDT_ExpPanel", "WDT_PlayerWeakeningStatusPage" }
+function specHudFeed(hud, q, helper)
+    local hp, mx = try(function() return helper:GetHealth(q) end), try(function() return helper:GetMaxHealth(q) end)
+    if type(hp) ~= "number" or type(mx) ~= "number" or mx <= 0 then return nil end
+    local fc, fm = try(function() return helper:GetHeartRatePoint(q) end) or 0, try(function() return helper:GetMaxHeartRatePoint(q) end) or 100
+    local fa = try(function() return helper:IsHeartRateEffectActive(q) end) == true
+    local key = string.format("%.0f/%.0f focus %.0f/%.0f/%s", hp, mx, fc, fm, tostring(fa))
+    -- the HUD has no functions of its own for it, its pages do (tried live); again every second in case the game put ours back
+    if key ~= specHudKey or os.clock() - specHudFedAt > 1 then
+        specHudKey, specHudFedAt = key, os.clock()
+        local a, e1 = pcall(function() hud.WDT_PlayerHPBarPage_92:UpdateHP(hp, mx, {}) end)
+        local b, e2 = pcall(function() hud.WDT_PlayerHeartRateBarPage:UpdateHeartRate(fc, fm, fa, {}) end)
+        if not (a and b) and not specHudErr then specHudErr = true; log("spectate HUD: FAILED " .. tostring(a and e2 or e1):sub(1, 140)) end
+    end
+    return key
+end
+function specHp()
+    local now = os.clock()
+    if now - specHudAt < 0.2 then return end
+    specHudAt = now
+    if not (specShown or specHudOn or specHudBack) then return end
+    local hud, helper = FindFirstOf("WDT_PlayerIndicator_C"), StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    if not valid(hud) then specHudOn, specHudBack = nil, nil; return end
+    local box = try(function() return hud.ScaleBox_0 end)
+    if specShown and not iniHas("spectate_hp=0") then
+        local vt = try(function() return localPC():GetViewTarget() end)
+        if not (valid(vt) and valid(box)) or name(vt) ~= camTarget then return end
+        if not specHudOn or specHudOn.hud ~= name(hud) then
+            specHudOn, specHudBack, specHudKey = { hud = name(hud), vis = {}, opened = 0 }, nil, nil
+            for _, n in ipairs(SPEC_HUD_OFF) do
+                local w = try(function() return hud[n] end)
+                if valid(w) then specHudOn.vis[n] = try(function() return w:GetVisibility() end); pcall(function() w:SetVisibility(1) end) end
+            end
+        end
+        if try(function() return box:GetVisibility() end) == 1 then specHudOn.opened = specHudOn.opened + 1; pcall(function() box:SetVisibility(4) end) end
+        local who = specHudOn.who
+        local key = specHudFeed(hud, vt, helper)
+        if key and who ~= specShown then specHudOn.who = specShown; log("spectate HUD: shows " .. specShown .. " (" .. key .. ")") end
+        return
+    end
+    if specHudOn then
+        for n, v in pairs(specHudOn.vis) do pcall(function() hud[n]:SetVisibility(v) end) end
+        log("spectate HUD: our own again (opened " .. specHudOn.opened .. " time(s))")
+        specHudBack, specHudOn, specHudKey = { at = now, folded = specHudOn.opened > 0 }, nil, nil
+        -- still without a character: folded away as the game had it
+        local mine = try(function() return localPC().Pawn end)
+        if specHudBack.folded and not (valid(mine) and name(mine):find("BP_Player", 1, true)) then pcall(function() box:SetVisibility(1) end) end
+    end
+    -- our own values for 5 s from our new character on (the game sends them only when they change)
+    if specHudBack then
+        local mine = try(function() return localPC().Pawn end)
+        if valid(mine) and name(mine):find("BP_Player", 1, true) and try(function() return helper:IsDeath(mine) end) ~= true then
+            if not isDownFinal(helper, mine) then specHudBack.up = specHudBack.up or now end
+            specHudFeed(hud, mine, helper)
+            if specHudBack.up and now - specHudBack.up > 5 then
+                log("spectate HUD: ours after the respawn: " .. tostring(specHudKey) .. ", box " .. tostring(try(function() return box:GetVisibility() end)))
+                specHudBack, specHudKey = nil, nil
+            end
+        elseif now - specHudBack.at > 60 then specHudBack = nil end
     end
 end
 
@@ -804,6 +993,7 @@ end
 -- after the lost boss fight - the rest revive looked for their dead bodies, which the true death removes since November). At the host's
 -- rest and after a lost boss fight, every guest controller whose character is gone or dead gets a new one beside the host, through the
 -- spawn queue (one at a time, on his own side).
+lostBodies = {}   -- bodies whose player the lost fight's respawn already brings back (groupRespawn leaves them alone)
 function ptReviveAll(why)
     local gs = appGS()
     if not (valid(gs) and try(function() return gs.Role end) == 3) then return end
@@ -820,6 +1010,12 @@ function ptReviveAll(why)
         -- no character (down for good, removed) or a dead one in a boss area; a dead character in the field is the group respawn's
         -- (it brings him back after the death screen)
         local gone = not valid(q) or not name(q):find("BP_Player", 1, true) or (bossOn and try(function() return helper:IsDeath(q) end) == true)
+        -- (2027-01-02) after a lost boss fight also the one who fell last: his body is still there. He waited the field's 7 s on top and came
+        -- back 5 s after everybody else. lost_last_fast=0 = off
+        if not gone and why == "after the lost boss fight" and not iniHas("lost_last_fast=0")
+            and (try(function() return helper:IsDeath(q) end) == true or try(function() return helper:IsDying(q) end) == true) then
+            gone = true; lostBodies[name(q)] = os.clock()
+        end
         -- not a guest still joining (no character yet): his own join brings it
         local re = ptRoster[ptKeyOf(c) or ""]
         if gone and (not re or os.clock() - (re.since or 0) < 60) then gone = false end
@@ -861,7 +1057,7 @@ end
 -- followed the host to the respawn point") on a guest's PC: we fell for good first (our character is gone, we watch) and now the host is
 -- dead too. The game's own death screen needs a dying character of ours, so it never came. CoopNative asks for it ("deathfade"); it ends
 -- 3 s after our new character is there (the game's appear lifts the black before that), at the latest after 30 s. lost_fade=0 = off
-lostFade = nil
+lostFade, lostFadeHeldAt = nil, nil
 function lostFadeTick()
     local gs = appGS()
     if not valid(gs) or try(function() return gs.Role end) == 3 then return end
@@ -870,8 +1066,12 @@ function lostFadeTick()
     local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
     local mine = try(function() return pc.Pawn end)
     local body = valid(mine) and name(mine):find("BP_Player_C", 1, true) ~= nil
+    -- (2027-01-02, owner: "when the host died and was spectating the guest, and then the guest died, the guest had no death sequence") the
+    -- last one to fall still has his body, held down for good, when the host's death goes on: it counts as gone. Not when the game already
+    -- let him die (IsDeath): then its own death screen runs. lost_fade_last=0 = off
+    local held = body and try(function() return h:IsDeath(mine) end) ~= true and isDownFinal(h, mine) and not iniHas("lost_fade_last=0")
     if lostFade then
-        if body and not lostFade.up and try(function() return h:IsDeath(mine) end) ~= true then lostFade.up = os.clock() end
+        if body and not held and name(mine) ~= lostFade.body and not lostFade.up and try(function() return h:IsDeath(mine) end) ~= true then lostFade.up = os.clock() end
         if (lostFade.up and os.clock() - lostFade.up > 3) or os.clock() - lostFade.at > 30 then
             log("lost boss fight: our death screen ends (" .. (lostFade.up and string.format("new character after %.1f s", lostFade.up - lostFade.at) or "no new character in 30 s") .. ")")
             vmCmd(string.format("unfade %X", lostFade.comp))
@@ -879,14 +1079,21 @@ function lostFadeTick()
         end
         return
     end
-    if body or swDeadWorld ~= name(gs) or (try(function() return gs.BossAreaState end) or 0) == 0 or iniHas("lost_fade=0") then return end
+    if (body and not held) or swDeadWorld ~= name(gs) or (try(function() return gs.BossAreaState end) or 0) == 0 or iniHas("lost_fade=0") then return end
     local host = hostCharacter()
-    if not valid(host) or try(function() return h:IsDeath(host) end) ~= true then return end
+    if not valid(host) or try(function() return h:IsDeath(host) end) ~= true then lostFadeHeldAt = nil; return end
+    -- a body still held: the host lets it die the game's own way a moment after his own death, and then our game shows its own death screen.
+    -- Both together: picture back for 3-4 s without HUD and own character (01-02 09:43). Ours only if that has not happened after 1.5 s
+    if held then
+        lostFadeHeldAt = lostFadeHeldAt or os.clock()
+        if os.clock() - lostFadeHeldAt < 1.5 then return end
+    end
+    lostFadeHeldAt = nil
     local fade = FindFirstOf("BP_FadeUIComponent_C")
     local fa, ca = valid(fade) and try(function() return fade:GetAddress() end), try(function() return pc:GetAddress() end)
     if not (fa and ca) then return end
-    lostFade = { at = os.clock(), comp = fa }
-    log("lost boss fight: we fell first and the host is dead now -> our death screen")
+    lostFade = { at = os.clock(), comp = fa, body = body and name(mine) or nil }
+    log("lost boss fight: we fell " .. (held and "last, our body is still held" or "first") .. " and the host is dead now -> our death screen")
     vmCmd(string.format("deathfade %X %X", ca, fa))
 end
 -- (01-01 12:40, kit settings: both dead, nobody respawned) we went down for good first and watched the guest: our death is held back
@@ -901,7 +1108,9 @@ function lostFightHeldDeath(p, h, gs)
         local q = try(function() return c.Pawn end)
         if valid(q) and name(q):find("BP_Player", 1, true) and try(function() return h:IsDeath(q) end) ~= true then
             if try(function() return h:IsDying(q) end) ~= true then lostFightDownAt = nil; return end   -- someone still fights
-            dying = true
+            -- (2027-01-02) only one who can still be brought back is waited for: not one who is down for good like us (two of three fell
+            -- within a second: everybody lay there for 12 s more)
+            if not isDownFinal(h, q) then dying = true end
         end
     end
     lostFightDownAt = lostFightDownAt or os.clock()
@@ -1113,10 +1322,13 @@ function bossDeadMark()
     if try(function() return gs.BossAreaState end) == 2 then
         local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
         for _, p in ipairs(FindAllOf("BP_Player_C") or {}) do
-            if valid(p) and isDownFinal(helper, p) then now = try(function() return p:GetAddress() end) end
+            if valid(p) and isDownFinal(helper, p) then
+                local a = try(function() return p:GetAddress() end)
+                if not now or a == trueDeadAddr() then now = a end
+            end
         end
     end
-    if now == bossMark then return end
+    if now == bossMark and (not now or trueDeadAddr()) then return end
     bossMark = now
     local f = io.open(TRUEDEAD_FILE, "w")
     if f then f:write(now and string.format("%X B", now) or "0"); f:close() end
@@ -1188,12 +1400,21 @@ local function groupRespawn(rested)
             if not d then
                 d = { at = os.clock(), mode = "respawn" }
                 downed[n] = d
+                if lostBodies[n] and os.clock() - lostBodies[n] < 30 then d.at = d.at + 10 end
                 log("group respawn: " .. n .. " died in the field -> respawns " .. (lastMistle and "at the last Mistle" or "next to the host (no Mistle used yet)") .. " after " .. RESPAWN_DELAY .. " s")
             end
             -- (11-27) chain_follow: not while we have no control (he was put next to our hidden cutscene character at a spot without
             -- floor and died again); the last Mistle only when it is near us (the story may have taken us elsewhere)
             local cfWait = iniHas("chain_follow=1") and (not hostInControl(1.0) or gtPending == true)
             if cfWait and not d.waitLogged then d.waitLogged = true; log("group respawn: " .. n .. " waits until we have control of our character") end
+            if lostBodies[n] and not d.done then   -- back already: his old body only has not gone yet
+                local all = true
+                for _, c in ipairs(voteGuests()) do
+                    local q = try(function() return c.Pawn end)
+                    if not valid(q) or not name(q):find("BP_Player", 1, true) or try(function() return helper:IsDeath(q) end) == true then all = false end
+                end
+                if all then d.done = true; log("group respawn: " .. n .. "'s player is back already (after the lost boss fight)") end
+            end
             if os.clock() - d.at >= RESPAWN_DELAY and not d.done and not cfWait then
                 d.done = true
                 local m = lastMistle
@@ -2560,12 +2781,13 @@ function pbOthers()
     table.sort(names)
     return names, byName
 end
-function pbPlace()
-    local b = pbBox
+-- row counted from the bottom edge of the game's bars: 1 = the partner's, 2 = the game's guest bar, ... (108 = one bar and its gap)
+function pbPlace(b, row)
     if not (b and valid(b.box) and valid(b.slot) and valid(b.ours)) then return end
-    local p, d = pbVec(try(function() return b.slot:GetPosition() end)), pbVec(try(function() return b.box:GetDesiredSize() end))
-    if not (p and d) or b.y == p.Y - d.Y then return end
-    b.y = p.Y - d.Y
+    local p = pbVec(try(function() return b.slot:GetPosition() end))
+    local y = p and p.Y - (row - 1) * 108 or nil
+    if not y or b.y == y then return end
+    b.y = y
     pcall(function() b.ours:SetPosition({ X = p.X, Y = b.y }) end)
 end
 function pbMake(hud, gi, bi)
@@ -2589,7 +2811,7 @@ function pbMake(hud, gi, bi)
             pcall(function() ours:SetAutoSize(true) end)
             pcall(function() ours:SetZOrder(bs:GetZOrder()) end)
             pbBox = { box = panel, slot = bs, ours = ours }
-            pbPlace()
+            pbPlace(pbBox, 3)
             log(string.format("player bar: extra bar made above the game's bars (their top edge at %s)", tostring(pbBox.y)))
             return w
         end
@@ -2706,7 +2928,6 @@ function iconTick()
 end
 -- (2027-01-01, owner: "add the portrait to the third player's hp bar too") the picture on the game's bars is the player's own icon
 -- (Image_AnotherIcon, set with SetRewardIcon). Looked up every second: it arrives after the character and can change. bar_icon=0 = off
-pbIconAt, pbIconKey = -1000, nil
 function iconRow(q)
     local cls = StaticFindObject("/Script/Extensions.HumanContextComponent")
     local hc = valid(cls) and valid(q) and try(function() return q:GetComponentByClass(cls) end) or nil
@@ -2715,6 +2936,8 @@ end
 -- (2027-01-01, seen after a wipe with three players) a guest's new character starts with the HOST's icon and title, and his next save
 -- would keep them. Our own choice is remembered (alone, hosting, or changed by us on a settled character) and, as a guest, set again on
 -- each new character through the game's own function, which also tells the host. icon_keep=0 = off
+-- (2027-01-02) the co-op reward rank goes the same way (seen twice: guests die first, rank 5 came back as the host's 1): kept with
+-- its "last earned" rank, which the menu compares it with. rank_keep=0 = off
 ikAt, ikPawn, ikPawnAt, ikOwn, ikDone = -1000, nil, 0, nil, false
 function iconKeep()
     local now = os.clock()
@@ -2730,15 +2953,24 @@ function iconKeep()
     local icon = valid(hc) and try(function() return hc.RewardIcon.RowName:ToString() end) or nil
     local title = valid(hc) and try(function() return hc.RewardAnotherName.RowName:ToString() end) or nil
     if not (icon and title) then return end
+    local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local rank = valid(h) and try(function() return h:GetRewardRank(mine, 0) end) or nil
+    local last = valid(h) and try(function() return h:GetLastEarnedRewardRank(mine, 0) end) or nil
     local age = now - ikPawnAt
     if try(function() return gs.Role end) ~= 1 then
-        if age > 3 then ikOwn = { icon = icon, title = title } end
+        if age > 3 then ikOwn = { icon = icon, title = title, rank = rank, last = last } end
         return
     end
     if not ikDone then
         if age < 2 then return end   -- the new character's data has arrived by then
+        if ikOwn and type(ikOwn.rank) == "number" and type(rank) == "number" and (ikOwn.rank ~= rank or ikOwn.last ~= last) and not iniHas("rank_keep=0") then
+            local ok = pcall(function()
+                if ikOwn.rank ~= rank then h:SetRewardRank(mine, 0, ikOwn.rank) end
+                if type(ikOwn.last) == "number" and ikOwn.last ~= last then h:SetLastEarnedRewardRank(mine, 0, ikOwn.last) end
+            end)
+            log(string.format("icons: our new character had co-op rank %s (last earned %s) -> our own again (rank %s, last earned %s) %s", tostring(rank), tostring(last), tostring(ikOwn.rank), tostring(ikOwn.last), ok and "ok" or "FAILED"))
+        end
         if ikOwn and (ikOwn.icon ~= icon or ikOwn.title ~= title) then
-            local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
             local ok = pcall(function()
                 if ikOwn.icon ~= icon then h:SetRewardIconRowName(mine, 0, FName(ikOwn.icon)) end
                 if ikOwn.title ~= title then h:SetRewardAnotherNameRowName(mine, 0, FName(ikOwn.title)) end
@@ -2748,12 +2980,9 @@ function iconKeep()
         ikDone = now
         return
     end
-    if now - ikDone > 3 then ikOwn = { icon = icon, title = title } end
+    if now - ikDone > 3 then ikOwn = { icon = icon, title = title, rank = rank, last = last } end
 end
-function pbIcon(q, pick, gi, other)
-    local now = os.clock()
-    if now - pbIconAt < 1 then return end
-    pbIconAt = now
+function pbGameIcon(gi, other)
     -- the game's own guest bar is fed by every guest: name and health of one, the icon of whoever's came last (seen with two guests).
     -- It gets the icon of the player whose name it shows
     local ot = valid(other) and iconRow(other) or nil
@@ -2761,69 +2990,177 @@ function pbIcon(q, pick, gi, other)
     if ot and try(function() return name(gi.WDT_NPCIndicatorFixPositionPiece.Image_AnotherIcon.Brush.ResourceObject) end) ~= name(ot) then
         log("player bar: the game's bar had another player's icon -> " .. name(ot) .. (pcall(function() gi:SetRewardIcon(ot) end) and "" or " FAILED"))
     end
-    local cls = StaticFindObject("/Script/Extensions.HumanContextComponent")
-    local hc = valid(cls) and try(function() return q:GetComponentByClass(cls) end) or nil
-    local row = valid(hc) and try(function() return hc.RewardIcon.RowName:ToString() end) or nil
+end
+function pbIcon(rec, seen, pick)
+    local row, vt = seen.icon, seen.vt
     if not row then return end
-    local vt = try(function() return hc.RewardViewType end)
     local key = pick .. " " .. row .. " " .. tostring(vt)
-    if key == pbIconKey then return end
-    pbIconKey = key
+    if key == rec.iconKey then return end
+    rec.iconKey = key
     local t = iconOfRow(row)
     local ok = pcall(function()
-        if type(vt) == "number" then pbBar:SetRewardViewType(vt) end
-        if t then pbBar:SetRewardIcon(t) end
+        if type(vt) == "number" then rec.w:SetRewardViewType(vt) end
+        if t then rec.w:SetRewardIcon(t) end
         -- shown for "all" (0) and "icon only" (1), as on the game's own bars
-        pbBar.WDT_NPCIndicatorFixPositionPiece.Overlay_AnotherIconView:SetVisibility((t and vt ~= 2) and 4 or 1)
+        rec.w.WDT_NPCIndicatorFixPositionPiece.Overlay_AnotherIconView:SetVisibility((t and vt ~= 2) and 4 or 1)
     end)
     log("player bar: portrait of " .. pick .. ": row " .. row .. " = " .. (t and name(t) or "none") .. ", view type " .. tostring(vt) .. (ok and "" or " FAILED"))
 end
-function pbTick()
-    local want = pbForce or ptMulti()
-    if not want then
-        if valid(pbBar) and pbShown then pcall(function() pbBar:SetVisibility(1) end); pbShown = nil end
-        return
+-- (2027-01-02, owner: "the HP bars of my cooperators disappear entirely when they're spectating. them respawning also limits the
+-- cooperators hp bars i see back to 1 guest") Two causes: a guest dead for good has no character, and the game's bar and ours both went
+-- with it; and ShowDyingIndicator(false) collapses the inner panel of a bar of this class (the game puts its own back, nobody did ours).
+-- Now the bars follow the connected players (PlayerArray): one without a character whom we have seen in this world keeps his bar, empty
+-- and dimmed, until he is back. Up to two bars of ours, stacked above the game's. bar_gone=0 = characters only, as before
+pbRecs, pbSeen, pbGiAt, pbGoneAt = {}, {}, -1000, -1000
+function pbPanel(w)
+    local c = try(function() return w.WDT_NPCIndicatorFixPositionPiece:GetParent() end)
+    return valid(c) and c or nil
+end
+function pbOn(w)
+    local v, c = try(function() return w:GetVisibility() end), pbPanel(w)
+    local cv = c and try(function() return c:GetVisibility() end)
+    return v ~= 1 and v ~= 2 and cv ~= 1 and cv ~= 2
+end
+function pbHide(k)
+    local rec = pbRecs[k]
+    if rec and rec.shown then
+        if valid(rec.w) then pcall(function() rec.w:SetVisibility(1) end) end
+        log("player bar: extra bar " .. k .. " hidden (was " .. rec.shown .. ")")
+        rec.shown = nil
     end
+end
+-- (2027-01-02, owner: "there is a white bar above one of the guests ... not meant to be white the entire time") the Focus gauge and the
+-- co-op rank number of a new bar are drawn with the page's defaults (full, "12") until they get a value. Both get the player's own
+function pbFeed(rec, w, q, helper, rank)
+    local fc = q and try(function() return helper:GetHeartRatePoint(q) end) or 0
+    local fm = q and try(function() return helper:GetMaxHeartRatePoint(q) end) or 100
+    local fa = q and try(function() return helper:IsHeartRateEffectActive(q) end) == true or false
+    if type(fc) == "number" and type(fm) == "number" and fm > 0 then
+        local key = string.format("%.0f/%.0f/%s", fc, fm, tostring(fa))
+        if key ~= rec.focus then rec.focus = key; pcall(function() w:UpdateHeartRateIndicator(fc, fm, fa) end) end
+    end
+    if type(rank) ~= "number" or rank == rec.rank then return end
+    rec.rank = rank
+    pcall(function() w:SetRewardRank(0, rank) end)
+end
+-- (2027-01-02, owner: after a respawn "the health bars of the cooperators keep appearing and re-appearing at an irregular manner until
+-- everyone is respawned") The game has one guest bar for all guests: it changes from one to the other and goes away while one is coming
+-- back, and ours moved around it. With three or more players every other player now has a bar of ours in a fixed row (by name), and the
+-- game's guest bar is made see-through. With two players the game's bar stays. bar_own=0 = the game's bar + ours for the rest
+function pbGameBar(gi, on)
+    local a = on and 1 or 0
+    if try(function() return gi.ColorAndOpacity.A end) == a then return end
+    local ok = pcall(function() gi:SetColorAndOpacity({ R = 1, G = 1, B = 1, A = a }) end)
+    log("player bar: the game's guest bar " .. (on and "shown again" or "see-through (every player has a bar of ours)") .. (ok and "" or " FAILED"))
+end
+pbOwnOn, pbBuddyAt = false, -1000
+function pbTick()
     local now = os.clock()
     if now - pbAt < 0.25 then return end
     pbAt = now
+    local gs, pc = appGS(), localPC()
+    if not (valid(gs) and valid(pc)) then return end
+    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+    local world = name(gs)
+    local names, byName = pbOthers()
+    -- our own body can lie there while our controller has none (dead for good): not another player
+    local me = try(function() return pc.PlayerState.PlayerName:ToString() end)
+    if me and byName[me] then
+        byName[me] = nil
+        for i = #names, 1, -1 do if names[i] == me then table.remove(names, i) end end
+    end
+    for n, q in pairs(byName) do
+        local hp, mx = try(function() return helper:GetHealth(q) end), try(function() return helper:GetMaxHealth(q) end)
+        if type(hp) == "number" and type(mx) == "number" and mx > 0 then
+            local e, a = pbSeen[n] or {}, try(function() return q:GetAddress() end)
+            if e.body ~= a then e.body, e.since = a, now end
+            e.at, e.hp, e.max, e.world = now, hp, mx, world
+            -- icon and co-op rank: a guest's new character has the host's for about 2 s (iconKeep / rank), so only a character that has
+            -- been there for 3 s counts, or the first one we see
+            if now - (e.readAt or -1000) >= 1 and (not e.icon or now - e.since > 3) then
+                e.readAt = now
+                e.icon = iconRow(q) or e.icon
+                e.vt = try(function() return q.HumanContext.RewardViewType end) or e.vt
+                e.rank = try(function() return helper:GetRewardRank(q, 0) end) or e.rank
+            end
+            pbSeen[n] = e
+        end
+    end
+    local anyGone = false
+    if not iniHas("bar_gone=0") then
+        local own = try(function() return pc.PlayerState:GetAddress() end)
+        pcall(function()
+            local arr = gs.PlayerArray
+            for i = 1, #arr do
+                local ps = arr[i]
+                if valid(ps) and ps:GetAddress() ~= own then
+                    local n = ps.PlayerName:ToString()
+                    if not byName[n] and pbSeen[n] and pbSeen[n].world == world then names[#names + 1] = n; anyGone = true end
+                end
+            end
+        end)
+        table.sort(names)
+    end
+    -- a player who is back has his new character 1-2 s before the game shows its own bar again: ours stay until then (they flickered)
+    if anyGone then pbGoneAt = now end
+    local keep = now - pbGoneAt < 4
+    local many = ptMulti() or #names > 1
+    if not (many or keep or pbForce or pbOwnOn) then for k = 1, 3 do pbHide(k) end; return end
     local hud = FindFirstOf("WDT_PlayerIndicator_C")
     if not valid(hud) then return end
     local gi, bi = try(function() return hud.WDT_GuestIndicator end), try(function() return hud.WDT_BuddyIndicator end)
     if not (valid(gi) and valid(bi)) then return end
-    if not valid(pbBar) then
-        if pbFailAt and now - pbFailAt < 30 then return end   -- (12-10) a failed attempt is retried after 30 s, not 4 times a second
-        pbBar = pbMake(hud, gi, bi); pbShown = nil; pbIconKey = nil
-        if not valid(pbBar) then pbFailAt = now; return end
-        pbFailAt = nil
+    local hudName = name(hud)
+    local own = many and not iniHas("bar_own=0")
+    if own ~= pbOwnOn or own then pbGameBar(gi, not own); pbOwnOn = own end
+    local giOn = pbOn(gi)
+    local shown = not own and giOn and try(function() return gi.WDT_NPCIndicatorFixPositionPiece.Name:GetText():ToString() end) or nil
+    -- without bar_own: whom the game's bar does not show; while it is hidden for another reason (a menu, loading) ours stay away too
+    local rest = {}
+    for _, n in ipairs(names) do
+        if own or (pbForce and #names == 1) or (n ~= shown and (not byName[n] or keep or (many and giOn))) then rest[#rest + 1] = n end
     end
-    pbPlace()
-    local names, byName = pbOthers()
-    local shown = try(function() return gi.WDT_NPCIndicatorFixPositionPiece.Name:GetText():ToString() end)
-    local pick
-    if pbForce and #names == 1 then pick = names[1]
-    else
-        for i = #names, 1, -1 do if names[i] ~= shown then pick = names[i]; break end end
+    if shown and byName[shown] and not iniHas("bar_icon=0") and now - pbGiAt >= 1 then pbGiAt = now; pbGameIcon(gi, byName[shown]) end
+    -- the partner's row stays free for 10 s after his bar went (he comes back with the respawn)
+    if pbOn(bi) then pbBuddyAt = now end
+    local first = (now - pbBuddyAt < 10 and 2 or 1) + (shown and 1 or 0)
+    for k = 1, 3 do
+        local pick, rec = rest[k], pbRecs[k]
+        if not pick then pbHide(k)
+        else
+            if not (rec and valid(rec.w) and rec.hud == hudName) then
+                if rec and valid(rec.w) then pcall(function() rec.w:RemoveFromParent() end) end   -- a new HUD: the old bar goes with the old one
+                if pbFailAt and now - pbFailAt < 30 then return end   -- (12-10) a failed attempt is retried after 30 s, not 4 times a second
+                local w = pbMake(hud, gi, bi)
+                if not valid(w) or (k > 1 and not pbBox) then pbFailAt = now; return end
+                pbFailAt = nil
+                rec = { w = w, box = pbBox, hud = hudName }; pbRecs[k] = rec
+                if k == 1 then pbBar = w end
+            end
+            if rec.box then pbPlace(rec.box, first + k - 1) end
+            local w, q, seen = rec.w, byName[pick], pbSeen[pick]
+            if rec.shown ~= pick then
+                rec.shown, rec.iconKey, rec.focus, rec.rank = pick, nil, nil, nil   -- another player: everything anew
+                pcall(function() w:SetVisibility(4) end)
+                pcall(function() w:UpdateCharacterNameIndicator(FText(pick)) end)
+                pcall(function() w.WDT_NPCIndicatorFixPositionPiece.Name:SetText(FText(pick)) end)   -- (2027-01-01) the call above left it empty
+                log("player bar: extra bar " .. k .. " shows " .. pick .. " (the game's guest bar shows " .. tostring(shown) .. ")")
+            end
+            if seen and not iniHas("bar_icon=0") then pbIcon(rec, seen, pick) end
+            local gone = not q and seen and now - seen.at > 1 or false
+            if seen then pcall(function() w:UpdateHPIndicator(gone and 0 or seen.hp, seen.max) end) end
+            pbFeed(rec, w, q, helper, seen and seen.rank)
+            if gone ~= rec.gone then
+                rec.gone = gone
+                pcall(function() w:SetColorAndOpacity({ R = 1, G = 1, B = 1, A = gone and 0.5 or 1 }) end)
+                if gone then log("player bar: " .. pick .. " has no character (dead, watching) -> his bar stays, empty") end
+            end
+            local down = q and (try(function() return helper:IsDying(q) end) == true or try(function() return helper:IsDowned(q) end) == true) or false
+            if down ~= rec.down then rec.down = down; pcall(function() w:ShowDyingIndicator(down) end) end
+            local c = pbPanel(w)
+            if c and try(function() return c:GetVisibility() end) ~= 3 then pcall(function() c:SetVisibility(3) end) end
+        end
     end
-    local q = pick and byName[pick] or nil
-    local giVis = try(function() return gi:GetVisibility() end)
-    if not valid(q) or giVis == 1 or giVis == 2 then
-        if pbShown then pcall(function() pbBar:SetVisibility(1) end); pbShown = nil end
-        return
-    end
-    if pbShown ~= pick then
-        pbShown = pick
-        pcall(function() pbBar:SetVisibility(4) end)
-        pcall(function() pbBar:UpdateCharacterNameIndicator(FText(pick)) end)
-        pcall(function() pbBar.WDT_NPCIndicatorFixPositionPiece.Name:SetText(FText(pick)) end)   -- (2027-01-01) the call above left it empty
-        log("player bar: the extra bar shows " .. pick .. " (the game's guest bar shows " .. tostring(shown) .. ")")
-    end
-    if not iniHas("bar_icon=0") then pbIcon(q, pick, gi, byName[shown]) end
-    local helper = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
-    local hp, mx = try(function() return helper:GetHealth(q) end), try(function() return helper:GetMaxHealth(q) end)
-    if type(hp) == "number" and type(mx) == "number" and mx > 0 then pcall(function() pbBar:UpdateHPIndicator(hp, mx) end) end
-    local down = try(function() return helper:IsDying(q) end) == true or try(function() return helper:IsDowned(q) end) == true
-    if down ~= pbDown then pbDown = down; pcall(function() pbBar:ShowDyingIndicator(down) end) end
 end
 function voteGuests()
     local out = {}
@@ -4310,7 +4647,7 @@ function testCommand(c)
         if hostFirst and mine then
             for _, q in ipairs(partners) do pcall(function() helper:RequestTryExecuteDeath(q, q, 0, false, true) end) end
             pcall(function() helper:SetHealth(mine, 0) end)
-            tcWipeGuests = os.clock() + hostFirst
+            tcWipeGuests, tcWipeHF = os.clock() + hostFirst, { at = os.clock(), last = os.clock(), later = hostFirst }
             log(string.format("test: wipe: our %s goes down now, the guests in %.0f s, %d partner(s) out", name(mine), hostFirst, #partners))
             return
         end
@@ -4373,8 +4710,28 @@ function tcDelayedChecks()
             log("test: wipe: our " .. name(mine) .. " sent to its death now " .. tostring(try(function() return h:RequestTryExecuteDeath(mine, mine, 0, false, true) end)))
         elseif os.clock() - w.at > 60 then tcWipeGF = nil; log("test: wipe: FAIL, the guests did not go down in 60 s") end
     end
+    if tcWipeHF and os.clock() - tcWipeHF.last >= 0.5 then
+        local w, h = tcWipeHF, StaticFindObject("/Script/Extensions.Default__CharacterHelper")
+        w.last = os.clock()
+        local mine = try(function() return localPC().Pawn end)
+        if not w.down and valid(mine) then
+            if try(function() return h:IsDying(mine) end) == true or try(function() return h:IsDeath(mine) end) == true then
+                w.down = true; tcWipeGuests = os.clock() + w.later; log("test: wipe: we are down, the guests in " .. w.later .. " s")
+            else
+                tcWipeGuests = os.clock() + w.later
+                if os.clock() - w.at > 1 and (try(function() return h:GetHealth(mine) end) or 1) <= 1 then pcall(function() h:SetHealth(mine, 1) end) end
+            end
+        end
+        for _, c in ipairs(voteGuests()) do
+            local q = try(function() return c.Pawn end)
+            if valid(q) and try(function() return h:IsDying(q) end) ~= true and try(function() return h:IsDeath(q) end) ~= true then
+                pcall(function() h:SetHealth(q, h:GetMaxHealth(q)) end)
+            end
+        end
+        if os.clock() - w.at > 90 then tcWipeHF, tcWipeGuests = nil, nil; log("test: wipe: FAIL, we did not go down in 90 s") end
+    end
     if tcWipeGuests and os.clock() >= tcWipeGuests then
-        tcWipeGuests = nil
+        tcWipeGuests, tcWipeHF = nil, nil
         local h = StaticFindObject("/Script/Extensions.Default__CharacterHelper")
         for _, c in ipairs(voteGuests()) do
             local q = try(function() return c.Pawn end)
@@ -9509,6 +9866,7 @@ local function groupTeleport()
     pcall(lookTick)
     pcall(joinCheckTick)
     pcall(pbTick)
+    pcall(specHp)
     if not iniHas("icons_all=0") then pcall(iconTick) end
     if not iniHas("icon_keep=0") then pcall(iconKeep) end
     pcall(voteTick)
@@ -9862,6 +10220,7 @@ local function keepDying(rested)
             -- a new pawn after the host's respawn: clear our true-death marker
             local tdm = trueDeadAddr()
             if tdm and a and tdm ~= a and alive(mine) then
+                for _, p in ipairs(others) do isDownFinal(helper, p) end   -- (2027-01-02) downSet keeps who is down for good
                 sawOwnTrueDeath = false
                 local f = io.open(TRUEDEAD_PATH, "w"); if f then f:write("0"); f:close() end
                 log("keep dying: new pawn after a true death, marker cleared")
@@ -16505,6 +16864,7 @@ coopLoopGT(200, function()
         local w = try(spectateWindow) or false
         writeWindow(w)
         pcall(spectateCam, w)
+        pcall(specLabel)
         pcall(unlockInput)
         local rested = try(restEdge) or false
         if rested then pcall(bossWatchStart, "our rest started") end

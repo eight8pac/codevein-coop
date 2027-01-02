@@ -26,6 +26,8 @@ function Note([string]$r) { [void]$summary.Add($r); Say $r }
 . (Join-Path $PSScriptRoot 'games.ps1')
 function CrashLines($who) {
     $n = Join-Path $W[$who] 'plugins\CoopNative.log'
+    # the first one can be held by a leftover crash reporter: then the newer .log.1 counts
+    if ((Test-Path "$n.1") -and (-not (Test-Path $n) -or (Get-Item "$n.1").LastWriteTime -gt (Get-Item $n).LastWriteTime)) { $n = "$n.1" }
     if (-not (Test-Path $n)) { return '' }
     (Select-String -Path $n -Pattern 'CRASH\? exception|ASSERT ctx' -CaseSensitive -ErrorAction SilentlyContinue | Select-Object -First 4 | ForEach-Object { $_.Line.Substring(0, [Math]::Min(200, $_.Line.Length)) }) -join ' / '
 }
